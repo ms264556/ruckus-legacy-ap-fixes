@@ -2,10 +2,11 @@
 # AP start hook: load the wlanpatch module after wlan.ko is loaded.
 #
 # Architecture-independent: the module filename, expected kernel and expected
-# module hash all come from manifest.env next to this hook. A sentinel guards
-# against a previous run that did not finish; the kernel, module hash and wlan
-# presence are checked; and the live wlan base/size from /proc/modules are
-# passed as module parameters. A trial is confirmed only after 90 s with the
+# module hash all come from manifest.env next to this hook. A sentinel exists
+# only while insmod runs: one left behind means the AP went down inside insmod,
+# and the module is not tried again. The kernel, module hash and wlan presence
+# are checked; and the live wlan base/size from /proc/modules are passed as
+# module parameters. A trial is confirmed only after 90 s with the
 # module and wlan still loaded; an unconfirmed trial leaves the stock driver.
 #
 # Install: copy the bundle (module, hook.sh, manifest.env) to BASE below, then
@@ -21,11 +22,9 @@ if [ -e "$SENTINEL" ]; then
     echo "=== $(date) sentinel present: previous hook run did not finish; skipping" >> "$LOG"
     exit 0
 fi
-touch "$SENTINEL"
-busybox sync 2>/dev/null || true
 
 log() { echo "$*" >> "$LOG"; }
-done_ok() { rm -f "$SENTINEL"; busybox sync 2>/dev/null || true; exit 0; }
+done_ok() { busybox sync 2>/dev/null || true; exit 0; }
 
 MODULE=
 EXPECTED_SHA=
@@ -78,8 +77,11 @@ fi
 busybox sync 2>/dev/null || true
 
 log "=== $(date) loading $MODULE (wlan base $base size $size)"
+touch "$SENTINEL"
+busybox sync 2>/dev/null || true
 insmod "$MODPATH" "wlan_base=$base" "wlan_size=$size" >> "$LOG" 2>&1
 rc=$?
+rm -f "$SENTINEL"
 if [ "$rc" -ne 0 ]; then
     log "insmod failed rc=$rc; leaving stock"
     done_ok
