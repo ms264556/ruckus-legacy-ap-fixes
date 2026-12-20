@@ -6,8 +6,8 @@ This repository is dual-licensed by directory:
 
 | Path | Licence | Why |
 |---|---|---|
-| `src/` (kernel modules) | **GPL-2.0-only** | The modules declare `MODULE_LICENSE("GPL")` and link Linux kernel symbols (some GPL-only), so they are derivative works of the kernel. |
-| everything else (`scripts/`, `deploy/`, `docs/`, CI) | **MIT** | Standalone tooling and documentation. |
+| `src/mips`, `src/ppc`, `src/arm`, `src/arm44`, `src/common` (kernel modules) | **GPL-2.0-only** | The modules declare `MODULE_LICENSE("GPL")` and link Linux kernel symbols (some GPL-only), so they are derivative works of the kernel. |
+| everything else (`src/urlfilter`, `src/radiusd`, `scripts/`, `deploy/`, `docs/`, `tests/`, CI) | **MIT** | Userspace tools, scripts and documentation. |
 
 See [`LICENSE`](LICENSE) (MIT) and [`src/LICENSE`](src/LICENSE) (GPL-2.0-only).
 
@@ -39,7 +39,7 @@ static analysis of drivers running on hardware the authors own. Nothing in this
 repository contains or derives from Ruckus source code.
 
 The modules patch a few instruction words of the **already-loaded** stock driver
-in RAM at runtime. They do not modify, repackage or redistribute any firmware
+in RAM at runtime, or add kernel hooks beside it. They do not modify, repackage or redistribute any firmware
 image, and the on-flash driver is left untouched (a reboot restores stock).
 
 ## Affiliation

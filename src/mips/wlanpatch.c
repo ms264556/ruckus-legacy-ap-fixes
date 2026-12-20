@@ -2,7 +2,7 @@
 /*
  * wlanpatch.c (MIPS) - runtime wlan.ko patcher for 2.6.32.24 MIPS32r2 APs.
  *
- * Carries two fixes and applies whichever is present in the loaded driver:
+ * Carries three fixes and applies whichever the loaded firmware needs:
  *
  *   mesh-vlan-rx  The mesh RX VLAN inner-EtherType bypass (bnel -> b), the
  *                 scorpion fix found by Dan Brown (dbro/zd1200).  Absent on
@@ -18,6 +18,10 @@
  *                 The Tx Maximum Spatial Streams field is reserved (0) unless
  *                 Not Equal is set, and the 7.x parser rejects a byte that has
  *                 it set with Not Equal clear (0x05 was still denied).
+ *
+ *   mesh-gari     Marks gateway ARP replies for a mesh AP cabled to this one, as
+ *                 rks_mesh_gari.ko does in 5.1 and later (../common/mesh_gari.h).  It
+ *                 hooks the bridge and changes no driver code.
  *
  * wlan base and size are module parameters supplied from /proc/modules:
  *
@@ -42,6 +46,29 @@ struct kernel_param {
 extern int param_set_ulong(const char *val, struct kernel_param *kp);
 extern int param_get_ulong(char *buffer, struct kernel_param *kp);
 extern int printk(const char *fmt, ...);
+
+extern unsigned long kallsyms_lookup_name(const char *name) __attribute__((weak));
+
+/* ---- mesh-gari: sk_buff layout ------------------------------------------- */
+
+#include "../common/mesh_layout.h"
+
+static const struct mg_layout mg_layouts[] = {
+    {   /* 2.6.32.24: 3.6 */
+        .len = 0xa4, .data_len = 0xa8, .protocol = 0xba, .data = 0x108,
+        .mac_header = 0xec,
+        .proof = {
+            { 0x8c8500a4u, 0 },     /* lw  a1,0xa4(a0)   len        */
+            { 0x8cc200a8u, 0 },     /* lw  v0,0xa8(a2)   data_len   */
+            { 0x8cc20108u, 0 },     /* lw  v0,0x108(a2)  data       */
+            { 0x960300bau, 1 },     /* lhu v1,0xba(s0)   protocol   */
+            { 0x8cb100ecu, 1 },     /* lw  s1,0xec(a1)   mac_header */
+            { 0x8cb100ecu, 1 },
+        },
+    },
+};
+
+#include "../common/mesh_gari.h"
 
 unsigned long wlan_base;
 unsigned long wlan_size;
@@ -173,12 +200,13 @@ int init_module(void)
 
     if (t.failed)
         return -5;                  /* -EIO: a write-back did not verify */
-    if (!t.matched)
-        return -19;                 /* -ENODEV: no known site in this wlan */
+    if (!mg_start() && !t.matched)
+        return -19;                 /* -ENODEV: nothing to fix on this firmware */
     return 0;
 }
 
 void cleanup_module(void)
 {
+    mg_stop();
     mp_revert(rules, N_RULES, wlan_base, wlan_size);
 }

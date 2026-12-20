@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: MIT
+/*
+ * test.c - runs a module's own mesh-gari hooks on made-up frames, in user space.
+ *
+ * Built once for each CPU type with -DMODULE="<src/<arch>/wlanpatch.c>", and run
+ * under qemu. The kernel is played by the functions below; the sk_buffs are laid
+ * out with each of the module's own layouts.
+ *
+ *   test                          check every layout
+ *   test <writable> <bridge> <push>   print the layout that 64 words of a real
+ *                                     skb_make_writable(), br_handle_frame() and
+ *                                     br_dev_queue_push_xmit() select
+ */
+#define init_module module_init_fn
+#define cleanup_module module_exit_fn
+#include MODULE
+
+#include <stdio.h>
+#include <string.h>
+
+volatile unsigned long jiffies;
+static u32 code[3][64], unused;
+static int newer_firmware, failures;
+
+int printk(const char *fmt, ...) { (void)fmt; return 0; }
+unsigned long kallsyms_lookup_name(const char *n)
+{
+    if (!strcmp(n, "skb_make_writable")) return (unsigned long)code[0];
+    if (!strcmp(n, "br_handle_frame")) return (unsigned long)code[1];
+    if (!strcmp(n, "br_dev_queue_push_xmit")) return (unsigned long)code[2];
+    if (!strcmp(n, "rks_mesh_gari_handler") && newer_firmware) return (unsigned long)&unused;
+    return 0;
+}
+
+static void check(int ok, const char *what)
+{
+    if (!ok) { failures++; printf("FAIL %s\n", what); }
+}
+
+#ifdef MG_BRIDGE_HOOKS
+/* The handlers the firmware's own modules set: they must still get every frame. */
+static int inputs, outputs, synced;
+static void firmware_input(void *skb) { (void)skb; inputs++; }
+static int firmware_output(int arg, void *skb) { (void)skb; outputs++; return arg + 7; }
+void (*br_l2uf_handler_hook)(void *) = firmware_input;
+int (*calea_mirror_downlink_hook)(int, void *) = firmware_output;
+void synchronize_net(void) { synced++; }
+static int hooked(void)
+{
+    return br_l2uf_handler_hook != firmware_input && calea_mirror_downlink_hook != firmware_output;
+}
+#else
+static struct nf_hook_ops *ops;
+int nf_register_hooks(struct nf_hook_ops *o, unsigned int n) { ops = n == 3 ? o : 0; return 0; }
+void nf_unregister_hooks(struct nf_hook_ops *o, unsigned int n) { (void)n; if (o == ops) ops = 0; }
+static int hooked(void) { return ops != 0; }
+#endif
+
+#if defined(__mips__) || defined(__powerpc__)
+int param_set_ulong(const char *v, struct kernel_param *k) { (void)v; (void)k; return 0; }
+int param_get_ulong(char *b, struct kernel_param *k) { (void)b; (void)k; return 0; }
+#elif defined(HAS_DRIVER)
+const struct kernel_param_ops param_ops_ulong;
+#endif
+
+static const u8 GATEWAY[6] = { 0x02, 0, 0, 0, 0, 1 }, PARENT[6] = { 0x02, 0, 0, 0, 0, 2 };
+static const u8 CHILD[6] = { 0x02, 0, 0, 0, 0, 3 }, CLIENT[6] = { 0x02, 0, 0, 0, 0, 4 };
+static u8 buffer[256], skb[512];
+#define FRAME (buffer + 32)
+
+enum { IN, THROUGH, OUT };
+
+/* Makes FRAME an sk_buff; its data starts after `pulled` header bytes. */
+static void make_skb(const struct mg_layout *l, const char *dev, u32 length, u32 pulled, u32 paged)
+{
+    u16 off = 32;
+
+    memset(skb, 0, sizeof(skb));
+    *(u32 *)(skb + l->len) = length - pulled;
+    *(u32 *)(skb + l->data_len) = paged;
+    *(u32 *)(skb + l->data) = (u32)(FRAME + pulled);
+    memcpy(skb + l->protocol, FRAME + 12, 2);
+    if (l->head) {
+        *(u32 *)(skb + l->head) = (u32)buffer;
+        memcpy(skb + l->mac_header, &off, 2);
+    } else
+        *(u32 *)(skb + l->mac_header) = (u32)FRAME;
+    if (l->dev)
+        *(u32 *)(skb + l->dev) = (u32)dev;
+}
+
+/* Takes FRAME into the bridge from dev, through it from dev to eth0, or out of it. */
+static void run(const struct mg_layout *l, int way, const char *dev, u32 length, u32 paged)
+{
+#ifdef MG_BRIDGE_HOOKS
+    int in = inputs, out = outputs;
+
+    if (way != OUT) {
+        make_skb(l, dev, length, 14, paged);
+        br_l2uf_handler_hook(skb);
+        check(inputs == in + 1, "the firmware's input handler runs");
+    }
+    if (way != IN) {
+        make_skb(l, "eth0", length, 14, paged);
+        check(calea_mirror_downlink_hook(3, skb) == 10 && outputs == out + 1,
+              "the firmware's output handler runs");
+    }
+#else
+    static const u8 number[] = { 0, 2, 3 };
+    unsigned int i, verdict = 0;
+
+    make_skb(l, 0, length, way == OUT ? 0 : 14, paged);
+    for (i = 0; i < 3; i++)
+        if (ops[i].hooknum == number[way] && ops[i].pf == 7)
+            verdict = ops[i].hook(0, skb, dev, 0, 0);
+    check(verdict == 1, "the frame goes on");
+#endif
+}
+
+static void beacon(const u8 *mesh)
+{
+    memset(buffer, 0, sizeof(buffer));
+    memset(FRAME, 0xff, 6);
+    memcpy(FRAME + 6, mesh, 6);
+    FRAME[12] = 0x88; FRAME[13] = 0xbc; FRAME[14] = 3;
+    memcpy(FRAME + 22, mesh, 6);
+}
+
+/* An ARP reply (op 2) or request (op 1) from the gateway to `to`. */
+static u32 arp(const u8 *to, int op, int vlan)
+{
+    static const u8 head[8] = { 0, 1, 8, 0, 6, 4, 0, 0 };
+    u32 n = 12;
+
+    memset(buffer, 0, sizeof(buffer));
+    memcpy(FRAME, to, 6);
+    memcpy(FRAME + 6, GATEWAY, 6);
+    if (vlan) { FRAME[n] = 0x81; FRAME[n + 3] = 10; n += 4; }
+    FRAME[n] = 0x08; FRAME[n + 1] = 0x06; n += 2;
+    memcpy(FRAME + n, head, 8);
+    FRAME[n + 7] = op;
+    memcpy(FRAME + n + 8, GATEWAY, 6);
+    memcpy(FRAME + n + 18, to, 6);
+    return n + 28;
+}
+
+/* Whether the bridge forwarding the reply marks it, touching nothing else. */
+static int marked(const struct mg_layout *l, const char *in, const u8 *to, int op, int vlan, u32 paged)
+{
+    u8 before[sizeof(buffer)];
+    u32 n = arp(to, op, vlan);
+    int m;
+
+    memcpy(before, buffer, sizeof(buffer));
+    run(l, THROUGH, in, n, paged);
+    m = !memcmp(FRAME + 6, PARENT, 6);
+    memcpy(before + 32 + 6, m ? PARENT : GATEWAY, 6);
+    check(!memcmp(before, buffer, sizeof(buffer)), "only the source address changes");
+    return m;
+}
+
+static void reset(void)
+{
+    memset(mg_nbr, 0, sizeof(mg_nbr));
+    mg_own_known = mg_marked = 0;
+}
+
+static int start(void)
+{
+#ifdef HAS_DRIVER
+    static u32 driver[64];
+    wlan_base = (unsigned long)driver;
+    wlan_size = sizeof(driver);
+#endif
+    return module_init_fn();
+}
+
+static void test_layout(const struct mg_layout *l)
+{
+    u32 i, *word;
+    u8 other[6];
+
+    memset(code, 0, sizeof(code));
+    for (i = 0; i < MG_PROOFS; i++)
+        code[l->proof[i].in][3 + i] = l->proof[i].word;
+
+    for (i = 0; i < MG_PROOFS; i++) {
+        word = &code[l->proof[i].in][3 + i];
+        if (!*word || (i && *word == word[-1]) || (i + 1 < MG_PROOFS && *word == word[1]))
+            continue;
+        *word ^= 1;
+        check(start() == -19 && !hooked(), "an unknown layout is declined");
+        *word ^= 1;
+    }
+    newer_firmware = 1;
+    check(start() == -19 && !hooked(), "a firmware with the feature is declined");
+    newer_firmware = 0;
+    check(start() == 0 && hooked() && mg_skb == l, "the layout is recognised");
+    if (!hooked()) return;
+
+    jiffies = 1000;
+    check(!marked(l, "wlan63", CHILD, 2, 0, 0), "nothing is marked before any beacon");
+    beacon(PARENT); run(l, OUT, "eth0", 60, 0);
+    check(!marked(l, "wlan63", CHILD, 2, 0, 0), "no wired neighbour is known yet");
+    beacon(CHILD); run(l, IN, "wlan62", 60, 0);
+    check(!marked(l, "wlan63", CHILD, 2, 0, 0), "a wireless neighbour does not count");
+    beacon(CHILD); run(l, IN, "eth0", 60, 0);
+    check(marked(l, "wlan63", CHILD, 2, 0, 0), "a reply from wlan63 is marked");
+    check(marked(l, "wlan31", CHILD, 2, 0, 0), "a reply from wlan31 is marked");
+    check(marked(l, "wlan63", CHILD, 2, 1, 0), "a VLAN-tagged reply is marked");
+    check(!marked(l, "eth0", CHILD, 2, 0, 0), "a reply from the wire is left alone");
+    check(!marked(l, "wlan0", CHILD, 2, 0, 0), "a reply from a client WLAN is left alone");
+    check(!marked(l, "wlan63", CHILD, 1, 0, 0), "a request is left alone");
+    check(!marked(l, "wlan63", CLIENT, 2, 0, 0), "a client's reply is left alone");
+    check(!marked(l, "wlan63", CHILD, 2, 0, 20), "a reply outside the linear part is left alone");
+#ifdef MG_BRIDGE_HOOKS
+    beacon(CHILD); run(l, THROUGH, "eth1", 60, 0);
+    check(mg_same(mg_own, PARENT), "a forwarded wired beacon is not the AP's own");
+    beacon(CLIENT); run(l, THROUGH, "wlan62", 60, 0);
+    check(mg_same(mg_own, PARENT), "a forwarded wireless beacon is not the AP's own");
+    i = arp(CHILD, 2, 0); run(l, IN, "wlan63", i, 0);
+    jiffies += 100;
+    i = arp(CHILD, 2, 0); run(l, OUT, "eth0", i, 0);
+    check(memcmp(FRAME + 6, PARENT, 6), "a note does not outlive its reply");
+    check(synced == 0, "nothing waits before unloading");
+#endif
+    jiffies += 60001;
+    check(!marked(l, "wlan63", CHILD, 2, 0, 0), "an old neighbour is forgotten");
+
+    for (i = 0; i < 40; i++) {          /* more neighbours than slots */
+        memcpy(other, CHILD, 6); other[4] = 1; other[5] = i; jiffies += 10;
+        beacon(other); run(l, IN, "eth1", 60, 0);
+    }
+    check(marked(l, "wlan63", other, 2, 0, 0), "the newest neighbour has a slot");
+    module_exit_fn();
+    check(!hooked(), "unloading removes the hooks");
+#ifdef MG_BRIDGE_HOOKS
+    check(br_l2uf_handler_hook == firmware_input && calea_mirror_downlink_hook == firmware_output,
+          "unloading puts the firmware's handlers back");
+    check(synced == 1, "unloading waits for the hooks to be idle");
+    synced = 0;
+#endif
+    reset();
+}
+
+static int load(const char *path, u32 *to)
+{
+    FILE *f = fopen(path, "rb");
+    int ok = f && fread(to, 4, 64, f) == 64;
+    if (f) fclose(f);
+    return ok;
+}
+
+int main(int argc, char **argv)
+{
+    u32 i, n = sizeof(mg_layouts) / sizeof(mg_layouts[0]);
+
+    if (argc == 4) {
+        if (!load(argv[1], code[0]) || !load(argv[2], code[1]) || !load(argv[3], code[2])) return 2;
+        if (start()) { printf("no layout matches\n"); return 1; }
+        printf("layout %d: len 0x%x data 0x%x\n", (int)(mg_skb - mg_layouts), mg_skb->len, mg_skb->data);
+        return 0;
+    }
+    for (i = 0; i < n; i++)
+        test_layout(&mg_layouts[i]);
+    printf("%s: %u layout(s), %d failure(s)\n", MODULE, (unsigned)n, failures);
+    return failures != 0;
+}

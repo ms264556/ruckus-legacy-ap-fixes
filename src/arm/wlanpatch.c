@@ -12,6 +12,9 @@
  * encodes the Tx MCS Set byte correctly), so there is no MCS rule here; that
  * fix is MIPS-only.  See docs/mcs-htcap.md.
  *
+ * It also carries mesh-gari (../common/mesh_gari.h), which marks gateway ARP
+ * replies for a mesh AP cabled to this one.
+ *
  *   insmod wlanpatch-arm.ko wlan_base=0x... wlan_size=...
  */
 #include "../common/patch_engine.h"
@@ -36,6 +39,42 @@ struct kernel_param {
 extern const struct kernel_param_ops param_ops_ulong;
 extern unsigned long kallsyms_lookup_name(const char *name);
 extern int printk(const char *fmt, ...);
+
+/* ---- mesh-gari: sk_buff layout ------------------------------------------- */
+
+#define MG_BRIDGE_HOOKS
+#include "../common/mesh_layout.h"
+
+static const struct mg_layout mg_layouts[] = {
+    {   /* 3.6 on C110, E510, H320, H510, R510 and T310 */
+        .len = 0xa4, .data_len = 0xa8, .protocol = 0xba, .data = 0x10c,
+        .mac_header = 0xf0, .head = 0x108, .dev = 0x14,
+        .proof = {
+            { 0xe59030a4u, 0 },     /* ldr  len        */
+            { 0xe59020a8u, 0 },     /* ldr  data_len   */
+            { 0xe590410cu, 0 },     /* ldr  data       */
+            { 0xe1d42bbau, 1 },     /* ldrh protocol   */
+            { 0xe1d47fb0u, 1 },     /* ldrh mac_header */
+            { 0xe5948108u, 1 },     /* ldr  head       */
+            { 0xe5943014u, 2 },     /* ldr  dev        */
+        },
+    },
+    {   /* 3.6 on R610, R710, R720, T610, T710 and T811CM */
+        .len = 0xa8, .data_len = 0xac, .protocol = 0xbe, .data = 0x110,
+        .mac_header = 0xf4, .head = 0x10c, .dev = 0x14,
+        .proof = {
+            { 0xe59030a8u, 0 },     /* ldr  len        */
+            { 0xe59020acu, 0 },     /* ldr  data_len   */
+            { 0xe5904110u, 0 },     /* ldr  data       */
+            { 0xe1d42bbeu, 1 },     /* ldrh protocol   */
+            { 0xe1d47fb4u, 1 },     /* ldrh mac_header */
+            { 0xe594810cu, 1 },     /* ldr  head       */
+            { 0xe5943014u, 2 },     /* ldr  dev        */
+        },
+    },
+};
+
+#include "../common/mesh_gari.h"
 
 unsigned long wlan_base;
 unsigned long wlan_size;
@@ -111,12 +150,13 @@ int init_module(void)
 
     if (t.failed)
         return -5;
-    if (!t.matched)
+    if (!mg_start() && !t.matched)
         return -19;
     return 0;
 }
 
 void cleanup_module(void)
 {
+    mg_stop();
     mp_revert(rules, N_RULES, wlan_base, wlan_size);
 }

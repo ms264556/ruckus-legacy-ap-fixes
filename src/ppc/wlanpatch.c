@@ -16,7 +16,10 @@
  * 0x60000010->0x60000001, 0x60000020->0x60000001, 0x60000040->0x60000002.
  * The Tx Maximum Spatial Streams field is reserved (0) unless Not Equal is
  * set; the 7.x parser rejects a byte that has it set with Not Equal clear.
- * See docs/mcs-htcap.md. The mesh-vlan-rx fix is not included here (not yet
+ * See docs/mcs-htcap.md.
+ *
+ * It also carries mesh-gari (../common/mesh_gari.h), which marks gateway ARP
+ * replies for a mesh AP cabled to this one. The mesh-vlan-rx fix is not included here (not yet
  * confirmed on this family).
  *
  *   insmod wlanpatch-ppc.ko wlan_base=0x... wlan_size=...
@@ -37,6 +40,28 @@ struct kernel_param {
 extern int param_set_ulong(const char *val, struct kernel_param *kp);
 extern int param_get_ulong(char *buffer, struct kernel_param *kp);
 extern int printk(const char *fmt, ...);
+extern unsigned long kallsyms_lookup_name(const char *name) __attribute__((weak));
+
+/* ---- mesh-gari: sk_buff layout ------------------------------------------- */
+
+#include "../common/mesh_layout.h"
+
+static const struct mg_layout mg_layouts[] = {
+    {   /* 2.6.32.24: 3.6 */
+        .len = 0xa4, .data_len = 0xa8, .protocol = 0xba, .data = 0x108,
+        .mac_header = 0xec,
+        .proof = {
+            { 0x814300a4u, 0 },     /* lwz r10,0xa4(r3)   len        */
+            { 0x800300a8u, 0 },     /* lwz r0,0xa8(r3)    data_len   */
+            { 0x80030108u, 0 },     /* lwz r0,0x108(r3)   data       */
+            { 0xa01f00bau, 1 },     /* lhz r0,0xba(r31)   protocol   */
+            { 0x83c400ecu, 1 },     /* lwz r30,0xec(r4)   mac_header */
+            { 0x83c400ecu, 1 },
+        },
+    },
+};
+
+#include "../common/mesh_gari.h"
 
 unsigned long wlan_base;
 unsigned long wlan_size;
@@ -124,12 +149,13 @@ int init_module(void)
 
     if (t.failed)
         return -5;
-    if (!t.matched)
+    if (!mg_start() && !t.matched)
         return -19;
     return 0;
 }
 
 void cleanup_module(void)
 {
+    mg_stop();
     mp_revert(rules, N_RULES, wlan_base, wlan_size);
 }

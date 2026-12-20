@@ -80,7 +80,7 @@ Confirmed on MIPS 2.6.32.24 (ZF7962) and **PowerPC** 2.6.32.24 (ZF7982): both
 `ieee80211_add_htcap` builds write MCS-set byte 12 with the same wrong bits at
 the same three sites (load `0xf(frame)` / `ori 0x10|0x20|0x40` / store). The
 2.6.0.0.388 and 2.6.0.0.370 ZF7962 functions are byte-identical, so the MIPS
-signatures cover the shipping 388 build. The PowerPC rule (`src/ppc/`, planned)
+signatures cover the shipping 388 build. The PowerPC rule (`src/ppc/`)
 uses the PPC `ori` encoding (`0x60000010` etc.) and a `dcbst`/`icbi` flush.
 
 The newer ARM 3.14.43 driver encodes byte 12 correctly (no `orr #0x10/0x20/0x40`

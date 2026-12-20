@@ -42,6 +42,7 @@ emit() {
 emit mips
 emit ppc
 emit arm
+emit arm44
 
 # The static iperf3 builds (scripts/build-iperf3.sh), loose, with the licences they carry.
 for f in iperf3-mips iperf3-ppc iperf3-arm LICENSE.iperf3 COPYRIGHT.musl; do

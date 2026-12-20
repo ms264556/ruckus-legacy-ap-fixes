@@ -18,6 +18,7 @@ mkdir -p "$DIST"
 emit() {
     arch=$1
     kernel=$2
+    wlan=$3
     ko=$BASE/out/$arch/wlanpatch-$arch.ko
     [ -f "$ko" ] || return 0
     d=$DIST/$arch
@@ -28,13 +29,15 @@ emit() {
     sed -e "s|@KO@|wlanpatch-$arch.ko|g" \
         -e "s|@SHA@|$sha|g" \
         -e "s|@KERNEL@|$kernel|g" \
+        -e "s|@WLAN@|$wlan|g" \
         "$BASE/deploy/manifest.env.in" > "$d/manifest.env"
     echo "packaged $arch (sha $sha)"
 }
 
-emit mips 2.6.32.24
-emit ppc  2.6.32.24
-emit arm  3.14.43
+emit mips  2.6.32.24 1
+emit ppc   2.6.32.24 1
+emit arm   3.14.43   1
+emit arm44 4.4.60    0
 
 ( cd "$DIST" && find . -type f ! -name SHA256SUMS -print0 \
     | sort -z | xargs -0 sha256sum > SHA256SUMS )

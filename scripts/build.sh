@@ -6,14 +6,15 @@
 # vendor module is needed.  wlanpatch.c (with the shared src/common engine)
 # supplies the patcher.  patch-module.py finalises the linked object.
 #
-# Usage: ARCH=mips|arm ./scripts/build.sh    (output: out/<arch>/wlanpatch-<arch>.ko)
+# Usage: ARCH=mips|ppc|arm|arm44 ./scripts/build.sh    (output: out/<arch>/wlanpatch-<arch>.ko)
 #
 # Requires the matching cross toolchain and python3:
 #   mips -> mips-linux-gnu-gcc / -ld        (apt: gcc-mips-linux-gnu)
-#   arm  -> arm-linux-gnueabi-gcc / -ld     (apt: gcc-arm-linux-gnueabi)
+#   ppc  -> powerpc-linux-gnu-gcc / -ld     (apt: gcc-powerpc-linux-gnu)
+#   arm, arm44 -> arm-linux-gnueabi-gcc / -ld   (apt: gcc-arm-linux-gnueabi)
 set -eu
 
-ARCH=${ARCH:?set ARCH=mips|arm}
+ARCH=${ARCH:?set ARCH=mips|ppc|arm|arm44}
 BASE=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 SRC=$BASE/src/$ARCH
 OUT=${OUT:-$BASE/out/$ARCH}
@@ -24,11 +25,11 @@ case "$ARCH" in
     mips)
         CC=${CC:-mips-linux-gnu-gcc}
         LD=${LD:-mips-linux-gnu-ld}
-        CFLAGS="-O2 -mabi=32 -march=mips32r2 -EB -mno-abicalls -fno-pic -G0 \
+        CFLAGS="-O2 -mabi=32 -march=mips32r2 -EB -mno-abicalls -mlong-calls -fno-pic -G0 \
             -fno-stack-protector -ffreestanding \
             -fno-unwind-tables -fno-asynchronous-unwind-tables"
         ;;
-    arm)
+    arm|arm44)
         CC=${CC:-arm-linux-gnueabi-gcc}
         LD=${LD:-arm-linux-gnueabi-ld}
         CFLAGS="-O2 -march=armv7-a -marm -mfloat-abi=soft -fno-pic \
@@ -43,7 +44,7 @@ case "$ARCH" in
             -fno-unwind-tables -fno-asynchronous-unwind-tables"
         ;;
     *)
-        echo "error: unknown ARCH=$ARCH (expected mips|arm|ppc)" >&2
+        echo "error: unknown ARCH=$ARCH (expected mips|ppc|arm|arm44)" >&2
         exit 1
         ;;
 esac
