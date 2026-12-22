@@ -38,6 +38,16 @@ verified before the write. This rewrite changes three bytes of the word, so the
 signature no longer matches afterwards — `rmmod` cannot revert it and a reboot
 reloads the stock driver.
 
+The same block is in SmartZone 5.2.2.0.2132 (R310, R500, R600 family) with
+`skb->data` at `0x114` instead of `0x108`, so two signatures are tried:
+
+| build | `lw` words at +24 and +28 |
+|---|---|
+| 3.x / ZD | `0x8ea20108`, `0x8ea50108` |
+| SZ 5.2.2.0.2132 | `0x8ea20114`, `0x8ea50114` |
+
+5.2.2.0.2122 does not have the block.
+
 ### ARM (3.14.43)
 
 The `ldrh`/`rev16`/`uxth`/`cmp #0x8100`/`bne` tail is identical across the
