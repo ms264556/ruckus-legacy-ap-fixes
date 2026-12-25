@@ -18,3 +18,5 @@ if ! $PY -c 'import unicorn' 2>/dev/null; then
     PY="$VENV/bin/python3"
 fi
 $PY "$HERE/test_sae_passthrough.py" "$@"
+$PY "$HERE/test_sae_rsn.py" "$@"
+$PY "$HERE/test_sae_rule.py" "$@"
