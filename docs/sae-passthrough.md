@@ -336,4 +336,74 @@ Module of commit efee6f7 (sha256 d42dc763...81f6b), loaded by hand into tmpfs af
   Next: find the `process AUTH from` reference and every writer of that counter in the wasp `wlan.ko`, and run the
   test with a node and VAP as the device has them (unassociated station, association id 0, protection required).
 
-Until that is found and a client joins, the rule set must not be offered: stage a is not proven on a device.
+That run's conclusion stood until the cause was found (next section) and a client joined (the second run, below).
+
+### Root cause (found 2026-12-26): the branch tested the sequence number
+
+wasp `wlan.ko` `d8595bbcaec7`, `.text.ieee80211_input` (offsets within that section):
+
+```
+3e1c..3e64  alg -> s3, seq -> v1, status -> s5
+3e60/3e6c   alg 0 or 0x80 with seq 1 -> 3e80 ... 3fc8 jalr vap recv_mgmt -> j 4050
+3f28        bnel s3,2,3fd8 ; alg 2 -> 3f30 ... 3fc8 jalr vap recv_mgmt -> j 4050 (delay 3fd4: lhu v0,0x46(s1))
+3fd8..3fe8  the five rewritten words          4044  addiu v0,1 ; j 474c ; sw v0,0x1cc(s0)   count and free
+4050        andi v0,0x3fff ; beqz -> 4238 jalr net80211_tac_xmit_to_ac_stamgr(a0 = skb, s6)
+```
+
+The module wrote `0x5062001c` at 0x3fdc. That is `beql v1,v0,0x4050`: register 3, the sequence number, not
+register 19 (`s3`), the algorithm. An SAE Commit has sequence 1 and a Confirm 2, so the branch never went and
+every SAE frame took `b 0x4044`: counted at `vap+0x1cc` (`80211stats`: "rx w/ unsupported auth alg"; the AP's own
+handler adds to the same counter at `ieee80211_recv_mgmt`+0x4388, which is why the name fits), freed, nothing
+handed up, and no `AUTH frame, alg=` line because the rewrite removed that print. The correct word is `0x5262001c`.
+All of the device's observations follow from the one word. The emulation had passed because the test assembled its
+own, correct, words; it now reads them from `src/mips/wlanpatch.c` and, with the old word, fails as the device did
+(SAE: drop, counter +1; open with sequence 3: forwarded).
+
+Compared with a forwarding driver (10.3.1 scorpion `f48939390eff`, `ieee80211_input` 0x1ef44-0x1efdc): there alg 3
+with any sequence goes `li v0,3 ; bnel s3,v0` -> `[AUTH] AUTH is SAE` -> the VAP's `recv_mgmt` -> the same forward
+label. Its `recv_mgmt` SAE case (0x13978-0x13a54) takes a node (`dup_bss` or a reference), stores 3 in the node's
+auth-algorithm byte, sets node flag 0x20, raises ccd event 2 and returns: no reply, no state. In 10.1.2 the node and
+flag 0x20 are already made by `ieee80211_input` before the dispatch (0x3d5c-0x3dbc), and `recv_mgmt` must not be
+called (it would count the frame and answer status 13). So the patch goes straight to the forward label; what it
+does not do is the ccd event and the algorithm byte, which stays as the node had it (0 for a new node; nothing in
+10.1.2 knows 3). Downwards, `net80211_tac_xmit_to_sta` sends any management frame from the controller as it is
+(0xcc-0x40c; only Deauthentication and Disassociation get the protected bit), so SAE Commit and Confirm replies
+need nothing. At association, after `parse_rsn`, the only management-protection test is "MFP Violation"
+(`recv_mgmt` 0x56bc-0x56e8: the BSS requires it and the station is not capable, or the station requires without
+being capable); nothing there depends on the key management.
+
+### What the tests now run
+
+`tests/sae-passthrough/test_sae_passthrough.py` starts at the node flag update, with a node, its VAP, the debug
+word and the counter in memory, and runs to the `jalr net80211_tac_xmit_to_ac_stamgr`, checking its argument is the
+frame, which calls were made on the way and what was counted: SAE with sequence 1, 2, 3, several status codes, with
+and without an association id, debug on and off; every other algorithm and sequence against the shipped driver;
+and each prefix of the five writes (the receive path may run between them, on load and on unload).
+
+`rmmod` now puts the seven stock words back (the first module left them in the driver).
+
+## Device run, 2026-12-26 (second): ZF7372 (wasp), 10.1.2.0.318 - WPA3 clients join
+
+Module of commit 33c7b19 (sha256 c0baee9c5197...4100, built with scripts/build.sh, Debian gcc 14.2), loaded by hand from
+tmpfs after `rmmod` of the module the AP loads at boot (an older `wlanpatch`, matched=0):
+`insmod /tmp/wlanpatch-mips-sae.ko wlan_base=0xc07ca000 wlan_size=1131066 sae=1` ->
+`wlanpatch: sae matched=3 written=7 already=0 failed=0`, no oops, the four BSSs stay up.
+
+| step | result | what was seen |
+|---|---|---|
+| load: old module out, this one in with `sae=1` | pass | `sae matched=3 written=7 already=0 failed=0`, no oops, BSSs up |
+| controller detects the patch, adds the WPA3 WLAN | pass | "reports its driver's SAE patch as Patched" 56 s after the load; both radios `get_keymgtalgs` 256, `get_rsncaps` 192 |
+| WPA3 client, 5 GHz (Windows 11, MT7921) | pass | on the AP's BSSID; controller "completed SAE (group 19)", 4-way handshake with key management SAE; ping 64/64 over 65 s |
+| WPA3 client, 2.4 GHz | pass | the same; ping 64/64 |
+| reconnect | pass | leave and join again on each band, SAE completed each time, ping 64/64 and 63/63 |
+| management frame protection | pass | the AP's station list has the client with `PMF`, `RSN AES AES Unknown` (the slot's name in this release) |
+| WPA2 and open on the patched AP | pass | both bands, ping 64/64 each |
+| counters and log | pass | `rx w/ unsupported auth alg` stays 0 on the WPA3 VAPs through eight SAE joins; no oops |
+| `rmmod` | pass | rc 0, no oops, BSSs up; a WPA3 attempt then fails and the WPA3 VAP counts 10 unsupported-algorithm frames: the stock words are back without a reboot |
+| reboot | pass | the AP loads what it loaded before, joins, the controller reads Stock |
+
+Not looked at on the device: the beacon of the WPA3 VAP after `rmmod` (the neighbour AP's scan table was empty at
+that moment); a WPA3 client other than this Windows one; the scorpion and 11ac-wasp builds (same rule, other `ni`
+register, emulation only).
+
+The module name is `wlanpatch` whichever build it is, so only one can be loaded: unload the one in place first.
