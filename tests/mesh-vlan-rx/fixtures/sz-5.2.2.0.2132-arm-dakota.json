@@ -1,0 +1,65 @@
+{
+ "name": "sz-5.2.2.0.2132-arm-dakota",
+ "firmware": "SmartZone 5.2.2.0.2132 R510 family image",
+ "driver": "wlan.ko",
+ "driver_sha256": "e3c95231bcc9666a616b0e8efea0ae1f369bf1e7d20fa07e4fd5a42fac06b65e",
+ "driver_size": 851932,
+ "build_id": "114cddb78c9b456b11daeca323337b045a4a0da1",
+ "arch": "arm",
+ "site": 74180,
+ "entry": 74180,
+ "exit": 74224,
+ "layout": {
+  "skb_reg": 6,
+  "data": 292,
+  "len": 184,
+  "vap_reg": 7,
+  "flags": 1124,
+  "mesh_flag": 1073741824
+ },
+ "chunks": [
+  {
+   "what": "site",
+   "addr": 74180,
+   "hex": "243196e5bc30d3e1b33fbfe67330ffe6810c53e30200001a643497e5010113e36d08001a0800a0e10610a0e1c9efffeb"
+  },
+  {
+   "what": "guarded",
+   "addr": 82848,
+   "hex": "0600a0e1feffffeb241196e5b231d1e1b33fbfe67330ffe6020b53e30500000a062800e3020053e10200000add2608e3020053e183f7ff1a1020a0e3020081e2feffffeb0210a0e30600a0e1feffffeb0c3196e5240196e5422fa0e3201196e5000053e3001061e0b21086e175f7ff0acc20d6e5020012e30400000a1c2196e5282092e57220ffe6010052e36df7ff1a0020a0e3002083e56af7ffea"
+  },
+  {
+   "what": "check_l2uf_hw_padding",
+   "addr": 66076,
+   "hex": "0dc0a0e118d82de904b04ce2241190e50040a0e1b031d1e1b33fbfe67330ffe6060c53e318a89d28b83090e5190053e318a89d98140071e318a89d081430d1e5000053e318a89d181530d1e5000053e318a89d181630d1e5f50053e318a89d181020a0e3020081e2feffffeb0210a0e30400a0e1feffffeb241194e5202194e5000054e3423fa0e3012062e0b32084e118a89d080c3194e5000053e318a89d08cc20d4e5020012e30400000a1c2194e5282092e57220ffe6010052e318a89d180020a0e3002083e518a89de8"
+  }
+ ],
+ "relocs": [
+  {
+   "addr": 82852,
+   "type": 28,
+   "sym": "check_l2uf_hw_padding",
+   "text": 66076
+  },
+  {
+   "addr": 82912,
+   "type": 28,
+   "sym": "memmove"
+  },
+  {
+   "addr": 82924,
+   "type": 28,
+   "sym": "skb_pull"
+  },
+  {
+   "addr": 66180,
+   "type": 28,
+   "sym": "memmove"
+  },
+  {
+   "addr": 66192,
+   "type": 28,
+   "sym": "skb_pull"
+  }
+ ]
+}

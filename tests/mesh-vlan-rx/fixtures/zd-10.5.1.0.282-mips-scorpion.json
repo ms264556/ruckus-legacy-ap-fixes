@@ -1,0 +1,99 @@
+{
+ "name": "zd-10.5.1.0.282-mips-scorpion",
+ "firmware": "ZoneDirector 10.5.1.0.282 ap-11n-scorpion (R600 family)",
+ "driver": "wlan.ko",
+ "driver_sha256": "93fdbc15992827f1e8d0f2ed954260f54ca923c3a7f04838ba4311a08d0faff7",
+ "driver_size": 932612,
+ "build_id": "6969788edb6227e4ad1abd4f642d7fa4cc59a082",
+ "arch": "mips",
+ "site": 124876,
+ "entry": 124772,
+ "exit": 126340,
+ "layout": {
+  "skb_reg": 21,
+  "data": 264,
+  "len": 164,
+  "prefix": 64
+ },
+ "chunks": [
+  {
+   "what": "site",
+   "addr": 124772,
+   "hex": "3c02000026b4005424500000306304001060003b26b10068240500400200f80902a0202114400010004018213c0200008c420000104000523c02000012a0005102a020218ea200f85040004e3c0200003c0500003c06000024a5000024c635e808007a3424070d339042000c9063000d0002120000621825340281005462000b8ea201088ea501083c02000024060010244200000040f80924a40002240500020200f80902a020218ea2010812a0000faea200ec8ea400f05080000d8e2200008ea200b87c42078050400008ac8000008ea20100240300018c4200008c4200003042ffff50430001ac8000008e2200002403fbff0043102408007b61ae220000"
+  }
+ ],
+ "relocs": [
+  {
+   "addr": 124848,
+   "type": 5,
+   "sym": "consume_skb"
+  },
+  {
+   "addr": 124828,
+   "type": 5,
+   "sym": "consume_skb"
+  },
+  {
+   "addr": 124772,
+   "type": 5,
+   "sym": "skb_pull"
+  },
+  {
+   "addr": 124780,
+   "type": 6,
+   "sym": "skb_pull"
+  },
+  {
+   "addr": 124816,
+   "type": 5,
+   "sym": "pkt_trace_enable"
+  },
+  {
+   "addr": 124820,
+   "type": 6,
+   "sym": "pkt_trace_enable"
+  },
+  {
+   "addr": 124852,
+   "type": 5,
+   "sym": "$LC274"
+  },
+  {
+   "addr": 124860,
+   "type": 6,
+   "sym": "$LC274"
+  },
+  {
+   "addr": 124856,
+   "type": 5,
+   "sym": ".rodata"
+  },
+  {
+   "addr": 124864,
+   "type": 6,
+   "sym": ".rodata"
+  },
+  {
+   "addr": 124868,
+   "type": 4,
+   "sym": ".text",
+   "text": 0
+  },
+  {
+   "addr": 124908,
+   "type": 5,
+   "sym": "memmove"
+  },
+  {
+   "addr": 124916,
+   "type": 6,
+   "sym": "memmove"
+  },
+  {
+   "addr": 125020,
+   "type": 4,
+   "sym": ".text",
+   "text": 0
+  }
+ ]
+}

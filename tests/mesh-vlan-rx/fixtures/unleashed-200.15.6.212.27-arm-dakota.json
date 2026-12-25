@@ -1,0 +1,70 @@
+{
+ "name": "unleashed-200.15.6.212.27-arm-dakota",
+ "firmware": "Unleashed 200.15.6.212.27 R510 family image",
+ "driver": "wlan.ko",
+ "driver_sha256": "7573a6d583f6b1a2908bdc4b9752427871c4f0b3e4267de2ed7469a6e846ef1a",
+ "driver_size": 896308,
+ "build_id": "8cd7c4d454b25dbf897d893c2d7e597e7159c3c4",
+ "arch": "arm",
+ "site": 72380,
+ "entry": 72380,
+ "exit": 72424,
+ "layout": {
+  "skb_reg": 4,
+  "data": 280,
+  "len": 172,
+  "vap_reg": 7,
+  "flags": 1156,
+  "mesh_flag": 1073741824
+ },
+ "chunks": [
+  {
+   "what": "site",
+   "addr": 72380,
+   "hex": "183194e5bc30d3e1b33fbfe67330ffe6810c53e30200001a843497e5010113e3f205001a0500a0e10410a0e1feffffeb"
+  },
+  {
+   "what": "guarded",
+   "addr": 78508,
+   "hex": "0400a0e1feffffeb181194e5b231d1e1b33fbfe67330ffe6020b53e30500000a062800e3020053e10200000add2608e3020053e1fef9ff1a1020a0e3020081e2feffffeb0210a0e30400a0e1feffffeb003194e5181194e5142194e5000053e3012062e0bc2fc4e1f1f9ff0ac020d4e5020012e30400000a102194e5282092e57220ffe6010052e3e9f9ff1a0020a0e3002083e5e6f9ffea"
+  },
+  {
+   "what": "check_l2uf_hw_padding",
+   "addr": 63120,
+   "hex": "0dc0a0e118d82de904b04ce2181190e50040a0e1b031d1e1b33fbfe67330ffe6060c53e318a89d28ac3090e5190053e318a89d98140071e318a89d081430d1e5000053e318a89d181530d1e5000053e318a89d181630d1e5f50053e318a89d181020a0e3020081e2feffffeb0400a0e10210a0e3feffffeb182194e5143194e5000054e3023063e0bc3fc4e118a89d08003194e5000053e318a89d08c020d4e5020012e30400000a102194e5282092e57220ffe6010052e318a89d180020a0e3002083e518a89de8"
+  }
+ ],
+ "relocs": [
+  {
+   "addr": 72424,
+   "type": 28,
+   "sym": "ieee80211_deliver_data"
+  },
+  {
+   "addr": 78512,
+   "type": 28,
+   "sym": "check_l2uf_hw_padding",
+   "text": 63120
+  },
+  {
+   "addr": 78572,
+   "type": 28,
+   "sym": "memmove"
+  },
+  {
+   "addr": 78584,
+   "type": 28,
+   "sym": "skb_pull"
+  },
+  {
+   "addr": 63224,
+   "type": 28,
+   "sym": "memmove"
+  },
+  {
+   "addr": 63236,
+   "type": 28,
+   "sym": "skb_pull"
+  }
+ ]
+}

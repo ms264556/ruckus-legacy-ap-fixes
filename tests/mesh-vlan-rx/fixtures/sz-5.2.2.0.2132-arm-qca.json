@@ -1,0 +1,65 @@
+{
+ "name": "sz-5.2.2.0.2132-arm-qca",
+ "firmware": "SmartZone 5.2.2.0.2132 R710 family image",
+ "driver": "wlan.ko",
+ "driver_sha256": "39d56a75e4cfddad95db04ba85e7fc960f28c79292f1aca52e10d225cde9a528",
+ "driver_size": 857756,
+ "build_id": "435d189e50e5b85838900fe24d816c942cde5d58",
+ "arch": "arm",
+ "site": 82460,
+ "entry": 82460,
+ "exit": 82504,
+ "layout": {
+  "skb_reg": 6,
+  "data": 292,
+  "len": 184,
+  "vap_reg": 7,
+  "flags": 1124,
+  "mesh_flag": 1073741824
+ },
+ "chunks": [
+  {
+   "what": "site",
+   "addr": 82460,
+   "hex": "243196e5bc30d3e1b33fbfe67330ffe6810c53e30200001a643497e5010113e36d08001a0800a0e10610a0e1c7efffeb"
+  },
+  {
+   "what": "guarded",
+   "addr": 91128,
+   "hex": "0600a0e1feffffeb241196e5b231d1e1b33fbfe67330ffe6020b53e30500000a062800e3020053e10200000add2608e3020053e183f7ff1a1020a0e3020081e2feffffeb0210a0e30600a0e1feffffeb0c3196e5240196e5422fa0e3201196e5000053e3001061e0b21086e175f7ff0acc20d6e5020012e30400000a1c2196e5282092e57220ffe6010052e36df7ff1a0020a0e3002083e56af7ffea"
+  },
+  {
+   "what": "check_l2uf_hw_padding",
+   "addr": 74348,
+   "hex": "0dc0a0e118d82de904b04ce2241190e50040a0e1b031d1e1b33fbfe67330ffe6060c53e318a89d28b83090e5190053e318a89d98140071e318a89d081430d1e5000053e318a89d181530d1e5000053e318a89d181630d1e5f50053e318a89d181020a0e3020081e2feffffeb0210a0e30400a0e1feffffeb241194e5202194e5000054e3423fa0e3012062e0b32084e118a89d080c3194e5000053e318a89d08cc20d4e5020012e30400000a1c2194e5282092e57220ffe6010052e318a89d180020a0e3002083e518a89de8"
+  }
+ ],
+ "relocs": [
+  {
+   "addr": 91132,
+   "type": 28,
+   "sym": "check_l2uf_hw_padding",
+   "text": 74348
+  },
+  {
+   "addr": 91192,
+   "type": 28,
+   "sym": "memmove"
+  },
+  {
+   "addr": 91204,
+   "type": 28,
+   "sym": "skb_pull"
+  },
+  {
+   "addr": 74452,
+   "type": 28,
+   "sym": "memmove"
+  },
+  {
+   "addr": 74464,
+   "type": 28,
+   "sym": "skb_pull"
+  }
+ ]
+}

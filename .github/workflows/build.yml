@@ -49,6 +49,9 @@ jobs:
           ARCH=arm  ./scripts/build.sh
           ARCH=arm44 ./scripts/build.sh
 
+      - name: Test the mesh-vlan-rx rules on the driver code
+        run: ./tests/mesh-vlan-rx/run.sh
+
       - name: Test the mesh-gari hooks
         run: ./tests/mesh-gari/run.sh
 

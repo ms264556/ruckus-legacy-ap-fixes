@@ -1,0 +1,99 @@
+{
+ "name": "sz-5.2.2.0.2132-mips-scorpion",
+ "firmware": "SmartZone 5.2.2.0.2132 R600 family image",
+ "driver": "wlan.ko",
+ "driver_sha256": "7905c02d3c1daa5ad602693eb4071c17f3fa09b8b8005ad10660a2f206143b00",
+ "driver_size": 883136,
+ "build_id": "35863492f6286f6e9741b4e037c2ccc393e8bca1",
+ "arch": "mips",
+ "site": 127956,
+ "entry": 127852,
+ "exit": 129240,
+ "layout": {
+  "skb_reg": 21,
+  "data": 276,
+  "len": 176,
+  "prefix": 64
+ },
+ "chunks": [
+  {
+   "what": "site",
+   "addr": 127852,
+   "hex": "3c02000026b3005824500000306304001060003b26b1006c240500400200f80902a0202114400010004018213c0200008c420000104000523c02000012a0005102a020218ea201045040004e3c0200003c0500003c06000024a5000024c635ec08007d3624070d319042000c9063000d0002120000621825340281005462000b8ea201148ea501143c02000024060010244200000040f80924a40002240500020200f80902a020218ea2011412a0000faea200f88ea400fc5080000d8e2200008ea200c47c42078050400008ac8000008ea2010c240300018c4200008c4200003042ffff50430001ac8000008e2200002403fbff0043102408007e36ae220000"
+  }
+ ],
+ "relocs": [
+  {
+   "addr": 127928,
+   "type": 5,
+   "sym": "consume_skb"
+  },
+  {
+   "addr": 127908,
+   "type": 5,
+   "sym": "consume_skb"
+  },
+  {
+   "addr": 127932,
+   "type": 5,
+   "sym": "$LC280"
+  },
+  {
+   "addr": 127852,
+   "type": 5,
+   "sym": "skb_pull"
+  },
+  {
+   "addr": 127860,
+   "type": 6,
+   "sym": "skb_pull"
+  },
+  {
+   "addr": 127896,
+   "type": 5,
+   "sym": "pkt_trace_enable"
+  },
+  {
+   "addr": 127900,
+   "type": 6,
+   "sym": "pkt_trace_enable"
+  },
+  {
+   "addr": 127940,
+   "type": 6,
+   "sym": "$LC280"
+  },
+  {
+   "addr": 127936,
+   "type": 5,
+   "sym": ".rodata"
+  },
+  {
+   "addr": 127944,
+   "type": 6,
+   "sym": ".rodata"
+  },
+  {
+   "addr": 127948,
+   "type": 4,
+   "sym": ".text",
+   "text": 0
+  },
+  {
+   "addr": 127988,
+   "type": 5,
+   "sym": "memmove"
+  },
+  {
+   "addr": 127996,
+   "type": 6,
+   "sym": "memmove"
+  },
+  {
+   "addr": 128100,
+   "type": 4,
+   "sym": ".text",
+   "text": 0
+  }
+ ]
+}
