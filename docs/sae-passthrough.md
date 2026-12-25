@@ -87,13 +87,12 @@ carry no relocation [F]:
 | +0x0c | `56600004` | `10000017`* | `b <count tail>` |
 | +0x10 | `24020001` | `8e0201cc` | `lw v0,0x1cc(vap)` delay slot: reload the drop counter |
 
-The branch displacements are a pure function of the window's address, so one
-`struct rule` per build, keyed by the driver SHA-256 (the 20-byte stock window
-occurs exactly once in each file and is byte-identical across the four MIPS
-builds — the per-build word is the `lhu` ni register and the two displacements).
-Each 10.1.2/200.7 MIPS file: one match [F]. The window is **absent in 10.5.1**
-(recompiled) and **present but dead in 10.3.1** (alg 3 is intercepted earlier;
-applying the edits there is behaviour-preserving — proven [E]).
+The two branch displacements are relative to the block, so the same on every build (`0x1c` to the forward
+label, `0x17` to the count tail); the per-build word is the `lhu` with the build's ni register. The module
+(section 8) finds the block by a 24-byte signature that starts one word earlier, at the stock `lhu v0,0x46(ni)`,
+and has one rule per ni register; it does not read the driver's SHA-256. Each 10.1.2/200.7 MIPS file: one match
+[F]. The five-word block is **absent in 10.5.1** (recompiled) and **present but dead in 10.3.1** (alg 3 is taken
+out earlier); the module's 24-byte signature matches neither, so nothing is written there [E].
 
 ARM (qca/dakota) — alg = `sl`, seq = `r0`, ni/skb = `r6`/`r4`; 3 edits [F]:
 ```
@@ -199,11 +198,9 @@ Prereqs: a ZF7372 (wasp) joined to a real ZoneDirector 10.1.2 container, and an
 R700 on 10.3.1 as the already-working control. Do **not** touch lab devices from
 this study; this is the runbook for whoever does.
 
-1. **Load the patch.** Build `wlanpatch-mips.ko` with the wasp rule, deploy via
-   the existing start hook (`insmod wlanpatch-mips.ko wlan_base=… wlan_size=…`
-   from `/proc/modules`). Confirm in the AP log: rule matched=1, written=5,
-   failed=0. Verify stock-vs-patched at the five offsets with `/dev/kmem` or a
-   fresh `objdump` of the live module if available.
+1. **Load the patch.** `insmod wlanpatch-mips.ko wlan_base=… wlan_size=… sae=1` with base and size from
+   `/proc/modules`, after unloading any `wlanpatch` already there (`deploy/hook.sh` does not pass `sae=1`).
+   Confirm in the AP log: `wlanpatch: sae matched=3 written=7 already=0 failed=0`.
 2. **Controller config.** Push a WPA3-SAE WLAN with the 10.1.2 encodings from §4
    (1-byte AKM = 0x08, VAP PMF byte = 2, Update WLAN IGTK cipher 8 index 4) plus
    the rodata/`parse_rsn` edits in the module. Confirm the beacon on air carries
@@ -228,9 +225,9 @@ this study; this is the runbook for whoever does.
   located (no `00-0F-AC:8` constant, `parse_rsn` not a named symbol); stage a is
   3 edits [F] but stages b/c are **[O]**.
 - PPC and Unleashed-200.7 stages b/c: edits designed by analogy, **not emulated**.
-- `parse_rsn` accept-set and `setup_rsn_ie` rodata edits are located [F] and
-  designed [I] but only stage a is proven in emulation; a parse_rsn/setup_rsn_ie
-  emulation harness is the natural next step.
+- `deploy/hook.sh` loads the module without `sae=1`: an AP gets the rule set only by hand so far.
+- A failed SAE apply returns an error from `insmod` after the mesh-vlan-rx / mcs-htcap edits of the same load were
+  written; those stay until reboot (they are the fixes the AP would have anyway).
 - Whether the 10.3.1/10.5.1 controller's WPA3 MICs/KDF are byte-identical on
   10.1.2 is assumed (crypto is controller-side and firmware-independent) [I].
 

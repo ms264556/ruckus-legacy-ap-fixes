@@ -379,13 +379,6 @@ static void sae_write(const struct rule *r, const u8 *w, struct mp_tally *t)
     }
 }
 
-/*
- * Apply the sae-passthrough edits all-or-nothing.  Returns:
- *    1  applied (a matching, verifiable build)
- *    0  not a target build (no sae site present) - leave stock, no error
- *   -1  a target build but a site is missing or a stock word is wrong - refuse
- *       (write nothing) and surface as a failure.
- */
 /* Put the stock words back, last written first.  Only a word that still holds
  * what this module wrote is touched. */
 static void sae_revert(void)
@@ -405,6 +398,17 @@ static void sae_revert(void)
     }
 }
 
+/*
+ * Apply the sae-passthrough edits all-or-nothing.  Returns:
+ *    1  applied (a matching, verifiable build)
+ *    0  not a complete target (a site is absent) - leave stock, no error.  A
+ *       driver that already holds the edits is one of these: every signature
+ *       contains its stock words, so nothing matches and nothing is written
+ *       (rmmod puts the stock words back, so only a second load without an
+ *       unload in between could meet one, and the module name allows one load).
+ *   -1  a site is present but holds an unexpected word - refuse (write nothing)
+ *       and surface as a failure.
+ */
 static int sae_apply(unsigned long base, unsigned long size, struct mp_tally *t)
 {
     const u8 *b = (const u8 *)base;
