@@ -314,3 +314,26 @@ lwapp-zd-10.1.2.md` (real-capture [V] facts):
   installs it regardless of AKM.
 - Then run SAE Commit/Confirm and the 4-way handshake exactly as on 10.5.1;
   the forwarded SAE auth frames arrive via the patched receive path.
+
+## Device run, 2026-12-26: ZF7372 (wasp), 10.1.2.0.318 - stage a FAILS on the device
+
+Module of commit efee6f7 (sha256 d42dc763...81f6b), loaded by hand into tmpfs after `rmmod` of the boot-time module:
+`insmod wlanpatch-mips.ko wlan_base=0xc07ca000 wlan_size=1131066 sae=1`. Driver sha256 d8595bbcaec7... (as the fixture).
+
+- Passed: `wlanpatch: sae matched=3 written=7 already=0 failed=0`, no oops, BSSs stay up, WPA2 and open clients
+  join on both bands. Stage b on air: the WPA3 VAPs read `get_keymgtalgs` 256 and `get_rsncaps` 192, an H510's scan
+  table lists them `RSN AES AES SAE`; WPA2 VAPs unchanged (4 / 0, `PSK`). A reboot returns the stock driver.
+- Failed: a Windows 11 WPA3-SAE client (MT7921) joins on neither band. Nothing of it reaches the controller (no
+  data-channel frame from the AP in the capture). `80211stats`: every Authentication frame adds one to
+  `rx w/ unsupported auth alg` (20 for one attempt on 2.4 GHz, 10 on 5 GHz). With `80211debug +auth +assoc +input`
+  the driver prints, per frame, `[AUTH] process AUTH from <client> (VAP node)` then `(non-VAP node)`, and never the
+  stock block's `[AUTH] AUTH frame, alg=`; then `station with aid 0 leaves`.
+- Not explained. What is known: on wasp the rewritten block is entered only by the `bnel s3,v0` at 0x103f28; the
+  forward label (0x104050) goes on with `andi v0,0x3fff ; beqz v0 -> 0x104238 (net80211_tac_xmit_to_ac_stamgr)`.
+  `tests/sae-passthrough` stops at the forward label, with a zeroed VAP and node and every call stubbed, so nothing
+  after the label and no state-dependent branch before it has been run; the `process AUTH from` message and the
+  counter named `rx w/ unsupported auth alg` are not in the path section 2 describes and their code was not located.
+  Next: find the `process AUTH from` reference and every writer of that counter in the wasp `wlan.ko`, and run the
+  test with a node and VAP as the device has them (unassociated station, association id 0, protection required).
+
+Until that is found and a client joins, the rule set must not be offered: stage a is not proven on a device.
