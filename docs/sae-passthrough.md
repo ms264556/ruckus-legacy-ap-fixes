@@ -82,7 +82,7 @@ carry no relocation [F]:
 | off in window | stock | patched | meaning |
 |---|---|---|---|
 | +0x00 | `7c420580` | `24020003` | `li v0,3` |
-| +0x04 | `50400019` | `5062001c`* | `beql s3,v0,<forward>` (*displacement per build) |
+| +0x04 | `50400019` | `5262001c`* | `beql s3,v0,<forward>` (*displacement per build; s3 is register 19 — `5062001c` would test v1, the sequence number, see the device runs) |
 | +0x08 | `8e0201cc` | `9642/9622 0046`† | `lhu v0,0x46(ni)` delay slot: ni->associd (†ni=s2 scor/11ac/u7, s1 wasp) |
 | +0x0c | `56600004` | `10000017`* | `b <count tail>` |
 | +0x10 | `24020001` | `8e0201cc` | `lw v0,0x1cc(vap)` delay slot: reload the drop counter |
