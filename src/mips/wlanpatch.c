@@ -230,6 +230,7 @@ static const struct edit edit_mcs_b[] = {
  * Opt-in via the `sae` module parameter and applied all-or-nothing: on a
  * matching build, either all seven edits land or none do.  Inert on every
  * other build (no site matches) and with sae=0 (not attempted at all).
+ * rmmod puts the seven stock words back.
  */
 
 /* stage a - the 24-byte Authentication-dispatch window, ni = s2 variant
@@ -256,17 +257,28 @@ static const u8 msk_sae_recv[24] = {
 };
 /* Edits at window offset +4..+0x14 (block+0x00..block+0x10).  The forward and
  * count-tail branch displacements are relative to the block, so constant across
- * builds; only the injected associd load (+0xc) carries the per-build ni. */
+ * builds; only the injected associd load (+0xc) carries the per-build ni.
+ *
+ * The branch tests s3 (register 19), which holds the algorithm on every one of
+ * these builds: the stock `bnel s3,zero` two words on is the driver's own test
+ * of it.  v1 (register 3) holds the sequence number here; the first module
+ * wrote 0x5062001c, `beql v1,v0`, and so forwarded nothing on the ZF7372 (SAE
+ * Commit is sequence 1, Confirm 2) while counting every SAE frame.
+ *
+ * The words are written one at a time and the receive path can run in between.
+ * After each prefix of the five writes every frame still ends at the hand-up
+ * call or at the count-and-drop exit (tests/sae-passthrough runs each prefix),
+ * so neither loading nor unloading needs the receive path stopped. */
 static const struct edit edit_sae_recv_s2[] = {
     {  4, 0x7c420580u, 0x24020003u },   /* li   v0,3                              */
-    {  8, 0x50400019u, 0x5062001cu },   /* beql s3,v0,<forward>                   */
+    {  8, 0x50400019u, 0x5262001cu },   /* beql s3,v0,<forward>  (s3 = algorithm)  */
     { 12, 0x8e0201ccu, 0x96420046u },   /* lhu  v0,0x46(s2)  (delay slot: associd)*/
     { 16, 0x56600004u, 0x10000017u },   /* b    <count-and-drop tail>             */
     { 20, 0x24020001u, 0x8e0201ccu },   /* lw   v0,0x1cc(s0) (delay slot: counter)*/
 };
 static const struct edit edit_sae_recv_s1[] = {
     {  4, 0x7c420580u, 0x24020003u },
-    {  8, 0x50400019u, 0x5062001cu },
+    {  8, 0x50400019u, 0x5262001cu },
     { 12, 0x8e0201ccu, 0x96220046u },   /* lhu  v0,0x46(s1)                       */
     { 16, 0x56600004u, 0x10000017u },
     { 20, 0x24020001u, 0x8e0201ccu },
@@ -344,10 +356,18 @@ static int sae_check(const struct rule *r, const u8 *base, u32 size, const u8 **
     return 1;
 }
 
+/* Where sae_apply() wrote, for cleanup_module(): the receive words are not in
+ * any signature once patched, so the sites are remembered, not searched for. */
+static const struct rule *sae_done_rule[3];
+static const u8 *sae_done_at[3];
+static u32 sae_done;
+
 static void sae_write(const struct rule *r, const u8 *w, struct mp_tally *t)
 {
     u32 ei;
 
+    sae_done_rule[sae_done] = r;
+    sae_done_at[sae_done++] = w;
     t->matched++;
     for (ei = 0; ei < r->n_edits; ei++) {
         const struct edit *e = &r->edits[ei];
@@ -366,6 +386,25 @@ static void sae_write(const struct rule *r, const u8 *w, struct mp_tally *t)
  *   -1  a target build but a site is missing or a stock word is wrong - refuse
  *       (write nothing) and surface as a failure.
  */
+/* Put the stock words back, last written first.  Only a word that still holds
+ * what this module wrote is touched. */
+static void sae_revert(void)
+{
+    while (sae_done) {
+        const struct rule *r = sae_done_rule[--sae_done];
+        u32 ei = r->n_edits;
+
+        while (ei--) {
+            const struct edit *e = &r->edits[ei];
+            volatile u32 *p = (volatile u32 *)(sae_done_at[sae_done] + e->off);
+            if (*p == e->patched) {
+                *p = e->stock;
+                wlanpatch_flush(p);
+            }
+        }
+    }
+}
+
 static int sae_apply(unsigned long base, unsigned long size, struct mp_tally *t)
 {
     const u8 *b = (const u8 *)base;
@@ -440,6 +479,10 @@ int init_module(void)
                st.matched, st.written, st.already, st.failed);
         if (sae_rc < 0)
             return -5;              /* -EIO: a target build, but a site was wrong: refused */
+        if (st.failed) {
+            sae_revert();           /* a write did not read back: all or nothing */
+            return -5;
+        }
     }
 
     if (!mg_start() && !t.matched && sae_rc <= 0)
@@ -450,5 +493,6 @@ int init_module(void)
 void cleanup_module(void)
 {
     mg_stop();
+    sae_revert();
     mp_revert(rules, N_RULES, wlan_base, wlan_size);
 }

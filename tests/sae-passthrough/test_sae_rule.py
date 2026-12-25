@@ -21,11 +21,11 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-RECV_SIG_S2 = bytes.fromhex("964200467c420580504000198e0201cc5660000424020001")
-RECV_SIG_S1 = bytes.fromhex("962200467c420580504000198e0201cc5660000424020001")
-RECV_EDITS = [(4, 0x7C420580), (8, 0x50400019), (12, None), (16, 0x56600004), (20, 0x24020001)]
-RODATA_SIG = bytes.fromhex("000fac06000fac05000fac04000fac03000fac02000fac01")
-PARSE_SIG = bytes.fromhex("3c0205ac3c0303ac34550f003c0206ac24ac000234530f003c0204ac")
+import rules
+
+RECV_SIG_S2, RECV_SIG_S1 = (r.sig for r in rules.RECV)     # as src/mips/wlanpatch.c has them
+RODATA_SIG = rules.RODATA.sig
+PARSE_SIG = rules.PARSE.sig
 
 
 def all_bytes(fx):
@@ -65,7 +65,8 @@ def sae_apply(fx):
 def fixtures():
     out = []
     for p in sorted(glob.glob(os.path.join(HERE, "fixtures", "*.json"))):
-        out.append(json.load(open(p)))
+        with open(p) as fh:
+            out.append(json.load(fh))
     return out
 
 
@@ -82,6 +83,25 @@ class SaeRule(unittest.TestCase):
         for fx in fixtures():
             if "10.3.1" in fx["name"] or "10.5.1" in fx["name"] or "unleashed" in fx["name"]:
                 self.assertEqual(sae_apply(fx), "inert", fx["name"])
+
+    def test_seven_edits_each_on_its_stock_word(self):
+        """On a target the module's three rules hold seven edits, and every one
+        finds its stock word at its offset in the driver bytes."""
+        for fx in fixtures():
+            if fx["name"] not in self.TARGETS:
+                continue
+            blocks = all_bytes(fx)
+            total = 0
+            recv = [r for r in rules.RECV if find_once(blocks, r.sig)]
+            self.assertEqual(len(recv), 1, fx["name"])
+            for r in (recv[0], rules.RODATA, rules.PARSE):
+                load, off = find_once(blocks, r.sig)
+                data = next(b for l, b in blocks if l == load)
+                for eoff, stock, patched in r.edits:
+                    self.assertEqual(struct.unpack_from(">I", data, off + eoff)[0], stock, "%s %s+%d" % (fx["name"], r.name, eoff))
+                    self.assertNotEqual(stock, patched)
+                    total += 1
+            self.assertEqual(total, 7, fx["name"])
 
     def test_all_or_nothing_when_a_site_is_corrupted(self):
         """Corrupt one receive stock word in a target's bytes: the receive

@@ -30,11 +30,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # stage c (parse_rsn): the lone compare constant that recognises an incoming
 #   AKM suite 00-0F-AC:06 is repointed to 00-0F-AC:08, so a client's SAE suite
 #   maps to the same internal key-mgmt index (bit 0x100) the controller allows.
-RODATA_STOCK = bytes.fromhex("000fac06")
-RODATA_PATCHED = bytes.fromhex("000fac08")
-PARSE_STOCK = 0x3C0206AC          # lui v0,0x6ac   (builds the :06 constant)
-PARSE_PATCHED = 0x3C0208AC        # lui v0,0x8ac   (builds the :08 constant)
-PARSE_SITE = bytes.fromhex("3c0205ac3c0303ac34550f003c0206ac24ac000234530f003c0204ac")
+import rules
+
+# the words and the parse-site signature, as src/mips/wlanpatch.c has them
+(_, _RO_STOCK, _RO_PATCHED), = rules.RODATA.edits
+RODATA_STOCK = struct.pack(">I", _RO_STOCK)
+RODATA_PATCHED = struct.pack(">I", _RO_PATCHED)
+(PARSE_OFF, PARSE_STOCK, PARSE_PATCHED), = rules.PARSE.edits
+PARSE_SITE = rules.PARSE.sig
 
 
 def fixtures():
@@ -280,7 +283,7 @@ class StageC(unittest.TestCase):
         IEP = Emu.SCRATCH + 0x8000       # near the top of scratch; guard page follows
         if patched:
             c = chunk(fx, "ieee80211_parse_rsn")
-            off = bytearray.fromhex(c["hex"]).find(PARSE_SITE) + 12
+            off = bytearray.fromhex(c["hex"]).find(PARSE_SITE) + PARSE_OFF
             at = c["load"] + off
             assert struct.unpack(">I", uc.mem_read(at, 4))[0] == PARSE_STOCK
             uc.mem_write(at, struct.pack(">I", PARSE_PATCHED))
