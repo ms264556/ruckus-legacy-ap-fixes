@@ -233,3 +233,84 @@ this study; this is the runbook for whoever does.
   emulation harness is the natural next step.
 - Whether the 10.3.1/10.5.1 controller's WPA3 MICs/KDF are byte-identical on
   10.1.2 is assumed (crypto is controller-side and firmware-independent) [I].
+
+## 8. Implementation (Phase 1): the `sae-passthrough` MIPS rule set
+
+Implemented in `src/mips/wlanpatch.c` on the existing one-word-edit engine
+(`src/common/patch_engine.h`): verify stock, then write; recognise an
+already-patched word; flush with `synci`. Seven edits across three sites:
+
+- **stage a** (receive): a 24-byte window starting at the stock `lhu v0,0x46(ni)`
+  that precedes the discard block. That first word is the per-build
+  discriminator (ni = `s2` on scorpion/11ac-wasp/Unleashed-200.7, `s1` on wasp)
+  *and* the associd load injected into the branch delay slot — so exactly one of
+  the two receive variants matches a build. Five one-word edits.
+- **stage b** (rodata): the RSN AKM selector table's first entry (the key-mgmt
+  bit-0x100 slot) `00 0F AC 06` → `00 0F AC 08`. **Proven in emulation**
+  (`tests/sae-passthrough/test_sae_rsn.py`) that this word has a *single reader*
+  (`ieee80211_setup_rsn_ie`, the bit-0x100 path); the second `00 0F AC 06` in
+  .rodata (0x3b20, the group-management-cipher suite) is a different word and is
+  untouched; and a WLAN that does not set bit 0x100 emits a byte-identical IE.
+- **stage c** (parse): the one AKM-accept compare constant `lui v0,0x6ac` →
+  `lui v0,0x8ac` in `ieee80211_parse_rsn`, mapping a client's `00-0F-AC:08`
+  to the internal index whose bit is 0x100. WPA2-PSK association is unchanged.
+
+**Default: opt-in** via the `sae` module parameter (`insmod wlanpatch-mips.ko
+… sae=1`), default off. Rationale: the stage-a receive edit is latent (an
+unpatched controller never configures AKM 8, so it only matters once WPA3 is
+asked for), but stages b/c **repurpose the live PSK-SHA256 (`:06`) key-mgmt
+slot** — on a patched AP a WLAN that sets bit 0x100 advertises/accepts SAE
+instead of PSK-SHA256. Shipping a partial set is pointless (WPA3 needs all
+seven), so the whole set is gated behind one deliberate flag, and the AP is
+WPA3-capable only when an operator who intends it opts in. **All-or-nothing**:
+on a matching build all seven edits land or none do; on any other build nothing
+is written and `insmod` succeeds (inert). Verified inert on 10.3.1 (native
+SAE), 10.5.1 (recompiled) and Unleashed-200.7 (different parse/rodata layout):
+the universal RSN selector table matches on every build, but the 10.1.2-specific
+receive window and parse-constant site do not, so the "complete target" test
+fails and no edit is written.
+
+Status line (alongside the existing one):
+`wlanpatch: sae matched=3 written=7 already=0 failed=0`.
+
+### WPA2 WLANs on a patched AP — the one real regression
+
+The only non-SAE behaviour the edit can change is a WLAN for which the
+controller raises key-mgmt bit 0x100 (PSK-SHA256, i.e. a PMF-enabled WPA2-PSK
+WLAN): its beacon would advertise `00-0F-AC:08` and its parser would accept a
+client `:08` in that slot. Association still works — a WPA2-PSK client that also
+offers plain `:02` associates on PSK (proven), and a pure PSK-SHA256 client is
+simply no longer mapped to bit 0x100. **Controller contract:** on a patched
+10.1.2 AP the controller must treat bit 0x100 as SAE-only — i.e. not enable the
+PSK-SHA256 AKM / PMF-required on a WPA2-PSK WLAN. Since enabling the patch is
+itself the operator's opt-in, and the controller must detect the patch before
+offering WPA3 (below), this is enforceable on the controller.
+
+### How the controller knows an AP is patched
+
+The module reports its status in the AP log at insmod time
+(`wlanpatch: sae matched=3 written=7 …`). A controller-visible probe over the
+LWAPP remote-AP CLI: read `/proc/modules` (or `lsmod`) for a loaded
+`wlanpatch` line, and read `/writable/ruckus-ap-fixes/hook.log` /`state`
+(`confirmed=1`) written by `deploy/hook.sh`. A positive, confirmed read is the
+gate: **offer WPA3-SAE on a 10.1.2 AP only when the module is loaded, confirmed,
+and reports `sae … failed=0`.** On any other 10.1.2 AP the controller must not
+expose WPA3 (its stock driver drops SAE auth, so a join would hang at
+Authentication).
+
+### What the controller sends for a WPA3 WLAN to a patched 10.1.2 AP
+
+Offsets are the 10.1.2 encodings from `ControllerTesting/docs/firmware/
+lwapp-zd-10.1.2.md` (real-capture [V] facts):
+
+- **Add WLAN**: AKM field is **1 byte at offset 44** (10.5.1 uses 4 bytes).
+  Send AKM = `0x08` (the PSK bit — there is no SAE bit in this encoding) **and**
+  set the VAP-element **PMF byte at value offset 120 = 2** (required). apmgr then
+  raises key-mgmt bit 0x100 and the RSN-caps MFPR|MFPC bits; with the rodata
+  edit the driver advertises `00-0F-AC:08` + MFPR.
+- **Update WLAN IGTK**: cipher 8 (BIP), key index 4 — as for a PMF WPA2 WLAN;
+  the driver installs it independently of AKM.
+- **PTK/CCMP**: Update Mobile Param as for a 10.5.1 R600 WPA3 join; the driver
+  installs it regardless of AKM.
+- Then run SAE Commit/Confirm and the 4-way handshake exactly as on 10.5.1;
+  the forwarded SAE auth frames arrive via the patched receive path.
