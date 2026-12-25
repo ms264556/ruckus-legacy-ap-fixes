@@ -1,0 +1,235 @@
+# WPA3-SAE pass-through on legacy Ruckus AP firmware
+
+Feasibility study, 2026-12-25. Can a `wlanpatch` runtime edit let a third-party
+LWAPP controller (which is the WPA3 authenticator) run WPA3-SAE on AP firmware
+lines that were built without it? Scope: the AP side only — the controller
+already drives SAE Commit/Confirm, the 4-way handshake with AES-CMAC and
+KDF-SHA256, and the key install, because it does so today on 10.5.1.
+
+Evidence tags: **[F]** read from firmware, **[E]** shown in emulation (Unicorn on
+the real driver bytes, `tests/sae-passthrough/`), **[I]** inferred, **[O]** open.
+
+Drivers analysed (SHA-256 of the vendor `wlan.ko`):
+
+| build | CPU | models | sha256 (12) |
+|---|---|---|---|
+| ZD 10.1.2.0.318 scorpion | MIPS BE | R500 R600 R310 T300 | `4c95ef6aa751` |
+| ZD 10.1.2.0.318 wasp (11n) | MIPS BE | ZF7372 ZF7352 ZF7055 R300 | `d8595bbcaec7` |
+| ZD 10.1.2.0.318 11ac-wasp | MIPS BE | H500 | `f42c30b57683` |
+| ZD 10.1.2.0.318 ppc | PPC BE | ZF7782 ZF7982 R700 | `6f6e0fb9a5a0` |
+| ZD 10.1.2.0.318 qca | ARM LE | R710 R610 T710 | `d11a5af1d971` |
+| ZD 10.1.2.0.318 dakota | ARM LE | R510 H510 H320 | `0524b678d8be` |
+| Unleashed 200.7.10.202.145 scorpion | MIPS BE | R600 | `5090cb8b0ab0` |
+| ZD 10.3.1.0.45 scorpion (control) | MIPS BE | R500 R600 | `f48939390eff` |
+| ZD 10.3.1.0.45 ppc (control) | PPC BE | R700 | `815e1cc2499e` |
+| ZD 10.5.1.0.282 scorpion (reference) | MIPS BE | R600 | `93fdbc159928` |
+
+## 1. Verdict per firmware line × CPU family
+
+WPA3 needs five AP-side stages to all work. Stage a (forward the client's SAE
+auth up to the controller) is the headline blocker and is **proven in emulation**.
+Stages b–e are the rest. "driver" = `wlan.ko`, which `wlanpatch` can edit;
+"userland" = `apmgr`/`hostapd`/`librsm`, which it cannot.
+
+| line × CPU | a. forward SAE auth up | b. beacon RSN AKM:8 + PMF | c. assoc accepts AKM:8 | d. PMF/BIP/IGTK | e. userland strips AKM | verdict |
+|---|---|---|---|---|---|---|
+| **ZD 10.1.2 MIPS scorpion** | dropped [F]; **5 edits** [F][E] | driver builds it; emits `:6` for keymgt bit 0x100; **1 rodata edit** [F] | `parse_rsn` rejects `:8`; **1 edit** [F] | present since 9.9.1; setparam 0xb3 + IGTK setkey work, not AKM-conditional [F] | apmgr does **no** AKM validation (log-only string) [F] | **patchable, 7 small edits** |
+| **ZD 10.1.2 MIPS wasp (11n)** | dropped [F]; **5 edits** [F][E] | as scorpion [I] | as scorpion [I] | as scorpion [I] | as scorpion [F] | **patchable, ~7 edits** |
+| **ZD 10.1.2 MIPS 11ac-wasp (H500)** | dropped [F]; **5 edits** [F][E] | as scorpion [I] | as scorpion [I] | as scorpion [I] | as scorpion [F] | **patchable, ~7 edits** |
+| **ZD 10.1.2 PPC (ZF7782/7982/R700)** | dropped [F]; **3 edits** [F] | no `:8` in `setup_rsn_ie` rodata [F]; rodata edit [I] | no `:8` in `parse_rsn` [F]; edit [I] | present [I] | as scorpion [I] | **patchable, ~5 edits** [O emul] |
+| **ZD 10.1.2 ARM qca (Wave 2, R710/R610)** | dropped [F]; **3 edits** [F] | `setup_rsn_ie`/`parse_rsn` SAE path not located [O] | not located [O] | present [I] | apmgr does no AKM validation [I] | **stage a patchable (3 edits); b/c open** |
+| **ZD 10.1.2 ARM dakota (R510/H510)** | dropped [F]; **3 edits** [F] | not located [O] | not located [O] | present [I] | [I] | **stage a patchable (3 edits); b/c open** |
+| **Unleashed 200.7 MIPS R600** | dropped [F]; **5 edits** [F][E] | no `:8` in rodata [F]; rodata edit [I] | no `:8` in `parse_rsn` [F]; edit [I] | present [I] | [I] | **patchable, ~7 edits** [O b/c] |
+| **ZD 10.3.1 MIPS scorpion** (control) | **already forwarded** [F][E] | `:8` in `parse_rsn` b03c/b0ec [F] | handled [F] | present [F] | n/a | **no patch needed** |
+| **ZD 10.3.1 PPC R700** (control) | **already forwarded** [F] | `:8` in `parse_rsn` aea0 [F] | handled [F] | present [F] | n/a | **no patch needed** (confirms survey) |
+
+The survey's feature timeline is confirmed: SAE support (the `[AUTH] AUTH is
+SAE, handle locally` path and the `00-0F-AC:8` AKM selector) is **absent in
+10.1.2 and Unleashed 200.7, present from 10.3.0** on every CPU family checked.
+`grep -c key_mgt_sae` = 0 on all 10.1.2 builds and 200.7, = 1 on both 10.3.1
+builds [F].
+
+## 2. Stage a — the Authentication receive path (the blocker)
+
+In `ieee80211_input()`, tunnelled mode, management subtype `0xb0`
+(scorpion 10.1.2 `.text` 0x1c3f8–0x1cd98) [F]:
+
+```
+0x1c408  lw a0,0xa4(skb) ; sltiu v0,a0,0x1e      skb->len < 30 -> "[AUTH] too short", discard
+0x1c464  alg = le16(hdr+0x18) -> s3 ; seq(+0x1a) -> v1 ; status(+0x1c) -> s5
+0x1c4a8  beqz s3 / li v0,0x80 ; bne s3,v0 ...     alg 0 (open) or 0x80 (LEAP), seq==1 ->
+          -> "AUTH is open/leap, handle locally" -> vap recv_mgmt -> j 0x1c698 (forward)
+0x1c570  bnel s3,2 ...                            alg 2 (FT) -> "AUTH is FTAA, handle locally" -> forward
+0x1c620  <everything else>  "[AUTH] AUTH frame, alg=%u" -> ieee80211_discard_mac ;
+          0x1c688 lw v0,0x1cc(vap) ; addiu v0,1 ; j 0x1cd94 (free) ; sw v0,0x1cc(vap)
+0x1c698  andi v0,v0,0x3fff (v0 = ni->associd) ... -> net80211_tac_xmit_to_ac_stamgr(skb)
+```
+
+alg 3 (SAE) falls into the `0x1c620` discard: **it is counted and freed, never
+forwarded** [F]. 10.5.1 of the same family inserts, just before that discard,
+`li v0,3 ; bnel s3,v0,drop` → `[AUTH] AUTH is SAE, handle locally` → `recv_mgmt`
+→ forward [F]. The SAE recv_mgmt handler only does `dup_bss` if needed, stamps
+the node auth-alg and `ni_flags |= 0x20`, and `notify_ccd_event(ni,2)`; it does
+no crypto — the controller does that [F].
+
+### The MIPS patch (5 edits, one 20-byte window)
+
+The five words at the start of the `alg=%u` discard setup are rewritten in place
+into a cave that routes `alg==3` to the same forward label open/FT use, and
+leaves the count-and-drop tail intact for every other algorithm. The stock words
+carry no relocation [F]:
+
+| off in window | stock | patched | meaning |
+|---|---|---|---|
+| +0x00 | `7c420580` | `24020003` | `li v0,3` |
+| +0x04 | `50400019` | `5062001c`* | `beql s3,v0,<forward>` (*displacement per build) |
+| +0x08 | `8e0201cc` | `9642/9622 0046`† | `lhu v0,0x46(ni)` delay slot: ni->associd (†ni=s2 scor/11ac/u7, s1 wasp) |
+| +0x0c | `56600004` | `10000017`* | `b <count tail>` |
+| +0x10 | `24020001` | `8e0201cc` | `lw v0,0x1cc(vap)` delay slot: reload the drop counter |
+
+The branch displacements are a pure function of the window's address, so one
+`struct rule` per build, keyed by the driver SHA-256 (the 20-byte stock window
+occurs exactly once in each file and is byte-identical across the four MIPS
+builds — the per-build word is the `lhu` ni register and the two displacements).
+Each 10.1.2/200.7 MIPS file: one match [F]. The window is **absent in 10.5.1**
+(recompiled) and **present but dead in 10.3.1** (alg 3 is intercepted earlier;
+applying the edits there is behaviour-preserving — proven [E]).
+
+ARM (qca/dakota) — alg = `sl`, seq = `r0`, ni/skb = `r6`/`r4`; 3 edits [F]:
+```
+10bc8  e5953158 -> e35a0003   cmp sl,#3
+10bcc  e3130501 -> 0affff7a   beq <forward>   (dakota: 10bdc/10be0/10be4, same shape)
+10bd0  0a000014 -> ea000014   b   <count-and-drop>
+```
+PPC (10.1.2 R700) — alg = `r7`, ni = `r27`; 3 edits [F]:
+```
+11aa4  801f0158 -> 2f870003   cmpwi cr7,r7,3
+11aa8  74080040 -> 419efe84   beq cr7,<forward 1192c>
+11aac  41820030 -> 48000030   b   <count-and-drop 11adc>
+```
+These reuse non-relocated words; the lost side effect in every case is the
+`alg=%u` debug line for dropped frames. Counting and dropping are unchanged.
+
+### Proven in emulation [E]
+
+`tests/sae-passthrough/` runs each build's real auth-dispatch bytes under
+Unicorn on crafted Authentication frames, as shipped and patched. Result matrix
+(`stock/patched`, F=forwarded to controller, D=counted+dropped):
+
+```
+build                                    alg: 0    1    2    3    4
+zd-10.1.2 scorpion / wasp / 11ac-wasp         F/F  D/D  F/F  D/F  D/D
+unleashed-200.7 scorpion                      F/F  D/D  F/F  D/F  D/D
+zd-10.3.1 scorpion (control, no patch)         F    D    F    F    D
+zd-10.5.1 scorpion (reference, no patch)       F    D    F    F    D
+```
+
+So: alg 3 flips **drop → forward** on exactly the blocking builds; alg 0 (open),
+2 (FT) stay forwarded and alg 1 (shared-key) and 4 (unknown) stay dropped; the
+control builds already forward alg 3. Truncated (24/28-byte), body-less and
+over-long alg-3 frames are handled without leaving the fixture or crashing [E].
+
+## 3. Stages b–e (the rest of WPA3), scorpion 10.1.2 [F]
+
+- **b. Beacon/probe RSN IE.** Built by the driver (`ieee80211_setup_rsn_ie`
+  0x29da0), not hostapd, for a tunnelled WLAN [F]. It emits one AKM selector per
+  configured key-mgmt bit at `bss+0xdc`, copied from a `.rodata` table: bit
+  `0x100` → `0x3aec` = `00 0F AC 06`. apmgr sets bit `0x100` for AKM PSK when the
+  VAP PMF byte is 2 [F]. **Edit:** the 4 rodata bytes at `.rodata+0x3aec`
+  `00 0f ac 06` → `00 0f ac 08`, so that keymgt bit `0x100` advertises SAE. The
+  PMF bits of the RSN caps (`bss+0xe0`, emitted at 0x2a028) are driven by
+  setparam `0xb3`: val 1 sets MFPC (0x80), val 2 sets MFPR|MFPC (0xc0) [F]. The
+  module core scanned by the engine includes `.rodata`, so a masked signature
+  there plus a 4-byte edit fits the current one-shot model.
+- **c. Association.** `ieee80211_parse_rsn` (0xa758) matches each AKM suite in
+  the client's RSN IE against a fixed accept-set (ori-immediates 0xaa70–0xaadc:
+  types 1–6 and the `0050f2` pair) and ANDs the result with the configured
+  allowed set (`bss+0xc`). `00-0F-AC:8` is **not** in the set → status 43 [F].
+  **Edit:** repoint one compare constant to `00-0F-AC:8` → the keymgt index whose
+  bit is `0x100` (the `:6` slot; `:6`/BIP-as-AKM is not offered by this
+  controller). [F located, I designed, O not emulated]
+- **d. PMF / BIP / IGTK.** Present since 9.9.1. `is_pmf_enabled` keys on
+  `bss+0xe0 & 0x80` plus the station's copied RSN caps at `ni+0xe0`; IGTK install
+  is `setkey` ioctl 0x8be2 with cipher 8 (BIP), key index 4/5, **not
+  AKM-conditional** [F]. The PTK install (Update Mobile Param, CCMP) likewise
+  does not depend on AKM [F]. So no driver change is needed here.
+- **e. Userland.** apmgr performs **no** AKM validation — the `"AKMP is not
+  valid"` string is one entry in a status-code→string decoder whose only caller
+  is event logging [F]. apmgr installs MAC+keys and logs whatever code it is
+  handed. The DoS pre-filter `tac_verify_dos_80211_mgmt` is a per-VAP rate
+  limiter bucketed only by subtype; it never reads the auth algorithm [F]. So
+  nothing in userland strips or rejects AKM 8 — the whole gate is the driver.
+
+## 4. What a controller must do differently for 10.1.2
+
+- **Add WLAN** AKM field is **1 byte** at offset 44 (10.5.1: 4 bytes). The old
+  AP encodes PSK as bit `0x08`; there is no SAE bit. Send AKM = `0x08` **and**
+  set the VAP-element PMF byte (value offset 120) = 2 (required). apmgr then
+  raises keymgt bit `0x100` and the RSN-caps MFPR/MFPC bits — which, with the
+  rodata edit, makes the driver advertise `00-0F-AC:8` + MFPR [F/I].
+- Send **Update WLAN IGTK** (cipher 8, key index 4) as for a PMF WPA2 WLAN; the
+  driver installs it independently of AKM [F].
+- Then run SAE and the 4-way handshake exactly as for a 10.5.1 R600: the forwarded
+  SAE frames arrive via the patched receive path; the PTK goes down in Update
+  Mobile Param with CCMP, which the driver installs regardless of AKM [F].
+- A controller **cannot** do this without the driver patch: no ioctl/iwpriv/
+  rkscli path can make `setup_rsn_ie` emit `:8` (the rodata selector table has
+  no SAE entry) [F]. It *can* raise MFPR/MFPC raw via setparam `rsncaps` (0x16)
+  and PMF (0xb3) over the LWAPP remote CLI, but that only covers stage d/PMF.
+
+## 5. Security impact of the patch
+
+The receive edit makes the driver forward attacker-controllable SAE
+Authentication frames (alg 3) to the controller instead of dropping them. This
+is the same exposure the controller already accepts for open and FT auth, and
+the controller rate-limits per station (`LwappStationRateLimit`: 32 burst / 8 per
+second by transmitter) and per source (`LwappSourceRateLimit`); the AP's own
+`tac_verify_dos_80211_mgmt` rate cap still applies to the generic mgmt bucket
+[F]. The edit **bypasses no length or bounds check**: the `skb->len < 30`
+too-short test at 0x1c408 runs before the dispatch and is untouched, and a
+malformed/short alg-3 frame is forwarded (or dropped) without a crash [E]. The
+discard counter path is preserved for every non-forwarded algorithm. The `:8`
+rodata and `parse_rsn` edits change only which AKM the AP advertises/accepts;
+they do not weaken cipher or MIC handling (SAE's KDF and MIC live on the
+controller). No new attacker-reachable write primitive is introduced.
+
+## 6. Device validation plan (lab, not run here)
+
+Prereqs: a ZF7372 (wasp) joined to a real ZoneDirector 10.1.2 container, and an
+R700 on 10.3.1 as the already-working control. Do **not** touch lab devices from
+this study; this is the runbook for whoever does.
+
+1. **Load the patch.** Build `wlanpatch-mips.ko` with the wasp rule, deploy via
+   the existing start hook (`insmod wlanpatch-mips.ko wlan_base=… wlan_size=…`
+   from `/proc/modules`). Confirm in the AP log: rule matched=1, written=5,
+   failed=0. Verify stock-vs-patched at the five offsets with `/dev/kmem` or a
+   fresh `objdump` of the live module if available.
+2. **Controller config.** Push a WPA3-SAE WLAN with the 10.1.2 encodings from §4
+   (1-byte AKM = 0x08, VAP PMF byte = 2, Update WLAN IGTK cipher 8 index 4) plus
+   the rodata/`parse_rsn` edits in the module. Confirm the beacon on air carries
+   `RSN … AKM 00-0F-AC:8 … RSN-caps MFPR|MFPC` (capture, or `iwpriv wlanN get_ie`).
+3. **Client join.** Associate a known WPA3-SAE client. Expect in the AP/driver
+   log: `[AUTH] AUTH is SAE, status=…` is **not** printed (10.1.2 has no such
+   string) but the frame is forwarded; on the controller, SAE Commit/Confirm
+   exchanged, then the 4-way handshake and Update Mobile Param. A decrypted
+   capture should match the 10.5.1 WPA3 join shape in `lwapp-stations.md §3`.
+4. **What to watch for.** If the client is rejected at association with status 43
+   ("invalid AKMP"), the `parse_rsn` accept-set edit (stage c) is wrong or the
+   allowed-keymgt mask does not include the repointed bit. If it associates but
+   never gets keys, re-check the IGTK/PMF path. If the beacon shows `:6` not
+   `:8`, the rodata edit did not land (wrong offset/region in the live module).
+5. **Control.** Repeat on the R700/10.3.1 with no patch to confirm the same
+   controller config yields a WPA3 join unaided — isolating any failure to the
+   10.1.2 AP side vs the controller.
+
+## 7. Open items
+
+- ARM 10.1.2 (qca/dakota): the `setup_rsn_ie`/`parse_rsn` SAE encodings were not
+  located (no `00-0F-AC:8` constant, `parse_rsn` not a named symbol); stage a is
+  3 edits [F] but stages b/c are **[O]**.
+- PPC and Unleashed-200.7 stages b/c: edits designed by analogy, **not emulated**.
+- `parse_rsn` accept-set and `setup_rsn_ie` rodata edits are located [F] and
+  designed [I] but only stage a is proven in emulation; a parse_rsn/setup_rsn_ie
+  emulation harness is the natural next step.
+- Whether the 10.3.1/10.5.1 controller's WPA3 MICs/KDF are byte-identical on
+  10.1.2 is assumed (crypto is controller-side and firmware-independent) [I].
