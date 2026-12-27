@@ -141,7 +141,9 @@ if [ ! -e "$COUNTED" ] && [ "$tries" -gt 0 ]; then
     boots=$(sed -n 's/.*total_boot[=:] *\([0-9]*\).*/\1/p' "$BSP/himem" 2>/dev/null | head -n 1)
     case "$reason" in
     "user reboot"* | "reset button"*) why="ordered restart" ;;
-    *) if [ "$boots" = 1 ]; then why="power cut"; else why=; fi ;;
+    # A power cut empties the RAM that holds both; some loaders count two for a start.
+    "" | unknown*) if [ "${boots:-9}" -le 2 ]; then why="power cut"; else why=; fi ;;
+    *) why= ;;
     esac
     if [ -n "$why" ]; then
         tries=$((tries - 1))

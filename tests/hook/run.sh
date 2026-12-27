@@ -76,7 +76,8 @@ start cut "user reboot" 6
 start cut "user reboot" 7
 start cut "user reboot" 8;           is "ordered restarts never add up"            yes 1
 start cut "unknown" 1;               is "a power cut does not count"               yes 1
-start cut "unknown" 2;               is "an unknown reason counts"                 yes 2
+start cut "unknown" 2;               is "nor where the loader counts two"          yes 1
+start cut "unknown" 5;               is "an unknown reason counts"                 yes 2
 start cut "application reboot" 3;    is "an application's restart counts"          yes 3
 start cut "application reboot" 4;    is "three of them stop it"                    no  3
 rm -f "$T/loaded"; ${HOOK_SHELL:-sh} "$T/hook.sh" start 2>/dev/null
