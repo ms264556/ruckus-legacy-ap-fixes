@@ -5,7 +5,10 @@
 # module hash all come from manifest.env next to this hook. A sentinel exists
 # only while insmod runs: one left behind means the AP went down inside insmod,
 # and the module is not tried again. The kernel, module hash and wlan presence
-# are checked; and the live wlan base/size from /proc/modules are passed as
+# are checked, and the firmware version when the manifest has one: many
+# firmwares share a kernel version, and /writable survives an upgrade and a
+# factory reset, so a hook set up for one firmware meets the next one's driver.
+# The live wlan base/size from /proc/modules are passed as
 # module parameters (WLAN=0 in the manifest: the module needs no wlan.ko). A
 # trial is confirmed only after 90 s with the module and wlan still loaded; an unconfirmed trial leaves the stock driver.
 #
@@ -16,6 +19,7 @@ SENTINEL=$BASE/hook.running
 STATE=$BASE/state
 LOG=$BASE/hook.log
 MANIFEST=$BASE/manifest.env
+VERSION=/etc/version
 
 mkdir -p "$BASE"
 if [ -e "$SENTINEL" ]; then
@@ -29,6 +33,7 @@ done_ok() { busybox sync 2>/dev/null || true; exit 0; }
 MODULE=
 EXPECTED_SHA=
 EXPECTED_KERNEL=
+FIRMWARE=
 WLAN=1
 if [ -f "$MANIFEST" ]; then
     # shellcheck disable=SC1090
@@ -43,6 +48,14 @@ MODPATH=$BASE/$MODULE
 
 if [ "$(uname -r)" != "$EXPECTED_KERNEL" ]; then
     log "=== $(date) kernel $(uname -r) != $EXPECTED_KERNEL; leaving stock"
+    done_ok
+fi
+
+# The first word of the file: some firmware writes "10.5.1.0.282 based on ...".
+running=
+[ -z "$FIRMWARE" ] || read -r running _ < "$VERSION"
+if [ "$running" != "$FIRMWARE" ]; then
+    log "=== $(date) firmware $running != $FIRMWARE; leaving stock"
     done_ok
 fi
 
