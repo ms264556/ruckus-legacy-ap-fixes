@@ -65,7 +65,7 @@ const struct kernel_param_ops param_ops_ulong;
 
 static const u8 GATEWAY[6] = { 0x02, 0, 0, 0, 0, 1 }, PARENT[6] = { 0x02, 0, 0, 0, 0, 2 };
 static const u8 CHILD[6] = { 0x02, 0, 0, 0, 0, 3 }, CLIENT[6] = { 0x02, 0, 0, 0, 0, 4 };
-static u8 buffer[256], skb[512];
+static u8 buffer[1300], skb[512];
 #define FRAME (buffer + 32)
 
 enum { IN, THROUGH, OUT };
@@ -162,7 +162,116 @@ static int marked(const struct mg_layout *l, const char *in, const u8 *to, int o
 static void reset(void)
 {
     memset(mg_nbr, 0, sizeof(mg_nbr));
-    mg_own_known = mg_marked = 0;
+    mg_own_known = mg_marked = my_air = my_said = 0;
+}
+
+#define BEACON 1210
+#define SCORE 0x3ce
+
+/* A whole beacon as 3.6.2 and 5.2.2 send it, with the candidate score 0x0962. */
+static void full_beacon(const u8 *mesh, char state, u8 flags, const u8 *parent)
+{
+    u8 *path = FRAME + 0x2e0;
+
+    beacon(mesh);
+    FRAME[0x21] = flags; FRAME[0x22] = state;
+    FRAME[0x2b6] = FRAME[0x3b8] = 0xdd;
+    FRAME[0x2de] = 2;
+    memcpy(path, GATEWAY, 6); path += 6;        /* some root */
+    if (parent) { memcpy(path, parent, 6); path += 6; }
+    memcpy(path, mesh, 6); path += 6;
+    FRAME[0x2df] = path - (FRAME + 0x2e0);
+    FRAME[SCORE] = 0x09; FRAME[SCORE + 1] = 0x62;
+}
+
+/* This AP, with the state its beacon shows. */
+static void own(const struct mg_layout *l, char state, u8 flags)
+{
+    full_beacon(PARENT, state, flags, 0);
+    run(l, OUT, "eth0", BEACON, 0);
+}
+
+/* Whether the score of the beacon in FRAME is cleared on its way in, and nothing else. */
+static int cleared(const struct mg_layout *l, const char *in, u32 length, u32 paged)
+{
+    u8 before[sizeof(buffer)];
+    int c;
+
+    memcpy(before, buffer, sizeof(buffer));
+    run(l, IN, in, length, paged);
+    c = !(FRAME[SCORE] | FRAME[SCORE + 1]);
+    if (c) before[32 + SCORE] = before[32 + SCORE + 1] = 0;
+    check(!memcmp(before, buffer, sizeof(buffer)), "only the score changes");
+    return c;
+}
+
+/* A beacon from the wired neighbour CHILD. */
+static int yields(const struct mg_layout *l, char state, u8 flags, const u8 *parent)
+{
+    full_beacon(CHILD, state, flags, parent);
+    return !cleared(l, "eth0", BEACON, 0);
+}
+
+static void test_yield(const struct mg_layout *l)
+{
+    /* Neither has an uplink, as at a cold start: both see each other's candidate. */
+    own(l, 'I', 0x00);
+    check(yields(l, 'I', 0x00, 0), "without an uplink of its own nothing changes");
+    own(l, 'C', 0x00);
+    check(yields(l, 'I', 0x00, 0), "nor while it agrees on one");
+    own(l, 'W', 0x02);
+    check(yields(l, 'I', 0x00, 0), "nor while it connects");
+    own(l, 'R', 0x04);
+    check(yields(l, 'I', 0x00, 0), "nor as a root");
+    own(l, 'K', 0x08);
+    check(yields(l, 'I', 0x00, 0), "nor behind another AP's cable");
+
+    /* One gets it over the air: the other may not take it away, and takes the cable. */
+    own(l, 'M', 0x0a);
+    check(!yields(l, 'I', 0x00, 0), "a neighbour without an uplink does not take it");
+    check(!yields(l, 'K', 0x08, PARENT), "nor one that hangs on this AP");
+    check(yields(l, 'K', 0x08, CLIENT), "one behind another AP does");
+    check(yields(l, 'K', 0x08, 0), "as does one whose path does not show this AP");
+
+    /* Both over the air at the same moment, or about to be: as the firmware does it. */
+    check(yields(l, 'M', 0x0a, 0), "one with a wireless uplink does");
+    check(yields(l, 'W', 0x02, 0), "one that connects does");
+    check(yields(l, 'C', 0x00, 0) && yields(l, 'C', 0x08, PARENT), "one that is about to does");
+
+    /* The neighbour has, or may have, the wired LAN. */
+    check(yields(l, 'R', 0x04, 0), "a root does");
+    check(yields(l, 'I', 0x04, 0) && yields(l, 'K', 0x0c, PARENT), "one flagged as a root does");
+    check(yields(l, 'K', 0x18, PARENT) && yields(l, 'I', 0x10, 0), "one with priority does");
+    check(yields(l, 'I', 0x08, 0), "one with an unknown uplink does");
+    check(yields(l, '-', 0x00, 0), "one that is starting does");
+
+    /* It loses its uplink and gets it back within seconds. */
+    check(!yields(l, 'I', 0x00, 0) && yields(l, 'M', 0x0a, 0) && !yields(l, 'I', 0x00, 0) &&
+          yields(l, 'R', 0x04, 0), "every beacon counts for itself");
+
+    /* This AP's own link dies meanwhile, seen in its next beacon, or it falls silent. */
+    check(!yields(l, 'I', 0x00, 0), "still kept");
+    own(l, 'I', 0x00);
+    check(yields(l, 'I', 0x00, 0), "with its uplink gone nothing is kept");
+    own(l, 'M', 0x0a);
+    jiffies += 5001;
+    check(yields(l, 'I', 0x00, 0), "nor on an old beacon of its own");
+    own(l, 'M', 0x08);
+    check(yields(l, 'I', 0x00, 0), "nor in M without a connection");
+    own(l, 'M', 0x0a);
+
+    full_beacon(CHILD, 'I', 0x00, 0);
+    check(!cleared(l, "wlan62", BEACON, 0), "a beacon over the air is left alone");
+    full_beacon(PARENT, 'I', 0x00, 0);
+    check(!cleared(l, "eth0", BEACON, 0), "its own that came back is left alone");
+    full_beacon(CHILD, 'I', 0x00, 0);
+    check(!cleared(l, "eth0", BEACON, 300), "a beacon outside the linear part is left alone");
+    full_beacon(CHILD, 'I', 0x00, 0);
+    check(!cleared(l, "eth0", 0x3cf, 0), "a short beacon is left alone");
+    full_beacon(CHILD, 'I', 0x00, 0); FRAME[0x3b8] = 0;
+    check(!cleared(l, "eth0", BEACON, 0), "another layout is left alone");
+    full_beacon(CHILD, 'K', 0x08, PARENT); FRAME[0x2df] = 0xff;
+    check(!cleared(l, "eth0", BEACON, 0), "a path of an impossible length is left alone");
 }
 
 static int start(void)
@@ -232,6 +341,7 @@ static void test_layout(const struct mg_layout *l)
         beacon(other); run(l, IN, "eth1", 60, 0);
     }
     check(marked(l, "wlan63", other, 2, 0, 0), "the newest neighbour has a slot");
+    test_yield(l);
     module_exit_fn();
     check(!hooked(), "unloading removes the hooks");
 #ifdef MG_BRIDGE_HOOKS

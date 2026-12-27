@@ -103,8 +103,15 @@ static u8 *mg_beacon(void *skb)
     return m + MESH_ADDR;
 }
 
-static void mg_set_own(const u8 *addr)
+#include "mesh_yield.h"
+
+/* addr as mg_beacon() gives it, in a beacon this AP sends. */
+static void mg_set_own(void *skb, const u8 *addr)
 {
+    const u8 *m = mg_frame(skb, MY_STATE + 1);
+
+    if (m)
+        my_own_beacon(m);
     if (!(mg_own_known && mg_same(mg_own, addr))) {
         mg_copy(mg_own, addr);
         mg_own_known = 1;
@@ -122,6 +129,15 @@ static int mg_is_uplink(const char *n)
     return n[0] == 'w' && n[1] == 'l' && n[2] == 'a' && n[3] == 'n' &&
            ((n[4] == '6' && n[5] == '3') || (n[4] == '3' && n[5] == '1')) &&
            !n[6];
+}
+
+/* A beacon that came in on a wired port. */
+static void mg_from_wire(void *skb)
+{
+    u8 *m = mg_own_known ? mg_frame(skb, MY_NEED) : 0;
+
+    if (m && !mg_same(mg_own, m + MESH_ADDR))
+        my_wired_beacon(m, mg_own);
 }
 
 /* Lists the sender of a beacon that came in. */
@@ -212,9 +228,11 @@ static void mg_input(void *skb)
     u8 *m;
     u32 i;
 
-    if (dev && addr)
+    if (dev && addr) {
         mg_heard(addr, mg_is_wire(dev));
-    else if (dev && mg_own_known && (m = mg_reply(skb, &i)) != 0) {
+        if (mg_is_wire(dev))
+            mg_from_wire(skb);
+    } else if (dev && mg_own_known && (m = mg_reply(skb, &i)) != 0) {
         mg_nbr[i].reply = 0;
         if (mg_is_uplink(dev)) {
             mg_copy(mg_nbr[i].from, m + 6);
@@ -240,7 +258,7 @@ static int mg_output(int arg, void *skb)
                 if (mg_nbr[i].used && mg_same(mg_nbr[i].mac, addr))
                     break;
             if (i == MG_SLOTS)
-                mg_set_own(addr);
+                mg_set_own(skb, addr);
         } else if (mg_own_known && (m = mg_reply(skb, &i)) != 0 &&
                    mg_nbr[i].reply && jiffies - mg_nbr[i].reply_at <= MG_HOLD &&
                    mg_same(mg_nbr[i].from, m + 6))
@@ -298,7 +316,7 @@ static unsigned int mg_local_out(MG_ARGS)
     const u8 *addr = mg_beacon(skb);
 
     if (addr)
-        mg_set_own(addr);
+        mg_set_own(skb, addr);
     return NF_ACCEPT;
 }
 
@@ -306,8 +324,10 @@ static unsigned int mg_pre_routing(MG_ARGS)
 {
     const u8 *addr = mg_beacon(skb);
 
-    if (addr && in && mg_is_wire(in))
+    if (addr && in && mg_is_wire(in)) {
         mg_heard(addr, 1);
+        mg_from_wire(skb);
+    }
     return NF_ACCEPT;
 }
 
