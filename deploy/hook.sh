@@ -16,8 +16,9 @@
 # start. The number of tries that did not last five minutes is written to flash
 # before insmod, with the module's hash and the firmware, and goes back to 0
 # when the AP is still up then. After three in a row the stock driver stays,
-# until the module or the firmware changes or the file "tries" is removed. A
-# restart that was ordered (console, controller) and a power cut do not count;
+# until the module or the firmware changes; an ordered restart gives it one more
+# try, and so it does after a damaged number. A restart that was ordered
+# (console, controller) and a power cut do not count;
 # one by an application does, because a hanging radio can be its reason.
 #
 # Install: copy the bundle (module, hook.sh, manifest.env) to BASE below, then
@@ -128,6 +129,8 @@ if [ -e "$TRIES" ]; then
     esac
     if [ -z "$tries" ] || [ "${#sha}" -ne "${#EXPECTED_SHA}" ] || [ -z "$fw" ]; then
         log "=== $(date) $TRIES unreadable; leaving stock"
+        set_tries "$MAX_TRIES"
+        : > "$COUNTED"
         done_ok
     fi
     [ "$sha" = "$EXPECTED_SHA" ] && [ "$fw" = "$firmware" ] || tries=0

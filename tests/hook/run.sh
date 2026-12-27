@@ -92,7 +92,9 @@ start cut "kernel panic" 6;          is "another module starts anew"            
 for bad in "" "x" "3" "-1 $SHA 9.12.3.0.166" "2 abc 9.12.3.0.166"; do
     printf '%s' "$bad" > "$T/base/tries"
     start cut "user reboot" 7
-    if [ "$got" = no ] && grep -q "tries unreadable; leaving stock" "$T/base/hook.log"; then echo "ok   a damaged count [$bad]"
+    if [ "$got" = no ] && [ "$tries" = 3 ] && grep -q "tries unreadable; leaving stock" "$T/base/hook.log"; then echo "ok   a damaged count [$bad]"
     else echo "FAIL a damaged count [$bad]: loaded=$got"; fails=$((fails + 1)); fi
 done
+start cut "kernel panic" 8;          is "the start after that leaves it too"       no  3
+start lasts "user reboot" 9;         is "an ordered restart tries again"           yes 0
 [ "$fails" = 0 ]
