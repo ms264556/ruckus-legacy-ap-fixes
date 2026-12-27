@@ -11,9 +11,14 @@
  *    1   { ifindex, MAC, record* }            the client's record by MAC, on one interface
  *    5   { ifindex, MAC, signed in, seconds } set "signed in" (a byte behind the MAC) and the record's lifetime
  *   12   { IPv4 address, record* }            the client's record by address
+ *   13   { 0, lists*, ifindex, count, 0 IPv4 / 1 IPv6, ..., MAC } the access lists that apply to the client
  *
- * Command 5 is what the firmware's controller daemon uses for the controller's own "signed in", with the same two
- * lifetimes. It exists in 10.1.2, 10.3.1, 10.5.1 and Unleashed 200.15 (not in 9.8.3 and 9.12.3). The record's layout
+ * "Signed in" only stops the redirect to the portal. What a client may reach is decided by its own access lists, or by
+ * the network's when it has none, and a guest network's end with "deny all". So signing in also gives the client the
+ * lists the firmware's controller daemon gives a guest whom its controller signs in, and signing out takes them away,
+ * which leaves the client with the network's.
+ *
+ * Command 5 is what that daemon uses for the controller's own "signed in", with the same two lifetimes. Both exist in 10.1.2, 10.3.1, 10.5.1 and Unleashed 200.15 (not in 9.8.3 and 9.12.3). The record's layout
  * differs between them; it is recognised by the interface's name, which the record holds beside its index.
  */
 #ifndef _GNU_SOURCE
@@ -32,15 +37,25 @@
 #define GET_BY_MAC         1
 #define SET_SIGNED_IN      5
 #define GET_BY_IPV4        12
+#define SET_LISTS          13
 #define SIGNED_IN_SECONDS  864000
 #define SIGNED_OUT_SECONDS 300
 #define RECORD_MAX         4096    /* more than any release writes (1216) */
 
-static const struct { int mac, ifindex, signed_in, ifname; } layouts[] = {
-    { 0x00, 0x0c, 0x315, 0x31a },  /* 10.5.1 */
-    { 0x18, 0x24, 0x315, 0x31a },  /* Unleashed 200.15 */
-    { 0x00, 0x0c, 0x2d2, 0x2d6 },  /* 10.3.1 */
-    { 0x00, 0x0c, 0x0bc, 0x0c0 },  /* 10.1.2 */
+/* The guest's access lists, by the firmware's fixed numbers and in its order: ARP, PPPoE, DHCP and DNS, the guest rules of
+ * the controller, then "allow all"; for IPv6 neighbour discovery, DHCPv6 and DNS first. */
+static const uint32_t guest_lists[2][7] = {
+    { 0xc0, 0xca, 0xc1, 0xc2, 0xcd, 0xbe },
+    { 0xc5, 0xc7, 0xc6, 0xc9, 0xc8, 0xd1, 0xbe },
+};
+static const uint32_t guest_list_count[2] = { 6, 7 };
+
+/* Offsets in the record, then the length of command 13's argument and the MAC's offset in it. */
+static const struct { int mac, ifindex, signed_in, ifname, lists_len, lists_mac; } layouts[] = {
+    { 0x00, 0x0c, 0x315, 0x31a, 36, 24 },  /* 10.5.1 */
+    { 0x18, 0x24, 0x315, 0x31a, 36, 24 },  /* Unleashed 200.15 */
+    { 0x00, 0x0c, 0x2d2, 0x2d6, 36, 24 },  /* 10.3.1 */
+    { 0x00, 0x0c, 0x0bc, 0x0c0, 32, 20 },  /* 10.1.2 */
 };
 
 static int call(uint32_t command, void *arg, uint32_t len)
@@ -70,6 +85,7 @@ static int parse(const uint8_t *record, struct gp_station *st)
         memcpy(st->mac, record + layouts[i].mac, 6);
         st->ifindex = ifindex;
         st->signed_in = record[layouts[i].signed_in] != 0;
+        st->layout = (int)i;
         return 0;
     }
     return -1;
@@ -107,7 +123,34 @@ int gp_station_by_mac(const uint8_t mac[6], struct gp_station *st)
     return found;
 }
 
-int gp_station_sign(struct gp_station *st, int signed_in)
+/* Gives a station the guest's access lists, or takes its own away. */
+static int set_lists(const struct gp_station *st, int give)
+{
+    uint32_t family;
+    int ret = 0;
+
+    for (family = 0; family < 2; family++) {
+        uint32_t lists[30] = { 0 };
+        union {
+            struct { uint32_t zero; void *lists; uint32_t ifindex, count, family; } head;
+            uint8_t bytes[36];
+        } a;
+
+        memset(&a, 0, sizeof(a));
+        if (give)
+            memcpy(lists, guest_lists[family], sizeof(guest_lists[family]));
+        a.head.lists = lists;
+        a.head.ifindex = st->ifindex;
+        a.head.count = give ? guest_list_count[family] : 0;
+        a.head.family = family;
+        memcpy(a.bytes + layouts[st->layout].lists_mac, st->mac, 6);
+        if (call(SET_LISTS, &a, (uint32_t)layouts[st->layout].lists_len))
+            ret = -1;
+    }
+    return ret;
+}
+
+static int set_signed_in(struct gp_station *st, int signed_in)
 {
     struct { uint32_t ifindex; uint8_t mac[6], signed_in, pad; uint32_t seconds; } a = {
         st->ifindex, { 0 }, signed_in != 0, 0, signed_in ? SIGNED_IN_SECONDS : SIGNED_OUT_SECONDS };
@@ -117,5 +160,19 @@ int gp_station_sign(struct gp_station *st, int signed_in)
     if (call(SET_SIGNED_IN, &a, sizeof(a)) || by_mac_on(st->ifindex, st->mac, &now) || now.signed_in != (signed_in != 0))
         return -1;
     *st = now;
+    return 0;
+}
+
+int gp_station_sign(struct gp_station *st, int signed_in)
+{
+    int lists = set_lists(st, signed_in);
+
+    if (signed_in && (lists || set_signed_in(st, 1))) {
+        set_lists(st, 0);
+        set_signed_in(st, 0);
+        return -1;
+    }
+    if (!signed_in && (set_signed_in(st, 0) || lists))
+        return -1;
     return 0;
 }

@@ -92,6 +92,7 @@ struct gp_station {
     uint8_t mac[6];
     uint32_t ifindex;
     int signed_in;
+    int layout;                    /* of its record (rmc-station.c) */
 };
 int gp_station_by_address(struct in_addr address, struct gp_station *st);
 int gp_station_by_mac(const uint8_t mac[6], struct gp_station *st);
