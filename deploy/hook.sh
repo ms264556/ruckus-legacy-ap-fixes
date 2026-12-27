@@ -18,8 +18,10 @@
 # when the AP is still up then. After three in a row the stock driver stays,
 # until the module or the firmware changes; an ordered restart gives it one more
 # try, and so it does after a damaged number. A restart that was ordered
-# (console, controller) and a power cut do not count;
-# one by an application does, because a hanging radio can be its reason.
+# (console, controller, reset button) and a power cut do not count; one by an
+# application does, because a hanging radio can be its reason. Ordered is what
+# the firmware has added to its list of restarts since the load: the reason in
+# /proc/v54bsp stays from an earlier restart when the last one gave none.
 #
 # Install: copy the bundle (module, hook.sh, manifest.env) to BASE below, then
 # copy hook.sh to /writable/data/scripts/start/00-ruckus-ap-fixes.
@@ -32,6 +34,7 @@ VERSION=/etc/version
 TRIES=$BASE/tries
 MAX_TRIES=3
 BSP=/proc/v54bsp
+RESTARTS=/writable/etc/system/reboot_reason
 COUNTED=/tmp/ruckus-ap-fixes.counted
 
 mkdir -p "$BASE"
@@ -46,7 +49,7 @@ flush() { busybox sync 2>/dev/null || mount -o remount /writable 2>/dev/null || 
 done_ok() { flush; exit 0; }
 # Written beside the file and moved, so that a crash leaves the old or the new number.
 set_tries() {
-    echo "$1 $EXPECTED_SHA $firmware" > "$TRIES.new" || return 1
+    echo "$1 $EXPECTED_SHA $firmware $restart" > "$TRIES.new" || return 1
     flush
     mv -f "$TRIES.new" "$TRIES" || return 1
     flush
@@ -118,11 +121,14 @@ fi
 firmware=unknown
 read -r firmware _ < "$VERSION" 2>/dev/null
 [ -n "$firmware" ] || firmware=unknown
+# The last restart the firmware noted, kept beside the number.
+restart=$(tail -n 1 "$RESTARTS" 2>/dev/null | tr -s ' \t' ' ' | sed 's/^ //; s/ $//')
 tries=0
+seen=
 if [ -e "$TRIES" ]; then
     sha=
     fw=
-    read -r tries sha fw _ < "$TRIES"
+    read -r tries sha fw seen < "$TRIES"
     case "$tries" in
     [0-9]) ;;
     *) tries= ;;
@@ -139,12 +145,18 @@ fi
 if [ ! -e "$COUNTED" ] && [ "$tries" -gt 0 ]; then
     reason=$(cat "$BSP/reason" 2>/dev/null)
     boots=$(sed -n 's/.*total_boot[=:] *\([0-9]*\).*/\1/p' "$BSP/himem" 2>/dev/null | head -n 1)
-    case "$reason" in
-    "user reboot"* | "reset button"*) why="ordered restart" ;;
+    why=
     # A power cut empties the RAM that holds both; some loaders count two for a start.
-    "" | unknown*) if [ "${boots:-9}" -le 2 ]; then why="power cut"; else why=; fi ;;
-    *) why= ;;
+    case "$reason" in
+    "" | unknown*) [ "${boots:-9}" -gt 2 ] || why="power cut" ;;
     esac
+    if [ "$restart" != "$seen" ]; then
+        reason=$restart
+        case "$restart" in
+        # The controller's gateway watch orders its restart at the CLI and adds a line of its own.
+        *"user requests reboot"* | *" rmc-gateway AP lost Gateway "* | *"ser push reset button"* | *"ser push Reset button"*) why="ordered restart" ;;
+        esac
+    fi
     if [ -n "$why" ]; then
         tries=$((tries - 1))
         set_tries "$tries"
