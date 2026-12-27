@@ -5,9 +5,10 @@
 # module hash all come from manifest.env next to this hook. A sentinel exists
 # only while insmod runs: one left behind means the AP went down inside insmod,
 # and the module is not tried again. The kernel, module hash and wlan presence
-# are checked, and the firmware version when the manifest has one: many
-# firmwares share a kernel version, and /writable survives an upgrade and a
-# factory reset, so a hook set up for one firmware meets the next one's driver.
+# are checked, and the firmware version: many firmwares share a kernel version,
+# and /writable survives an upgrade and a factory reset, so a hook set up for
+# one firmware meets the next one's driver. A manifest that names no firmware
+# leaves the stock driver.
 # The live wlan base/size from /proc/modules are passed as
 # module parameters (WLAN=0 in the manifest: the module needs no wlan.ko). A
 # trial is confirmed only after 90 s with the module and wlan still loaded.
@@ -18,7 +19,8 @@
 # when the AP is still up then. After three in a row the stock driver stays,
 # until the module or the firmware changes; an ordered restart gives it one more
 # try, and so it does after a damaged number. A restart that was ordered
-# (console, controller, reset button) and a power cut do not count; one by an
+# (console, controller, reset button) and a power cut do not count (on PowerPC a
+# power cut does: what its counters say after a crash is not known); one by an
 # application does, because a hanging radio can be its reason. Ordered is what
 # the firmware has added to its list of restarts since the load: the reason in
 # /proc/v54bsp stays from an earlier restart when the last one gave none.
@@ -78,7 +80,12 @@ fi
 
 # The first word of the file: some firmware writes "10.5.1.0.282 based on ...".
 running=
-[ -z "$FIRMWARE" ] || { read -r running _ < "$VERSION"; [ -n "$running" ] || running=unknown; }
+if [ -z "$FIRMWARE" ]; then
+    log "=== $(date) manifest.env names no firmware; leaving stock"
+    done_ok
+fi
+read -r running _ < "$VERSION"
+[ -n "$running" ] || running=unknown
 case ",$FIRMWARE," in
 *",$running,"*) ;;
 *)
@@ -148,7 +155,12 @@ if [ ! -e "$COUNTED" ] && [ "$tries" -gt 0 ]; then
     why=
     # A power cut empties the RAM that holds both; some loaders count two for a start.
     case "$reason" in
-    "" | unknown*) [ "${boots:-9}" -gt 2 ] || why="power cut" ;;
+    "" | unknown*)
+        case "$(uname -m)" in
+        ppc* | powerpc*) ;;
+        *) [ "${boots:-9}" -gt 2 ] || why="power cut" ;;
+        esac
+        ;;
     esac
     if [ "$restart" != "$seen" ]; then
         reason=$restart

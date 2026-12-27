@@ -8,7 +8,8 @@ fails=0
 mkdir -p "$T/bin" "$T/base"
 printf '#!/bin/sh\necho insmod "$@" >> "%s/loaded"\n' "$T" > "$T/bin/insmod"
 printf '#!/bin/sh\n[ ! -e "%s/loaded" ] || echo "wlanpatch 1 0"\n' "$T" > "$T/bin/lsmod"
-printf '#!/bin/sh\necho 2.6.32.24\n' > "$T/bin/uname"
+printf '#!/bin/sh\n[ "$1" = -m ] && cat "%s/machine" || echo 2.6.32.24\n' "$T" > "$T/bin/uname"
+echo mips > "$T/machine"
 printf '#!/bin/sh\nkill $PPID\n' > "$T/bin/sleep"
 chmod 755 "$T/bin/"*
 echo module > "$T/base/m.ko"
@@ -39,13 +40,13 @@ run "the second of two versions"             "9.8.3.0.58,9.12.3.0.166" "9.12.3.0
 run "neither of two versions"                "9.8.3.0.58,9.12.3.0.166" "10.1.2.0.318 based on" no
 run "no version on the AP"                   9.12.3.0.166 - no
 run "a manifest without a version"           -            "9.8.3.0.58
-" yes
+" no
 run "a manifest with an empty version"       ""           "9.8.3.0.58
-" yes
+" no
 
 # Restarts. The confirmation needs the module in lsmod, so "sleep" decides whether a start lasts: it ends, or it does not.
 SHA=$(sha256sum "$T/base/m.ko" | cut -d' ' -f1)
-{ echo "MODULE=m.ko"; echo "EXPECTED_SHA=$SHA"; echo "EXPECTED_KERNEL=2.6.32.24"; echo "WLAN=0"; } > "$T/base/manifest.env"
+{ echo "MODULE=m.ko"; echo "EXPECTED_SHA=$SHA"; echo "EXPECTED_KERNEL=2.6.32.24"; echo "WLAN=0"; echo "FIRMWARE=9.12.3.0.166,9.8.3.0.58"; } > "$T/base/manifest.env"
 echo 9.12.3.0.166 > "$T/version"
 fresh() { rm -f "$T/base/tries" "$T/base/hook.log" "$T/restarts"; }
 CLI="CLI, user requests reboot via CLI command"
@@ -91,6 +92,11 @@ fresh
 start cut "unknown" 5
 start cut "unknown" 1;               is "a power cut does not count"               yes 1
 start cut "unknown" 2;               is "nor where the loader counts two"          yes 1
+echo ppc > "$T/machine"
+start cut "unknown" 1;               is "on PowerPC a power cut counts"            yes 2
+echo mips > "$T/machine"
+fresh
+start cut "unknown" 5
 start cut "unknown" 5;               is "an unknown reason counts"                 yes 2
 start cut "application reboot" 3;    is "an application's restart counts"          yes 3
 start cut "application reboot" 4;    is "three of them stop it"                    no  3

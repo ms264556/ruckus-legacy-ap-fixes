@@ -64,8 +64,12 @@ You need a root shell on the AP and a way to copy files to it.
    ```sh
    cp /writable/ruckus-ap-fixes/hook.sh /writable/data/scripts/start/00-ruckus-ap-fixes
    chmod 755 /writable/data/scripts/start/00-ruckus-ap-fixes
+   sed -i "s/^FIRMWARE=.*/FIRMWARE=$(cut -d' ' -f1 /etc/version)/" /writable/ruckus-ap-fixes/manifest.env
    /writable/data/scripts/start/00-ruckus-ap-fixes start
    ```
+
+   The `sed` line names the firmware the AP runs now. Repeat it, and the start
+   script, after a firmware upgrade.
 
 4. SmartZone 5.2.2.0.2132, 6.1.2 and 7.x and Unleashed 200.15 empty that folder at
    every boot, unless you run this in the AP's CLI. Older firmware does not know
@@ -84,13 +88,13 @@ SHA-256 match `manifest.env`. If the AP goes down while the module is loading,
 the script does not try again. If it goes down within five minutes after that,
 three starts in a row, the script leaves the stock driver too. `hook.log` says
 so, and `reboot` in the AP's CLI gives the module one more try. Restarts you
-order and power cuts do not count.
+order do not count, and neither do power cuts, except on PowerPC.
 
 `FIRMWARE=` in `manifest.env` limits the module to the firmware versions you
 name there, separated by commas, for example `FIRMWARE=9.12.3.0.166`. On any
 other version the script leaves the stock driver as it is, so a firmware
 upgrade cannot start with a module that was never tried on it. Empty, as in the
-release, means every version.
+release, means none.
 
 To remove the fixes, delete the start script and `/writable/ruckus-ap-fixes`,
 then reboot. `rmmod wlanpatch` undoes most of them without a reboot; the
