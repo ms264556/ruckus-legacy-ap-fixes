@@ -231,6 +231,11 @@ static const struct edit edit_mcs_b[] = {
  * matching build, either all seven edits land or none do.  Inert on every
  * other build (no site matches) and with sae=0 (not attempted at all).
  * rmmod puts the seven stock words back.
+ *
+ * ZoneDirector 9.12.3 (the zf7762 image, the same wlan.ko as zf7363/zf7343) has
+ * the same three sites in another form, so it has a receive rule and a parse
+ * rule of its own.  Stages a and c are paired by build: nothing is written
+ * unless the one receive site and the one parse site found belong together.
  */
 
 /* stage a - the 24-byte Authentication-dispatch window, ni = s2 variant
@@ -268,7 +273,9 @@ static const u8 msk_sae_recv[24] = {
  * The words are written one at a time and the receive path can run in between.
  * After each prefix of the five writes every frame still ends at the hand-up
  * call or at the count-and-drop exit (tests/sae-passthrough runs each prefix),
- * so neither loading nor unloading needs the receive path stopped. */
+ * so neither loading nor unloading needs the receive path stopped.  With four of
+ * the five in place a dropped frame leaves the counter at 2 instead of one
+ * higher (the word that reloads it is not there yet): a statistic only. */
 static const struct edit edit_sae_recv_s2[] = {
     {  4, 0x7c420580u, 0x24020003u },   /* li   v0,3                              */
     {  8, 0x50400019u, 0x5262001cu },   /* beql s3,v0,<forward>  (s3 = algorithm)  */
@@ -311,9 +318,59 @@ static const struct edit edit_sae_parse[] = {
     { 12, 0x3c0206acu, 0x3c0208acu },   /* lui v0,0x6ac -> lui v0,0x8ac           */
 };
 
-/* The receive variants are alternatives (one per build); rodata and parse are
- * mandatory.  Grouped so sae_apply() can enforce "exactly one recv + rodata +
- * parse, or nothing". */
+/* stage a, 9.12.3 - the start of the "AUTH frame, alg=%u" discard block in
+ * ieee80211_input.  Here the algorithm is in v1 (register 3), the node in s3,
+ * the counter is vap+0x387c (s0) and open/FT reach the forward label with
+ * v0 = lhu 0x42(s3), the association id.  Five words without relocations,
+ * entered only by falling through. */
+static const u8 sig_sae_recv_9123[24] = {
+    0x8e,0x02,0x38,0x10,    /* lw   v0,0x3810(s0)   the driver's debug word       */
+    0x7c,0x42,0x05,0x80,    /* ext  v0,v0,0x16,1                                  */
+    0x10,0x40,0x00,0x11,    /* beqz v0,<count>                                    */
+    0x00,0x00,0x00,0x00,    /* nop                                                */
+    0x14,0x60,0x00,0x40,    /* bnez v1,...          (v1 = algorithm)              */
+    0x24,0x02,0x00,0x01,    /* addiu v0,zero,1                                    */
+};
+static const u8 msk_sae_recv_9123[24] = {
+    1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1,
+};
+/*
+ * Listed, and so written, in the order block+0x10, +0x08, +0x00, +0x04, +0x0c,
+ * and put back in the reverse order.  The receive path can run between two
+ * writes; after each prefix no branch stands in a delay slot and every frame
+ * still ends at the hand-up call or at the count-and-drop exit:
+ *   1  the bnez is gone: a dropped frame's debug line reads as for alg 0
+ *   2  the beqz is gone: that line is printed with debugging off too
+ *   3  v0 = 3 is read as a debug word that nothing tests any more
+ *   4  other algorithms are counted at once; SAE is still printed and counted
+ *   5  SAE is handed up
+ */
+static const struct edit edit_sae_recv_9123[] = {
+    { 16, 0x14600040u, 0x00000000u },   /* nop               (delay slot of b)      */
+    {  8, 0x10400011u, 0x96620042u },   /* lhu  v0,0x42(s3)  (delay slot: associd)  */
+    {  0, 0x8e023810u, 0x24020003u },   /* li   v0,3                                */
+    {  4, 0x7c420580u, 0x14620012u },   /* bne  v1,v0,<count>  (v1 = algorithm)     */
+    { 12, 0x00000000u, 0x1000ffa3u },   /* b    <forward>                           */
+};
+
+/* stage c, 9.12.3 - ieee80211_parse_rsn builds its 00-0F-AC:06 compare word
+ * from a lui v1,0x6ac here (register and order differ from 10.1.2). */
+static const u8 sig_sae_parse_9123[28] = {
+    0x3c,0x02,0x05,0xac, 0x3c,0x03,0x06,0xac, 0x34,0x4f,0x0f,0x00,
+    0x3c,0x02,0x04,0xac, 0x3c,0x04,0x03,0xac, 0x24,0xab,0x00,0x02,
+    0x34,0x70,0x0f,0x00,
+};
+static const u8 msk_sae_parse_9123[28] = {
+    1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1,
+};
+static const struct edit edit_sae_parse_9123[] = {
+    { 4, 0x3c0306acu, 0x3c0308acu },    /* lui v1,0x6ac -> lui v1,0x8ac           */
+};
+
+/* The receive variants of a build are alternatives; rodata is common to all
+ * builds and one receive and one parse rule of the same build are mandatory.
+ * Grouped so sae_apply() can enforce "exactly one recv + rodata + parse, or
+ * nothing". */
 static const struct rule sae_recv[] = {
     { "sae-recv", sig_sae_recv_s2, msk_sae_recv, sizeof(sig_sae_recv_s2), edit_sae_recv_s2, 5 },
     { "sae-recv", sig_sae_recv_s1, msk_sae_recv, sizeof(sig_sae_recv_s1), edit_sae_recv_s1, 5 },
@@ -322,6 +379,21 @@ static const struct rule sae_rodata =
     { "sae-rodata", sig_sae_rodata, msk_sae_rodata, sizeof(sig_sae_rodata), edit_sae_rodata, 1 };
 static const struct rule sae_parse =
     { "sae-parse", sig_sae_parse, msk_sae_parse, sizeof(sig_sae_parse), edit_sae_parse, 1 };
+static const struct rule sae_recv_9123 =
+    { "sae-recv-9123", sig_sae_recv_9123, msk_sae_recv_9123, sizeof(sig_sae_recv_9123), edit_sae_recv_9123, 5 };
+static const struct rule sae_parse_9123 =
+    { "sae-parse-9123", sig_sae_parse_9123, msk_sae_parse_9123, sizeof(sig_sae_parse_9123), edit_sae_parse_9123, 1 };
+
+/* Which receive rules go with which parse rule. */
+static const struct sae_build {
+    const struct rule *recv;
+    u32 n_recv;
+    const struct rule *parse;
+} sae_builds[] = {
+    { sae_recv,       2, &sae_parse },          /* 10.1.2 */
+    { &sae_recv_9123, 1, &sae_parse_9123 },     /* 9.12.3 */
+};
+#define N_SAE_BUILDS (sizeof(sae_builds) / sizeof(sae_builds[0]))
 
 /* Expected vendor wlan.ko SHA-256 for each supported build (documentation and
  * the device checklist key off these; the runtime guard is the stock-byte
@@ -412,30 +484,52 @@ static void sae_revert(void)
 static int sae_apply(unsigned long base, unsigned long size, struct mp_tally *t)
 {
     const u8 *b = (const u8 *)base;
-    const u8 *wr0, *wr1, *wro, *wpa;
-    int r0, r1, ro, pa, recv_ok, found;
+    const u8 *w, *wrecv = 0, *wparse = 0, *wro;
+    const struct rule *recv = 0;
+    const struct sae_build *recv_of = 0, *parse_of = 0;
+    u32 bi, i, n_recv = 0, n_parse = 0;
+    int rc, ro, bad;
 
     t->matched = t->written = t->already = t->failed = 0;
 
-    r0 = sae_check(&sae_recv[0], b, (u32)size, &wr0);
-    r1 = sae_check(&sae_recv[1], b, (u32)size, &wr1);
-    ro = sae_check(&sae_rodata,  b, (u32)size, &wro);
-    pa = sae_check(&sae_parse,   b, (u32)size, &wpa);
+    ro = sae_check(&sae_rodata, b, (u32)size, &wro);
+    bad = ro == -1;
 
-    recv_ok = (r0 == 1) + (r1 == 1);            /* exactly one variant expected */
-    found = (r0 != 0) + (r1 != 0) + (ro != 0) + (pa != 0);
-    (void)found;
+    for (bi = 0; bi < N_SAE_BUILDS; bi++) {
+        const struct sae_build *sb = &sae_builds[bi];
+
+        for (i = 0; i < sb->n_recv; i++) {
+            rc = sae_check(&sb->recv[i], b, (u32)size, &w);
+            if (rc == -1)
+                bad = 1;
+            if (rc == 1) {
+                n_recv++;
+                recv = &sb->recv[i];
+                recv_of = sb;
+                wrecv = w;
+            }
+        }
+        rc = sae_check(sb->parse, b, (u32)size, &w);
+        if (rc == -1)
+            bad = 1;
+        if (rc == 1) {
+            n_parse++;
+            parse_of = sb;
+            wparse = w;
+        }
+    }
 
     /* Apply only when all three stages are present and verifiable: exactly one
-     * receive variant, rodata and parse.  The RSN selector table (rodata) is
-     * the same on every build, so its presence alone means nothing; the
-     * receive window and the parse constant site are the 10.1.2-specific
-     * markers and are absent on 10.3.1 (native SAE), 10.5.1 (recompiled) and
-     * Unleashed-200.7 (different parse/rodata layout) - those stay inert. */
-    if (recv_ok == 1 && ro == 1 && pa == 1) {
-        sae_write(r0 == 1 ? &sae_recv[0] : &sae_recv[1], r0 == 1 ? wr0 : wr1, t);
+     * receive variant, rodata and exactly one parse rule, of the same build.
+     * The RSN selector table (rodata) is the same on every build, so its
+     * presence alone means nothing; the receive window and the parse constant
+     * site are the build-specific markers and are absent on 10.3.1 (native
+     * SAE), 10.5.1 (recompiled) and Unleashed-200.7 (different parse/rodata
+     * layout) - those stay inert. */
+    if (n_recv == 1 && ro == 1 && n_parse == 1 && recv_of == parse_of) {
+        sae_write(recv, wrecv, t);
         sae_write(&sae_rodata, wro, t);
-        sae_write(&sae_parse,  wpa, t);
+        sae_write(recv_of->parse, wparse, t);
         return 1;
     }
 
@@ -443,7 +537,7 @@ static int sae_apply(unsigned long base, unsigned long size, struct mp_tally *t)
      * a site that IS present holds an unexpected stock word (a corrupted or
      * partially hand-modified driver), never merely because a build is not a
      * target. */
-    if (r0 == -1 || r1 == -1 || ro == -1 || pa == -1) {
+    if (bad) {
         t->failed++;
         return -1;
     }

@@ -57,4 +57,7 @@ RULES = _load()
 RECV = [r for r in RULES if r.name == "sae-recv"]          # one variant per ni register
 RODATA = next(r for r in RULES if r.name == "sae-rodata")
 PARSE = next(r for r in RULES if r.name == "sae-parse")
-assert len(RECV) == 2 and len(RULES) == 4, "sae rules in wlanpatch.c"
+RECV_9123 = next(r for r in RULES if r.name == "sae-recv-9123")     # ZoneDirector 9.12.3
+PARSE_9123 = next(r for r in RULES if r.name == "sae-parse-9123")
+ALL_RECV = RECV + [RECV_9123]
+assert len(RECV) == 2 and len(RULES) == 6, "sae rules in wlanpatch.c"

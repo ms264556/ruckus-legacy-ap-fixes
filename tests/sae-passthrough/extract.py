@@ -6,7 +6,10 @@ Usage: extract.py NAME "FIRMWARE DESCRIPTION" wlan.ko > fixtures/NAME.json
 The vendor drivers are not redistributable, so the tests run on these fixtures:
 the Authentication dispatch of ieee80211_input(), and where the driver has them
 in the 10.1.2 form, ieee80211_parse_rsn(), rsn_cipher(), ieee80211_setup_rsn_ie()
-and the 80 bytes of .rodata that hold the RSN suite selectors; their relocations
+and the 80 bytes of .rodata that hold the RSN suite selectors.  ZoneDirector
+9.12.3's driver has the same places in another form (the RSN IE builder is
+inlined into ieee80211_add_wpa()), and its fixture also records where that build
+keeps the fields the tests set.  With them go their relocations
 and the SHA-256 of the driver they came from.  A chunk's `load` is where the
 tests map it: one megabyte per ELF section, in the order sections are first used.
 """
@@ -17,6 +20,8 @@ import sys
 
 SEL_TABLE = bytes.fromhex("000fac06000fac05000fac04000fac03000fac02000fac01")
 PARSE_SITE = bytes.fromhex("3c0205ac3c0303ac34550f003c0206ac24ac000234530f003c0204ac")
+PARSE_SITE_9123 = bytes.fromhex("3c0205ac3c0306ac344f0f003c0204ac3c0403ac24ab000234700f00")
+AUTH_SITE_9123 = bytes.fromhex("8e0238107c42058010400011000000001460004024020001")
 
 
 class Ko:
@@ -121,17 +126,49 @@ def auth(ko):
     }
 
 
+def auth_9123(ko):
+    """The same dispatch in 9.12.3's driver: the algorithm is in v1, the node in
+    s3, the skb in s4 and the vap in s2; the call that hands the frame up takes
+    (vap, skb, a2), and a dropped frame is counted and then freed."""
+    sec, start, size = ko.function("ieee80211_input")
+    w = lambda a: ko.word(sec, a)
+    hits = find_all(ko.body(sec)[start:start + size], AUTH_SITE_9123)
+    assert len(hits) == 1, "discard block"
+    block = start + hits[0]
+    entry = next(a for a in range(block, block - 0x200, -4)          # lw v1,0x3c(s3); andi v0,v1,0x20
+                 if w(a) == 0x8E63003C and w(a + 4) == 0x30620020)
+    short = next(a for a in range(block, block - 0x200, -4) if w(a) == 0x2C62001E)   # sltiu v0,v1,0x1e
+    assert w(short - 0xC) == 0x8E830054 and w(short - 4) == 0x8E8400A0, "skb->len / skb->data loads"
+    forward = next(a for a in range(block, block - 0x200, -4)        # lhu v0,0x42(s3); andi v0,0x3fff
+                   if w(a) == 0x30423FFF and w(a - 4) == 0x96620042)
+    call = next(a for a in range(forward, block, 4) if w(a) == 0x0060F809 and w(a + 4) == 0x02802821)
+    assert forward < entry < block, "layout"
+    assert w(block + 0x50) == 0x8E02387C and w(block + 0x5C) == 0xAE02387C, "drop counter"
+    free = next(a for a in range(start, entry, 4)                    # beqz s4; lw; then the free loop
+                if w(a) >> 16 == 0x1280 and w(a + 8) >> 16 == 0x3C02 and w(a + 16) == 0x8E900000) + 8
+    return sec, forward - 4, block + 0x140, {
+        "entry": ko.base(sec) + entry, "block": ko.base(sec) + block, "drop": ko.base(sec) + free,
+        "forward": ko.base(sec) + forward, "handles_sae": False,
+        "ni_reg": 19, "skb_reg": 20, "alg_reg": 3, "vap_reg": 18, "skb_len": 0x54, "skb_data": 0xA0,
+        "debug": 0x3810, "counter": 0x387C, "associd": 0x42,
+    }
+
+
 def main():
     name, firmware, path = sys.argv[1:4]
     data = open(path, "rb").read()
     ko = Ko(data)
-    sec, lo, hi, layout = auth(ko)
+    isec, istart, isize = ko.function("ieee80211_input")
+    is_9123 = len(find_all(ko.body(isec)[istart:istart + isize], AUTH_SITE_9123)) == 1
+    sec, lo, hi, layout = auth_9123(ko) if is_9123 else auth(ko)
+    site = PARSE_SITE_9123 if is_9123 else PARSE_SITE
+    builder = "ieee80211_add_wpa" if is_9123 else "ieee80211_setup_rsn_ie"
     parts = [("auth", sec, lo, hi)]
     rodata = ko.names.index(".rodata")
     tables = find_all(ko.body(rodata), SEL_TABLE)
     psec, pstart, psize = ko.function("ieee80211_parse_rsn")
-    if len(tables) == 1 and len(find_all(ko.body(psec)[pstart:pstart + psize], PARSE_SITE)) == 1:
-        for fn in ("ieee80211_parse_rsn", "rsn_cipher", "ieee80211_setup_rsn_ie"):
+    if len(tables) == 1 and len(find_all(ko.body(psec)[pstart:pstart + psize], site)) == 1:
+        for fn in ("ieee80211_parse_rsn", "rsn_cipher", builder):
             s, a, n = ko.function(fn)
             parts.append((fn, s, a, a + n))
             layout[fn] = ko.base(s) + a

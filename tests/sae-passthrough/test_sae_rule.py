@@ -3,7 +3,7 @@
 sae_apply) over the committed driver-byte fixtures, and checks the two
 properties that cannot be seen from the per-stage emulation:
 
-  * all-or-nothing: on a matching 10.1.2 build every one of the seven edits is
+  * all-or-nothing: on a matching 10.1.2 or 9.12.3 build every one of the seven edits is
     located and stock-verified, so all write; corrupt any one stock word and
     nothing writes.
   * inertness: on a build that is not a complete target (10.3.1 native SAE,
@@ -21,11 +21,10 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-import rules
+import rules                                              # as src/mips/wlanpatch.c has them
 
-RECV_SIG_S2, RECV_SIG_S1 = (r.sig for r in rules.RECV)     # as src/mips/wlanpatch.c has them
 RODATA_SIG = rules.RODATA.sig
-PARSE_SIG = rules.PARSE.sig
+BUILDS = (("10.1.2", rules.RECV, rules.PARSE), ("9.12.3", [rules.RECV_9123], rules.PARSE_9123))
 
 
 def all_bytes(fx):
@@ -41,11 +40,8 @@ def find_once(blocks, sig):
 
 
 def check_recv(blocks):
-    for sig in (RECV_SIG_S2, RECV_SIG_S1):
-        hit = find_once(blocks, sig)
-        if hit:
-            return 1
-    return 0
+    """The builds whose receive site is there, as sae_builds[] groups them."""
+    return [b for b, recvs, _ in BUILDS for r in recvs if find_once(blocks, r.sig)]
 
 
 def check_site(blocks, sig):
@@ -56,8 +52,8 @@ def sae_apply(fx):
     blocks = all_bytes(fx)
     recv = check_recv(blocks)
     ro = check_site(blocks, RODATA_SIG)
-    pa = check_site(blocks, PARSE_SIG)
-    if recv == 1 and ro == 1 and pa == 1:
+    pa = [b for b, _, parse in BUILDS if check_site(blocks, parse.sig)]
+    if len(recv) == 1 and ro == 1 and pa == recv:
         return "apply"
     return "inert"
 
@@ -72,9 +68,9 @@ def fixtures():
 
 class SaeRule(unittest.TestCase):
     TARGETS = {"zd-10.1.2.0.318-mips-scorpion", "zd-10.1.2.0.318-mips-wasp",
-               "zd-10.1.2.0.318-mips-11ac-wasp"}
+               "zd-10.1.2.0.318-mips-11ac-wasp", "zd-9.12.3.0.166-mips-zf7762"}
 
-    def test_applies_only_on_complete_10_1_2_targets(self):
+    def test_applies_only_on_complete_targets(self):
         for fx in fixtures():
             want = "apply" if fx["name"] in self.TARGETS else "inert"
             self.assertEqual(sae_apply(fx), want, fx["name"])
@@ -92,9 +88,10 @@ class SaeRule(unittest.TestCase):
                 continue
             blocks = all_bytes(fx)
             total = 0
-            recv = [r for r in rules.RECV if find_once(blocks, r.sig)]
+            recv = [r for r in rules.ALL_RECV if find_once(blocks, r.sig)]
             self.assertEqual(len(recv), 1, fx["name"])
-            for r in (recv[0], rules.RODATA, rules.PARSE):
+            parse = rules.PARSE_9123 if recv[0] is rules.RECV_9123 else rules.PARSE
+            for r in (recv[0], rules.RODATA, parse):
                 load, off = find_once(blocks, r.sig)
                 data = next(b for l, b in blocks if l == load)
                 for eoff, stock, patched in r.edits:
@@ -116,7 +113,7 @@ class SaeRule(unittest.TestCase):
             fx2 = copy.deepcopy(fx)
             for c in fx2["chunks"]:
                 b = bytearray.fromhex(c["hex"])
-                for sig in (RECV_SIG_S2, RECV_SIG_S1):
+                for sig in (r.sig for r in rules.ALL_RECV):
                     i = b.find(sig)
                     if i >= 0:
                         b[i + 4] ^= 0xFF

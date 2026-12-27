@@ -36,6 +36,7 @@ Stages b–e are the rest. "driver" = `wlan.ko`, which `wlanpatch` can edit;
 | **ZD 10.1.2 MIPS scorpion** | dropped [F]; **5 edits** [F][E] | driver builds it; emits `:6` for keymgt bit 0x100; **1 rodata edit** [F] | `parse_rsn` rejects `:8`; **1 edit** [F] | present since 9.9.1; setparam 0xb3 + IGTK setkey work, not AKM-conditional [F] | apmgr does **no** AKM validation (log-only string) [F] | **patchable, 7 small edits** |
 | **ZD 10.1.2 MIPS wasp (11n)** | dropped [F]; **5 edits** [F][E] | as scorpion [I] | as scorpion [I] | as scorpion [I] | as scorpion [F] | **patchable, ~7 edits** |
 | **ZD 10.1.2 MIPS 11ac-wasp (H500)** | dropped [F]; **5 edits** [F][E] | as scorpion [I] | as scorpion [I] | as scorpion [I] | as scorpion [F] | **patchable, ~7 edits** |
+| **ZD 9.12.3 MIPS (zf7762 image)** | dropped [F]; **5 edits** [F][E] | `ieee80211_add_wpa`; **1 rodata edit** [F][E] | `parse_rsn` rejects `:8`; **1 edit** [F][E] | not AKM-conditional [F] | apmgr passes it [F] | **patchable, 7 edits** (section 9); not run on a device |
 | **ZD 10.1.2 PPC (ZF7782/7982/R700)** | dropped [F]; **3 edits** [F] | no `:8` in `setup_rsn_ie` rodata [F]; rodata edit [I] | no `:8` in `parse_rsn` [F]; edit [I] | present [I] | as scorpion [I] | **patchable, ~5 edits** [O emul] |
 | **ZD 10.1.2 ARM qca (Wave 2, R710/R610)** | dropped [F]; **3 edits** [F] | `setup_rsn_ie`/`parse_rsn` SAE path not located [O] | not located [O] | present [I] | apmgr does no AKM validation [I] | **stage a patchable (3 edits); b/c open** |
 | **ZD 10.1.2 ARM dakota (R510/H510)** | dropped [F]; **3 edits** [F] | not located [O] | not located [O] | present [I] | [I] | **stage a patchable (3 edits); b/c open** |
@@ -404,3 +405,58 @@ that moment); a WPA3 client other than this Windows one; the scorpion and 11ac-w
 register, emulation only).
 
 The module name is `wlanpatch` whichever build it is, so only one can be loaded: unload the one in place first.
+
+## 9. ZoneDirector 9.12.3.0.166 (zf7762 image): emulated, not run on a device
+
+The `wlan.ko` and `apmgr` of the 9.12.3 `zf7762` image are the files of its `zf7363` and `zf7343` images
+(SHA-256 `ad4392d0ab5b`; R600's is another file, where nothing is written). That ZoneDirector's firmware list has no
+ZF7962 entry. The module's `sae` rule set has a second receive rule and a second parse rule for it; the rodata rule is
+the same. A receive rule and a parse rule are paired by release: unless exactly one receive site, the selector table
+and exactly one parse site are found, and the two are of one release, nothing is written.
+
+**Stage a.** In `ieee80211_input` the algorithm is in `v1` (not `s3`), the node in `s3`, the vap in `s2`, the skb in
+`s4`. Algorithms 0 (sequence 1), 2 and 0x80 go through the vap's `recv_mgmt` to the forward label at `.text+0x36c8`
+(`v0` = `lhu 0x42(s3)`, then `net80211_tac_xmit_to_ac_stamgr(s2, s4, a2)`); everything else is counted at `vap+0x387c`
+and freed. Offsets are within `.text.ieee80211_input`:
+
+| order | `.text` | file | stock | patched | |
+|---|---|---|---|---|---|
+| 1 | 0x383c | 0x16fe0 | `14600040` | `00000000` | `nop` |
+| 2 | 0x3834 | 0x16fd8 | `10400011` | `96620042` | `lhu v0,0x42(s3)` |
+| 3 | 0x382c | 0x16fd0 | `8e023810` | `24020003` | `li v0,3` |
+| 4 | 0x3830 | 0x16fd4 | `7c420580` | `14620012` | `bne v1,v0,0x387c` |
+| 5 | 0x3838 | 0x16fdc | `00000000` | `1000ffa3` | `b 0x36c8` |
+
+The order matters because the receive path runs between two writes: after each of them no branch stands in a delay
+slot and every frame ends at the hand-up call or at count-and-drop; SAE is handed up only after the fifth. `rmmod`
+goes back in reverse. The one side effect of a part-written window is the debug line of a dropped frame.
+
+**Stage b.** `setup_rsn_ie` is inlined into `ieee80211_add_wpa`; key management is `bss+0xd4`, and bit 0x100 copies
+`00 0F AC 06` from `.rodata+0x37b8` (file 0x57138). Word 6: `000fac06` -> `000fac08`. The group management suite is
+another word and stays `:06`.
+
+**Stage c.** Word 7, `.text.ieee80211_parse_rsn+0x3c0` (file 0xab8c): `3c0306ac` -> `3c0308ac` (`lui v1,0x8ac`).
+`:08` then maps to bit 0x100 (index 6). `:06` maps like any suite the driver does not know, so a client offering only
+PSK-SHA256 is refused (status 13) by a WLAN that allows bit 0x100 or plain PSK. `:01` and `:02` are unchanged.
+
+**Stages d, e.** IGTK install and the protection tests do not read the key management. `apmgr` sets bit 0x100 for AKM
+PSK (0x08) when the VAP's PMF byte is 2, as on 10.1.2; on 9.12.3 that byte is at VAP element offset 97 (from
+ControllerTesting's 9.x layout, not re-read here). As on 10.1.2, a patched AP's bit 0x100 means SAE only.
+
+**The module on this release** (read, not loaded): vermagic and `struct module` (0x130, init 0xbc, exit 0x120) are the
+ones `wlan_fils.c` supplies, and the 9.12.3 kernel has `printk`, `jiffies`, `param_set_ulong` and `param_get_ulong`.
+It has no `nf_register_hooks`, which is a weak import, so `mesh-gari` does not start. The `mcs-htcap` signatures
+match this driver too (file 0x23b50 and 0x23dc4), so loading the module applies that fix with or without `sae=1`;
+that fix has not been looked at on 9.12.3.
+
+**Tests.** `fixtures/zd-9.12.3.0.166-mips-zf7762.json` runs in the three emulation tests. `test_sae_module.py`
+compiles the module's own `sae_apply()` and `sae_revert()` for the host and runs them over made-up images, and over
+the vendor drivers named in `SAE_DRIVERS`: seven words written on 9.12.3 and on the three 10.1.2 builds with the
+driver otherwise unchanged, stock again byte for byte after the revert, nothing written on 10.3.1, 10.5.1 and the
+9.12.3 R600.
+
+Not covered: a device run; a `.ko` built with the MIPS compiler; the transmit path of the controller's SAE replies;
+what the driver does with the frame after the hand-up call.
+
+One thing the stricter tests showed about 10.1.2's write order: with four of its five words in place a dropped
+Authentication frame leaves the `vap+0x1cc` counter at 2 instead of one higher. The frame is still dropped.

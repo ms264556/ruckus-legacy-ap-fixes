@@ -5,7 +5,8 @@ wlan.ko under Unicorn, as shipped and with the sae-passthrough rodata and
 parse_rsn edits applied, over crafted inputs.
 
 Only the builds whose fixtures carry the parse_rsn/rsn_cipher/setup_rsn_ie/
-rodata chunks are exercised (the 10.1.2 MIPS scorpion / wasp / 11ac-wasp).
+rodata chunks are exercised (the 10.1.2 MIPS scorpion / wasp / 11ac-wasp, and
+9.12.3, whose RSN IE builder is inlined into ieee80211_add_wpa()).
 
     python3 test_sae_rsn.py            run the tests
     python3 test_sae_rsn.py --table    print the AKM selector each build emits
@@ -36,8 +37,13 @@ import rules
 (_, _RO_STOCK, _RO_PATCHED), = rules.RODATA.edits
 RODATA_STOCK = struct.pack(">I", _RO_STOCK)
 RODATA_PATCHED = struct.pack(">I", _RO_PATCHED)
-(PARSE_OFF, PARSE_STOCK, PARSE_PATCHED), = rules.PARSE.edits
-PARSE_SITE = rules.PARSE.sig
+
+
+def parse_rule(fx):
+    """The module's parse rule of this fixture's release: (window, offset, stock, patched)."""
+    r = rules.PARSE_9123 if "9.12.3" in fx["name"] else rules.PARSE
+    (off, stock, patched), = r.edits
+    return r.sig, off, stock, patched
 
 
 def fixtures():
@@ -45,7 +51,7 @@ def fixtures():
     for p in sorted(glob.glob(os.path.join(HERE, "fixtures", "*.json"))):
         with open(p) as fh:
             f = json.load(fh)
-        if any(c["what"] == "ieee80211_setup_rsn_ie" for c in f["chunks"]):
+        if any(c["what"] in ("ieee80211_setup_rsn_ie", "ieee80211_add_wpa") for c in f["chunks"]):
             out.append(f)
     return out
 
@@ -188,6 +194,18 @@ class StageB(unittest.TestCase):
         BSS = Emu.SCRATCH + 0x2000
         OUT = Emu.SCRATCH + 0x3000
         uc = emu.uc
+        if "ieee80211_add_wpa" in fx:                     # 9.12.3: add_wpa(frm, vap)
+            uc.mem_write(VAP + 0x3a90, struct.pack(">I", 0x01000000))   # "RSN vap" bit
+            uc.mem_write(VAP + 0x3b7c, struct.pack(">I", BSS))
+            uc.mem_write(BSS + 0xc8, b"\x03")             # group cipher = CCMP
+            uc.mem_write(BSS + 0xca, b"\x08")             # pairwise bit (CCMP path)
+            uc.mem_write(BSS + 0xd4, struct.pack(">H", keymgt))
+            uc.mem_write(BSS + 0xd8, struct.pack(">H", rsncaps))
+            regs = {M.UC_MIPS_REG_A0 - M.UC_MIPS_REG_0: OUT,
+                    M.UC_MIPS_REG_A1 - M.UC_MIPS_REG_0: VAP}
+            emu.run(fx["ieee80211_add_wpa"], regs, patched)
+            length = uc.mem_read(OUT + 1, 1)[0]
+            return bytes(uc.mem_read(OUT, length + 2))
         uc.mem_write(VAP + 0x514, struct.pack(">I", BSS))
         uc.mem_write(BSS + 0xd0, b"\x00")                 # group cipher: table index path
         uc.mem_write(BSS + 0xd1, b"\x01")                 # one pairwise cipher
@@ -282,13 +300,15 @@ class StageC(unittest.TestCase):
         OUTP = Emu.SCRATCH + 0x2000
         IEP = Emu.SCRATCH + 0x8000       # near the top of scratch; guard page follows
         if patched:
+            PARSE_SITE, PARSE_OFF, PARSE_STOCK, PARSE_PATCHED = parse_rule(fx)
             c = chunk(fx, "ieee80211_parse_rsn")
             off = bytearray.fromhex(c["hex"]).find(PARSE_SITE) + PARSE_OFF
             at = c["load"] + off
             assert struct.unpack(">I", uc.mem_read(at, 4))[0] == PARSE_STOCK
             uc.mem_write(at, struct.pack(">I", PARSE_PATCHED))
-        uc.mem_write(VAP + 0x440, struct.pack(">I", 0x01000000))   # "RSN vap" bit
-        uc.mem_write(VAP + 0x158, struct.pack(">I", 0x00000000))
+        new = "ieee80211_add_wpa" in fx                            # 9.12.3's offsets
+        uc.mem_write(VAP + (0x3a90 if new else 0x440), struct.pack(">I", 0x01000000))   # "RSN vap" bit
+        uc.mem_write(VAP + (0x3810 if new else 0x158), struct.pack(">I", 0x00000000))
         uc.mem_write(OUTP + 0x00, b"\x03")                         # expected group cipher = CCMP(3)
         uc.mem_write(OUTP + 0x02, b"\xff")                         # allowed pairwise set
         uc.mem_write(OUTP + 0x0c, struct.pack(">H", allowed))      # allowed key-mgmt set
@@ -330,6 +350,24 @@ class StageC(unittest.TestCase):
             for patched in (False, True):
                 v1, _, _ = self.parse(fx, ie, allowed=0x004, patched=patched)
                 self.assertEqual(v1, self.ACCEPT, "%s PSK+SHA256 patched=%s" % (fx["name"], patched))
+
+    def test_802_1x_still_accepted_either_way(self):
+        for fx in fixtures():
+            ie = rsn_ie([b"\x00\x0f\xac\x01"])
+            for patched in (False, True):
+                v1, akm, _ = self.parse(fx, ie, allowed=0x002, patched=patched)
+                self.assertEqual((v1, akm), (self.ACCEPT, 1), "%s 802.1X patched=%s" % (fx["name"], patched))
+
+    def test_a_client_offering_only_psk_sha256_on_the_patched_slot(self):
+        """What becomes of :06: it no longer maps to bit 0x100, so a client that
+        offers nothing else is refused where the WLAN allows only that bit (an
+        SAE WLAN) or only PSK; stock takes it for bit 0x100."""
+        for fx in fixtures():
+            ie = rsn_ie([b"\x00\x0f\xac\x06"], caps=0x00c0)
+            self.assertEqual(self.parse(fx, ie, allowed=0x100, patched=False)[:2], (self.ACCEPT, 6), fx["name"])
+            for allowed in (0x100, 0x004):
+                v1, _, _ = self.parse(fx, ie, allowed=allowed, patched=True)
+                self.assertEqual(v1, self.REJECT, "%s :06 allowed 0x%x" % (fx["name"], allowed))
 
     def test_truncated_and_malformed_do_not_overread(self):
         """Short, body-less and over-long AKM-count IEs are rejected (or safely

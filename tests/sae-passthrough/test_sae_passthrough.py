@@ -65,7 +65,7 @@ def sae_edits(fx, count=None):
     interrupted part-way through its writes)."""
     c = next(c for c in fx["chunks"] if c["what"] == "auth")
     code = bytes.fromhex(c["hex"])
-    hits = [(r, r.find(code)) for r in rules.RECV]
+    hits = [(r, r.find(code)) for r in rules.ALL_RECV]
     hits = [(r, at) for r, at in hits if at is not None]
     if len(hits) != 1:
         return []
@@ -105,6 +105,7 @@ RECV_MGMT = "vap_recv_mgmt"
 STUBS = 0x60000000                # one `jr ra` per function the driver imports
 COUNTER, DEBUG, ASSOCID = 0x1CC, 0x158, 0x46
 COUNT0 = 7
+A2_MARK = 0x5A5A0040              # what 9.12.3 passes on as the third argument, from 0xbc(sp)
 
 
 def relocate(fx, code_load, code):
@@ -152,16 +153,25 @@ class Run:
         uc.mem_write(DATA, frame)
         uc.mem_write(SKB + fx["skb_data"], struct.pack(">I", DATA))
         uc.mem_write(SKB + fx["skb_len"], struct.pack(">I", len(frame)))
+        # 10.1.2 keeps these three fields where the module's defaults say; a
+        # fixture of another release records its own offsets.
+        associd_at = fx.get("associd", ASSOCID)
+        debug_at, counter_at = fx.get("debug", DEBUG), fx.get("counter", COUNTER)
+        vap_reg = fx.get("vap_reg")                          # 9.12.3: the vap is handed up too
         uc.mem_write(NI, struct.pack(">I", VAP))             # ni->ni_vap
-        uc.mem_write(NI + ASSOCID, struct.pack(">H", associd))
-        uc.mem_write(VAP + DEBUG, struct.pack(">I", debug))
-        uc.mem_write(VAP + COUNTER, struct.pack(">I", COUNT0))
+        uc.mem_write(NI + associd_at, struct.pack(">H", associd))
+        uc.mem_write(VAP + debug_at, struct.pack(">I", debug))
+        uc.mem_write(VAP + counter_at, struct.pack(">I", COUNT0))
+        uc.mem_write(STACK + 0x4000 + 0xBC, struct.pack(">I", A2_MARK))
+        if vap_reg is not None:
+            uc.reg_write(M.UC_MIPS_REG_0 + vap_reg, VAP)
         uc.reg_write(M.UC_MIPS_REG_0 + fx["skb_reg"], SKB)
         uc.reg_write(M.UC_MIPS_REG_0 + fx["ni_reg"], NI)
         uc.reg_write(M.UC_MIPS_REG_FP, subtype)
         uc.reg_write(M.UC_MIPS_REG_SP, STACK + 0x4000)
 
         self.calls, self.exit = [], Outcome.LOST
+        self.at_forward = None               # (v0, hand-up registers right) at the forward label
         mapped, pending = set(), []
         lo, hi = code_load, code_load + len(code)
 
@@ -182,9 +192,14 @@ class Run:
                 self.calls.append(name)
                 uc.reg_write(M.UC_MIPS_REG_V0, 0)
                 if name == HAND_UP:
-                    self.exit = Outcome.FORWARD if a[0] == SKB else Outcome.LOST
+                    good = a[0] == SKB if vap_reg is None else a == [VAP, SKB, A2_MARK]
+                    self.exit = Outcome.FORWARD if good else Outcome.LOST
                     uc.emu_stop()
                     return
+            if address == fx["forward"]:
+                regs_ok = uc.reg_read(M.UC_MIPS_REG_0 + fx["skb_reg"]) == SKB and \
+                    (vap_reg is None or uc.reg_read(M.UC_MIPS_REG_0 + vap_reg) == VAP)
+                self.at_forward = (uc.reg_read(M.UC_MIPS_REG_V0), regs_ok)
             if address == fx["drop"]:
                 self.exit = Outcome.DROP
                 uc.emu_stop()
@@ -204,7 +219,7 @@ class Run:
             uc.emu_start(fx["entry"], 0, count=4000)
         except UcError:
             pass
-        self.counted = struct.unpack(">I", uc.mem_read(VAP + COUNTER, 4))[0] - COUNT0
+        self.counted = struct.unpack(">I", uc.mem_read(VAP + counter_at, 4))[0] - COUNT0
         self.summary = (self.exit, tuple(self.calls), self.counted)
 
 
@@ -299,7 +314,7 @@ class SaePassthrough(unittest.TestCase):
         for fx in fixtures(handles_sae=False):
             load, stock = chunk_bytes(fx)
             load, patched = chunk_bytes(fx, sae_edits(fx))
-            for alg in (0, 1, 2, 4, 0x80):
+            for alg in (0, 1, 2, 4, 5, 0x80, 0x300, 0x103, 0xFFFF):
                 for seq in (1, 2, 3, 4):
                     for associd in (0, 0xC001):
                         f = auth_frame(alg, seq)
@@ -343,16 +358,52 @@ class SaePassthrough(unittest.TestCase):
             load, stock = chunk_bytes(fx)
             for count in (1, 2, 3, 4):
                 load, code = chunk_bytes(fx, sae_edits(fx, count))
-                for alg in (0, 1, 2, 3, 4, 0x80):
+                for alg in (0, 1, 2, 3, 4, 5, 0x80, 0x300):
                     for seq in (1, 2, 3):
                         for debug in (0, 0xFFFFFFFF):
-                            f = auth_frame(alg, seq)
-                            what = "%s %d words alg %d seq %d debug %x" % (fx["name"], count, alg, seq, debug)
-                            r = Run(fx, load, code, f, debug=debug)
-                            self.assertNotEqual(r.exit, Outcome.LOST, what)
-                            if alg != 3:
-                                self.assertEqual(r.exit, Run(fx, load, stock, f, debug=debug).exit, what)
+                            for associd in (0, 0xC001):
+                                f = auth_frame(alg, seq)
+                                what = "%s %d words alg %d seq %d debug %x aid %x" % (
+                                    fx["name"], count, alg, seq, debug, associd)
+                                r = Run(fx, load, code, f, debug=debug, associd=associd)
+                                self.assertNotEqual(r.exit, Outcome.LOST, what)
+                                if alg != 3:
+                                    s = Run(fx, load, stock, f, debug=debug, associd=associd)
+                                    want = s.counted
+                                    if count == 4 and s.exit == Outcome.DROP and "vap_reg" not in fx:
+                                        # 10.1.2's fifth word reloads the counter: until it
+                                        # is there, a dropped frame leaves the counter at 2.
+                                        want = 2 - COUNT0
+                                    self.assertEqual((r.exit, r.counted), (s.exit, want), what)
+                                elif r.exit == Outcome.DROP:
+                                    self.assertIn(r.counted, (1,) if "vap_reg" in fx or count != 4 else (2 - COUNT0,), what)
 
+
+    def test_no_partly_written_window_has_a_branch_in_a_delay_slot(self):
+        """A branch in the delay slot of another is undefined on MIPS and the
+        emulator would not say so: look at the words after each write."""
+        def branch(w):
+            op = w >> 26
+            return op in (1, 2, 3, 4, 5, 6, 7, 0x14, 0x15, 0x16, 0x17) or (op == 0 and w & 0x3F in (8, 9))
+        for fx in fixtures(handles_sae=False):
+            for count in range(6):
+                load, code = chunk_bytes(fx, sae_edits(fx, count))
+                at = fx["block"] - load
+                words = struct.unpack_from(">8I", code, at - 4)
+                for a, b in zip(words, words[1:]):
+                    self.assertFalse(branch(a) and branch(b), "%s after %d words: %08x %08x" % (fx["name"], count, a, b))
+
+    def test_sae_arrives_with_the_registers_the_forward_label_needs(self):
+        """Commit and Confirm reach the forward label with v0 = the station's
+        association id and the skb (and, on 9.12.3, the vap) in place; open and
+        FT arrive there the same way on the same driver."""
+        for fx in fixtures(handles_sae=False):
+            load, code = chunk_bytes(fx, sae_edits(fx))
+            for associd in (0, 1, 0xC001):
+                for alg, seq in ((3, 1), (3, 2), (0, 1), (2, 1)):
+                    r = Run(fx, load, code, auth_frame(alg, seq), associd=associd)
+                    what = "%s alg %d seq %d aid %x" % (fx["name"], alg, seq, associd)
+                    self.assertEqual((r.exit, r.at_forward, r.counted), (Outcome.FORWARD, (associd, True), 0), what)
 
     def test_each_edit_verifies_its_stock_word(self):
         """On every build that drops SAE exactly one of the module's two receive
@@ -362,7 +413,10 @@ class SaePassthrough(unittest.TestCase):
             load, code = chunk_bytes(fx)
             edits = sae_edits(fx)
             self.assertEqual(len(edits), 5, fx["name"])
-            self.assertEqual(edits[0][0], fx["block"], fx["name"])
+            if "9.12.3" in fx["name"]:               # written from the far end: +16, +8, +0, +4, +12
+                self.assertEqual([at - fx["block"] for at, _, _ in edits], [16, 8, 0, 4, 12], fx["name"])
+            else:
+                self.assertEqual(edits[0][0], fx["block"], fx["name"])
             for at, stock, patched in edits:
                 self.assertEqual(struct.unpack_from(">I", code, at - load)[0], stock, "%s %x" % (fx["name"], at))
 
