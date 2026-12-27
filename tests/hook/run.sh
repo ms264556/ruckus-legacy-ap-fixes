@@ -7,20 +7,23 @@ trap 'rm -rf "$T"' EXIT
 fails=0
 mkdir -p "$T/bin" "$T/base"
 printf '#!/bin/sh\necho insmod "$@" >> "%s/loaded"\n' "$T" > "$T/bin/insmod"
-printf '#!/bin/sh\nexit 0\n' > "$T/bin/lsmod"
+printf '#!/bin/sh\n[ ! -e "%s/loaded" ] || echo "wlanpatch 1 0"\n' "$T" > "$T/bin/lsmod"
 printf '#!/bin/sh\necho 2.6.32.24\n' > "$T/bin/uname"
-printf '#!/bin/sh\nexit 0\n' > "$T/bin/sleep"
+printf '#!/bin/sh\nkill $PPID\n' > "$T/bin/sleep"
 chmod 755 "$T/bin/"*
 echo module > "$T/base/m.ko"
-sed -e "s|^BASE=.*|BASE=$T/base|" -e "s|^VERSION=.*|VERSION=$T/version|" "$HERE/../../deploy/hook.sh" > "$T/hook.sh"
+sed -e "s|^BASE=.*|BASE=$T/base|" -e "s|^VERSION=.*|VERSION=$T/version|" -e "s|^BSP=.*|BSP=$T/bsp|" -e "s|^COUNTED=.*|COUNTED=$T/counted|" "$HERE/../../deploy/hook.sh" > "$T/hook.body"
+# Functions, because busybox ash runs its own applets before anything in PATH.
+{ for c in insmod lsmod uname sleep; do echo "$c() { $T/bin/$c \"\$@\"; }"; done; cat "$T/hook.body"; } > "$T/hook.sh"
+mkdir -p "$T/bsp"
 
 # run <name> <FIRMWARE line, or -> <text of /etc/version, or -> <loads: yes|no>
 run() {
     { echo "MODULE=m.ko"; echo "EXPECTED_SHA=$(sha256sum "$T/base/m.ko" | cut -d' ' -f1)"
       echo "EXPECTED_KERNEL=2.6.32.24"; echo "WLAN=0"; [ "$2" = - ] || echo "FIRMWARE=$2"; } > "$T/base/manifest.env"
-    rm -f "$T/loaded" "$T/version"
+    rm -f "$T/loaded" "$T/version" "$T/counted" "$T/base/tries"
     [ "$3" = - ] || printf '%s' "$3" > "$T/version"
-    PATH="$T/bin:$PATH" sh "$T/hook.sh" start 2>/dev/null
+    ${HOOK_SHELL:-sh} "$T/hook.sh" start 2>/dev/null
     got=no; [ -e "$T/loaded" ] && got=yes
     if [ "$got" = "$4" ]; then echo "ok   $1"; else echo "FAIL $1: loaded=$got"; fails=$((fails + 1)); fi
 }
@@ -39,4 +42,57 @@ run "a manifest without a version"           -            "9.8.3.0.58
 " yes
 run "a manifest with an empty version"       ""           "9.8.3.0.58
 " yes
+
+# Restarts. The confirmation needs the module in lsmod, so "sleep" decides whether a start lasts: it ends, or it does not.
+SHA=$(sha256sum "$T/base/m.ko" | cut -d' ' -f1)
+{ echo "MODULE=m.ko"; echo "EXPECTED_SHA=$SHA"; echo "EXPECTED_KERNEL=2.6.32.24"; echo "WLAN=0"; } > "$T/base/manifest.env"
+echo 9.12.3.0.166 > "$T/version"
+fresh() { rm -f "$T/base/tries" "$T/base/hook.log"; }
+# start <lasts|cut> <reason of this start> <total_boot>: sets got (did it load) and tries (the number left in flash).
+start() {
+    printf '#!/bin/sh\n%s\n' "$([ "$1" = lasts ] && echo 'exit 0' || echo 'kill $PPID')" > "$T/bin/sleep"
+    echo "$2 " > "$T/bsp/reason"
+    printf ' reboot_cnt: 0\n total_boot: %s\n reboot_reason: %s\n' "$3" "$2" > "$T/bsp/himem"
+    rm -f "$T/loaded" "$T/counted"
+    ${HOOK_SHELL:-sh} "$T/hook.sh" start 2>/dev/null
+    n=0 # the confirmation runs on after the hook has ended
+    while [ "$1" = lasts ] && [ -e "$T/loaded" ] && ! grep -q "^0 " "$T/base/tries" && [ $n -lt 50 ]; do /bin/sleep 0.1; n=$((n + 1)); done
+    got=no; [ -e "$T/loaded" ] && got=yes
+    tries=$(cut -d' ' -f1 "$T/base/tries" 2>/dev/null)
+}
+is() { # is <name> <loads> <tries>
+    if [ "$got" = "$2" ] && [ "$tries" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: loaded=$got tries=$tries"; fails=$((fails + 1)); fi
+}
+fresh
+start lasts "user reboot" 5;         is "a start that lasts"                       yes 0
+start cut "user reboot" 6;           is "a start that does not last"               yes 1
+start cut "kernel panic" 7;          is "the second after a panic"                 yes 2
+start cut "watchdog timeout" 8;      is "the third after a watchdog restart"       yes 3
+start cut "kernel oops" 9;           is "the fourth start keeps the stock driver"  no  3
+start lasts "user reboot" 10;        is "an ordered restart gives one more try"    yes 0
+fresh
+start cut "user reboot" 5
+start cut "user reboot" 6
+start cut "user reboot" 7
+start cut "user reboot" 8;           is "ordered restarts never add up"            yes 1
+start cut "unknown" 1;               is "a power cut does not count"               yes 1
+start cut "unknown" 2;               is "an unknown reason counts"                 yes 2
+start cut "application reboot" 3;    is "an application's restart counts"          yes 3
+start cut "application reboot" 4;    is "three of them stop it"                    no  3
+rm -f "$T/loaded"; ${HOOK_SHELL:-sh} "$T/hook.sh" start 2>/dev/null
+[ ! -e "$T/loaded" ] && got=no || got=yes; is "the controller's run in the same start does not undo that" no 3
+fresh
+for boots in 5 6 7 8 9; do start lasts "application reboot" $boots; done
+                                     is "a restart every half hour never adds up"  yes 0
+start cut "application reboot" 10;   is "nor does one more add to those"           yes 1
+sed -i "s/ 9.12.3.0.166$/ 9.8.3.0.58/" "$T/base/tries"
+start cut "kernel panic" 5;          is "another firmware starts anew"             yes 1
+sed -i "s/ $SHA / $(echo x | sha256sum | cut -d' ' -f1) /" "$T/base/tries"
+start cut "kernel panic" 6;          is "another module starts anew"               yes 1
+for bad in "" "x" "3" "-1 $SHA 9.12.3.0.166" "2 abc 9.12.3.0.166"; do
+    printf '%s' "$bad" > "$T/base/tries"
+    start cut "user reboot" 7
+    if [ "$got" = no ] && grep -q "tries unreadable; leaving stock" "$T/base/hook.log"; then echo "ok   a damaged count [$bad]"
+    else echo "FAIL a damaged count [$bad]: loaded=$got"; fails=$((fails + 1)); fi
+done
 [ "$fails" = 0 ]

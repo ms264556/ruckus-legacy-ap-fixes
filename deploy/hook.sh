@@ -10,7 +10,15 @@
 # factory reset, so a hook set up for one firmware meets the next one's driver.
 # The live wlan base/size from /proc/modules are passed as
 # module parameters (WLAN=0 in the manifest: the module needs no wlan.ko). A
-# trial is confirmed only after 90 s with the module and wlan still loaded; an unconfirmed trial leaves the stock driver.
+# trial is confirmed only after 90 s with the module and wlan still loaded.
+#
+# A module that takes the AP down later than insmod must not do so at every
+# start. The number of tries that did not last five minutes is written to flash
+# before insmod, with the module's hash and the firmware, and goes back to 0
+# when the AP is still up then. After three in a row the stock driver stays,
+# until the module or the firmware changes or the file "tries" is removed. A
+# restart that was ordered (console, controller) and a power cut do not count;
+# one by an application does, because a hanging radio can be its reason.
 #
 # Install: copy the bundle (module, hook.sh, manifest.env) to BASE below, then
 # copy hook.sh to /writable/data/scripts/start/00-ruckus-ap-fixes.
@@ -20,6 +28,10 @@ STATE=$BASE/state
 LOG=$BASE/hook.log
 MANIFEST=$BASE/manifest.env
 VERSION=/etc/version
+TRIES=$BASE/tries
+MAX_TRIES=3
+BSP=/proc/v54bsp
+COUNTED=/tmp/ruckus-ap-fixes.counted
 
 mkdir -p "$BASE"
 if [ -e "$SENTINEL" ]; then
@@ -28,7 +40,16 @@ if [ -e "$SENTINEL" ]; then
 fi
 
 log() { echo "$*" >> "$LOG"; }
-done_ok() { busybox sync 2>/dev/null || true; exit 0; }
+# The MIPS and PowerPC firmware has no sync; a remount writes out what is pending too.
+flush() { busybox sync 2>/dev/null || mount -o remount /writable 2>/dev/null || true; }
+done_ok() { flush; exit 0; }
+# Written beside the file and moved, so that a crash leaves the old or the new number.
+set_tries() {
+    echo "$1 $EXPECTED_SHA $firmware" > "$TRIES.new" || return 1
+    flush
+    mv -f "$TRIES.new" "$TRIES" || return 1
+    flush
+}
 
 MODULE=
 EXPECTED_SHA=
@@ -93,32 +114,80 @@ if lsmod 2>/dev/null | grep -q '^wlanpatch '; then
     done_ok
 fi
 
+firmware=unknown
+read -r firmware _ < "$VERSION" 2>/dev/null
+[ -n "$firmware" ] || firmware=unknown
+tries=0
+if [ -e "$TRIES" ]; then
+    sha=
+    fw=
+    read -r tries sha fw _ < "$TRIES"
+    case "$tries" in
+    [0-9]) ;;
+    *) tries= ;;
+    esac
+    if [ -z "$tries" ] || [ "${#sha}" -ne "${#EXPECTED_SHA}" ] || [ -z "$fw" ]; then
+        log "=== $(date) $TRIES unreadable; leaving stock"
+        done_ok
+    fi
+    [ "$sha" = "$EXPECTED_SHA" ] && [ "$fw" = "$firmware" ] || tries=0
+fi
+# Once per start: the last try did not last, and why the AP restarted says whether that counts.
+if [ ! -e "$COUNTED" ] && [ "$tries" -gt 0 ]; then
+    reason=$(cat "$BSP/reason" 2>/dev/null)
+    boots=$(sed -n 's/.*total_boot[=:] *\([0-9]*\).*/\1/p' "$BSP/himem" 2>/dev/null | head -n 1)
+    case "$reason" in
+    "user reboot"* | "reset button"*) why="ordered restart" ;;
+    *) if [ "$boots" = 1 ]; then why="power cut"; else why=; fi ;;
+    esac
+    if [ -n "$why" ]; then
+        tries=$((tries - 1))
+        set_tries "$tries"
+        log "=== $(date) last try cut short by: $why; not counted"
+    else
+        log "=== $(date) last try did not last: ${reason:-reason unknown}; $tries of $MAX_TRIES"
+    fi
+fi
+: > "$COUNTED"
+if [ "$tries" -ge "$MAX_TRIES" ]; then
+    log "=== $(date) stopped after $tries tries that did not last; leaving stock"
+    done_ok
+fi
+
 { echo "confirmed=0"; echo "attempts=1"; } > "$STATE"
-busybox sync 2>/dev/null || true
+if ! set_tries $((tries + 1)); then
+    log "=== $(date) $TRIES cannot be written; leaving stock"
+    done_ok
+fi
 
 log "=== $(date) loading $MODULE $params"
 touch "$SENTINEL"
-busybox sync 2>/dev/null || true
+flush
 # shellcheck disable=SC2086
 insmod "$MODPATH" $params >> "$LOG" 2>&1
 rc=$?
 rm -f "$SENTINEL"
 if [ "$rc" -ne 0 ]; then
     log "insmod failed rc=$rc; leaving stock"
+    set_tries "$tries"
     done_ok
 fi
 
 log "insmod ok; starting confirmation check"
+loaded() {
+    lsmod 2>/dev/null | grep -q '^wlanpatch ' && { [ "$WLAN" != 1 ] || grep -q '^wlan ' /proc/modules 2>/dev/null; }
+}
 (
     sleep 90
-    if lsmod 2>/dev/null | grep -q '^wlanpatch ' &&
-       { [ "$WLAN" != 1 ] || grep -q '^wlan ' /proc/modules 2>/dev/null; }; then
+    if loaded; then
         { echo "confirmed=1"; echo "attempts=1"; } > "$STATE"
         log "confirmed at $(date)"
     else
         log "NOT confirmed at $(date): wlanpatch or wlan missing"
     fi
-    busybox sync 2>/dev/null || true
+    flush
+    sleep 210
+    if loaded; then set_tries 0; fi
 ) &
 
 done_ok
