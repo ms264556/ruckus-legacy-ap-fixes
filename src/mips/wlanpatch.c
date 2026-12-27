@@ -2,7 +2,7 @@
 /*
  * wlanpatch.c (MIPS) - runtime wlan.ko patcher for 2.6.32.24 MIPS32r2 APs.
  *
- * Carries three fixes and applies whichever the loaded firmware needs:
+ * Carries four fixes and applies whichever the loaded firmware needs:
  *
  *   mesh-vlan-rx  The mesh RX VLAN inner-EtherType bypass (bnel -> b), the
  *                 scorpion fix found by Dan Brown (dbro/zd1200).  Absent on
@@ -22,6 +22,10 @@
  *   mesh-gari     Marks gateway ARP replies for a mesh AP cabled to this one, as
  *                 rks_mesh_gari.ko does in 5.1 and later (../common/mesh_gari.h).  It
  *                 hooks the bridge and changes no driver code.
+ *
+ *   guest-page    Offers a guest's redirected web request to a program on the AP, on
+ *                 9.12.3 (../common/guest_page.h).  It hooks a pointer of the driver
+ *                 and changes no driver code.
  *
  * wlan base and size are module parameters supplied from /proc/modules:
  *
@@ -69,6 +73,7 @@ static const struct mg_layout mg_layouts[] = {
 };
 
 #include "../common/mesh_gari.h"
+#include "../common/guest_page.h"
 
 unsigned long wlan_base;
 unsigned long wlan_size;
@@ -584,13 +589,14 @@ int init_module(void)
         }
     }
 
-    if (!mg_start() && !t.matched && sae_rc <= 0)
+    if (!(mg_start() | gp_start()) && !t.matched && sae_rc <= 0)
         return -19;                 /* -ENODEV: nothing to fix on this firmware */
     return 0;
 }
 
 void cleanup_module(void)
 {
+    gp_stop();
     mg_stop();
     sae_revert();
     mp_revert(rules, N_RULES, wlan_base, wlan_size);
