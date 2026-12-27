@@ -80,9 +80,15 @@ start cut "user reboot" 5 "$CLI"
 start cut "user reboot" 6 "$CLI"
 start cut "reset button" 7 "rsmd, user push Reset button"
 start cut "user reboot" 8 "$CLI";           is "ordered restarts never add up"            yes 1
-start cut "user reboot" 9 "$CLI
- Sun Dec 27 16:19:35 2026     0 day 02:00:11          9 rmc-gateway  AP lost Gateway more than 60 seconds"
-                                     is "nor does the controller's gateway watch"  yes 1
+cat >> "$T/restarts" <<'X'
+ Sun Dec 27 16:19:35 2026     0 day 02:00:13         31 CLI, user requests reboot via CLI command
+ Sun Dec 27 16:19:35 2026     0 day 02:00:11         31 rmc-gateway  AP lost Gateway more than 60 seconds
+X
+start cut "user reboot" 32;          is "the controller's gateway watch does not"  yes 1
+start cut "user reboot" 33;          is "a crash after it does"                    yes 2
+start cut "user reboot" 34 "$CLI";   is "an ordered restart after that does not"   yes 2
+fresh
+start cut "unknown" 5
 start cut "unknown" 1;               is "a power cut does not count"               yes 1
 start cut "unknown" 2;               is "nor where the loader counts two"          yes 1
 start cut "unknown" 5;               is "an unknown reason counts"                 yes 2
