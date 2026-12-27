@@ -72,7 +72,7 @@
 #define PAGE_MAX         34000
 #define URL_LEN          256       /* the configured redirect (255 characters), and the longest asked-for page kept */
 #define MAX_SESSIONS     4096
-#define SESSION_CHECK_MS 5000
+#define SESSION_CHECK_MS 1000
 #define TICKET_SECONDS   3600
 #define HOSTAPD_WAIT_MS  1000
 #define SESSION_MIN      60
