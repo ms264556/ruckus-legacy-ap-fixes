@@ -17,7 +17,7 @@ sed -e "s|^BASE=.*|BASE=$T/base|" -e "s|^VERSION=.*|VERSION=$T/version|" "$HERE/
 # run <name> <FIRMWARE line, or -> <text of /etc/version, or -> <loads: yes|no>
 run() {
     { echo "MODULE=m.ko"; echo "EXPECTED_SHA=$(sha256sum "$T/base/m.ko" | cut -d' ' -f1)"
-      echo "EXPECTED_KERNEL=2.6.32.24"; echo "WLAN=0"; [ "$2" = - ] || echo "FIRMWARE=$2"; } > "$T/base/manifest.env"
+      echo "EXPECTED_KERNEL=2.6.32.24"; echo "WLAN=0"; [ "$2" = - ] || echo "FIRMWARE='$2'"; } > "$T/base/manifest.env"
     rm -f "$T/loaded" "$T/version"
     [ "$3" = - ] || printf '%s' "$3" > "$T/version"
     PATH="$T/bin:$PATH" sh "$T/hook.sh" start 2>/dev/null
@@ -31,6 +31,9 @@ run "the same firmware, more on the line"    10.5.1.0.282 "10.5.1.0.282 based on
 run "another firmware"                       9.12.3.0.166 "9.8.3.0.58
 " no
 run "a longer version that starts the same"  10.5.1.0.28  "10.5.1.0.282 based on" no
+run "the second of two versions"             "9.8.3.0.58 9.12.3.0.166" "9.12.3.0.166
+" yes
+run "neither of two versions"                "9.8.3.0.58 9.12.3.0.166" "10.1.2.0.318 based on" no
 run "no version on the AP"                   9.12.3.0.166 - no
 run "a manifest without a version"           -            "9.8.3.0.58
 " yes

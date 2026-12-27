@@ -53,11 +53,14 @@ fi
 
 # The first word of the file: some firmware writes "10.5.1.0.282 based on ...".
 running=
-[ -z "$FIRMWARE" ] || read -r running _ < "$VERSION"
-if [ "$running" != "$FIRMWARE" ]; then
-    log "=== $(date) firmware $running != $FIRMWARE; leaving stock"
+[ -z "$FIRMWARE" ] || { read -r running _ < "$VERSION"; [ -n "$running" ] || running=unknown; }
+case " $FIRMWARE " in
+*" $running "*) ;;
+*)
+    log "=== $(date) firmware $running is not one of $FIRMWARE; leaving stock"
     done_ok
-fi
+    ;;
+esac
 
 if [ ! -f "$MODPATH" ]; then
     log "=== $(date) $MODPATH missing; leaving stock"
