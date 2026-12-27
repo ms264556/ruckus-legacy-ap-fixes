@@ -12,7 +12,7 @@ printf '#!/bin/sh\necho 2.6.32.24\n' > "$T/bin/uname"
 printf '#!/bin/sh\nkill $PPID\n' > "$T/bin/sleep"
 chmod 755 "$T/bin/"*
 echo module > "$T/base/m.ko"
-sed -e "s|^BASE=.*|BASE=$T/base|" -e "s|^VERSION=.*|VERSION=$T/version|" -e "s|^BSP=.*|BSP=$T/bsp|" -e "s|^COUNTED=.*|COUNTED=$T/counted|" "$HERE/../../deploy/hook.sh" > "$T/hook.body"
+sed -e "s|^BASE=.*|BASE=$T/base|" -e "s|^VERSION=.*|VERSION=$T/version|" -e "s|^BSP=.*|BSP=$T/bsp|" -e "s|^RESTARTS=.*|RESTARTS=$T/restarts|" -e "s|^COUNTED=.*|COUNTED=$T/counted|" "$HERE/../../deploy/hook.sh" > "$T/hook.body"
 # Functions, because busybox ash runs its own applets before anything in PATH.
 { for c in insmod lsmod uname sleep; do echo "$c() { $T/bin/$c \"\$@\"; }"; done; cat "$T/hook.body"; } > "$T/hook.sh"
 mkdir -p "$T/bsp"
@@ -47,9 +47,11 @@ run "a manifest with an empty version"       ""           "9.8.3.0.58
 SHA=$(sha256sum "$T/base/m.ko" | cut -d' ' -f1)
 { echo "MODULE=m.ko"; echo "EXPECTED_SHA=$SHA"; echo "EXPECTED_KERNEL=2.6.32.24"; echo "WLAN=0"; } > "$T/base/manifest.env"
 echo 9.12.3.0.166 > "$T/version"
-fresh() { rm -f "$T/base/tries" "$T/base/hook.log"; }
-# start <lasts|cut> <reason of this start> <total_boot>: sets got (did it load) and tries (the number left in flash).
+fresh() { rm -f "$T/base/tries" "$T/base/hook.log" "$T/restarts"; }
+CLI="CLI, user requests reboot via CLI command"
+# start <lasts|cut> <reason of this start> <total_boot> [what the firmware noted]: sets got (did it load) and tries (the number left in flash).
 start() {
+    [ -z "${4:-}" ] || printf ' Sun Dec 27 16:21:34 2026     0 day 00:01:41        %3d %s\n' "$3" "$4" >> "$T/restarts"
     printf '#!/bin/sh\n%s\n' "$([ "$1" = lasts ] && echo 'exit 0' || echo 'kill $PPID')" > "$T/bin/sleep"
     echo "$2 " > "$T/bsp/reason"
     printf ' reboot_cnt: 0\n total_boot: %s\n reboot_reason: %s\n' "$3" "$2" > "$T/bsp/himem"
@@ -69,12 +71,18 @@ start cut "user reboot" 6;           is "a start that does not last"            
 start cut "kernel panic" 7;          is "the second after a panic"                 yes 2
 start cut "watchdog timeout" 8;      is "the third after a watchdog restart"       yes 3
 start cut "kernel oops" 9;           is "the fourth start keeps the stock driver"  no  3
-start lasts "user reboot" 10;        is "an ordered restart gives one more try"    yes 0
+start lasts "user reboot" 10 "$CLI";        is "an ordered restart gives one more try"    yes 0
+start cut "user reboot" 11 "$CLI"
+start cut "user reboot" 12;          is "a reason left from an earlier restart counts" yes 2
+start cut "user reboot" 13 "rsmd, stops APMgr and reboots AP later."; is "a restart by the firmware counts" yes 3
 fresh
-start cut "user reboot" 5
-start cut "user reboot" 6
-start cut "user reboot" 7
-start cut "user reboot" 8;           is "ordered restarts never add up"            yes 1
+start cut "user reboot" 5 "$CLI"
+start cut "user reboot" 6 "$CLI"
+start cut "reset button" 7 "rsmd, user push Reset button"
+start cut "user reboot" 8 "$CLI";           is "ordered restarts never add up"            yes 1
+start cut "user reboot" 9 "$CLI
+ Sun Dec 27 16:19:35 2026     0 day 02:00:11          9 rmc-gateway  AP lost Gateway more than 60 seconds"
+                                     is "nor does the controller's gateway watch"  yes 1
 start cut "unknown" 1;               is "a power cut does not count"               yes 1
 start cut "unknown" 2;               is "nor where the loader counts two"          yes 1
 start cut "unknown" 5;               is "an unknown reason counts"                 yes 2
@@ -86,7 +94,7 @@ fresh
 for boots in 5 6 7 8 9; do start lasts "application reboot" $boots; done
                                      is "a restart every half hour never adds up"  yes 0
 start cut "application reboot" 10;   is "nor does one more add to those"           yes 1
-sed -i "s/ 9.12.3.0.166$/ 9.8.3.0.58/" "$T/base/tries"
+sed -i "s/ 9.12.3.0.166/ 9.8.3.0.58/" "$T/base/tries"
 start cut "kernel panic" 5;          is "another firmware starts anew"             yes 1
 sed -i "s/ $SHA / $(echo x | sha256sum | cut -d' ' -f1) /" "$T/base/tries"
 start cut "kernel panic" 6;          is "another module starts anew"               yes 1
@@ -97,5 +105,5 @@ for bad in "" "x" "3" "-1 $SHA 9.12.3.0.166" "2 abc 9.12.3.0.166"; do
     else echo "FAIL a damaged count [$bad]: loaded=$got"; fails=$((fails + 1)); fi
 done
 start cut "kernel panic" 8;          is "the start after that leaves it too"       no  3
-start lasts "user reboot" 9;         is "an ordered restart tries again"           yes 0
+start lasts "user reboot" 9 "$CLI";         is "an ordered restart tries again"           yes 0
 [ "$fails" = 0 ]
