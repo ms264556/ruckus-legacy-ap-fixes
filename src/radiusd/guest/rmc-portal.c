@@ -20,7 +20,7 @@
  *
  * ZoneDirector and Unleashed firmware (--stations). The firmware sends the TCP 80 of a guest who is not signed in to
  * 169.254.17.12:9999, an address on the AP. The portal listens there only (--address), in place of the firmware's own
- * program, and answers only stations of this AP:
+ * program (cpd, which it ends to get the port), and answers only stations of this AP:
  *
  *   9999   the form and everything else, as on 9997 and 8090 above. The client's MAC comes from the AP's station table
  *          (rmc-station.c), which is also where it is signed in, instead of hostapd.
@@ -48,6 +48,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +64,7 @@
 #define FORM_PORT        9997
 #define STATION_PORT     9999
 #define HOSTAPD_DIR      "/var/run/hostapd"
+#define CPD_PIDFILE      "/var/run/cpd.pid"
 #define MAX_CONN         16
 #define CONN_TIMEOUT_MS  10000
 #define REQ_MAX          4096
@@ -131,10 +133,61 @@ static int listen_on(int port)
     if (P.stations)
         inet_aton(P.address, &a.sin_addr);
     if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(s, 16) != 0) {
+        int e = errno;
+
         close(s);
+        errno = e;
         return -1;
     }
     return s;
+}
+
+/* Ends the firmware's own portal program, which its supervisor starts again within a minute if the port is free. */
+static void end_cpd(void)
+{
+    const char *path = getenv("RMC_PORTAL_CPD_PID");   /* tests */
+    char text[32], name[64];
+    FILE *f = fopen(path && *path ? path : CPD_PIDFILE, "r");
+    long pid = 0;
+
+    if (f) {
+        if (fgets(text, sizeof(text), f))
+            pid = strtol(text, NULL, 10);
+        fclose(f);
+    }
+    if (pid <= 1)
+        return;
+    snprintf(name, sizeof(name), "/proc/%ld/stat", pid);
+    f = fopen(name, "r");
+    if (!f)
+        return;
+    if (fgets(name, sizeof(name), f) && strstr(name, "(cpd)"))
+        kill((pid_t)pid, SIGTERM);
+    fclose(f);
+}
+
+/*
+ * Listens where it does not yet. With --stations that may take a while: at boot the AP has the address only once its
+ * networks are up, and its own program may have the port first.
+ */
+static int listen_all(void)
+{
+    static int said;
+    int i, failed = 0;
+
+    for (i = 0; i < P.nports; i++) {
+        if (P.listen_fd[i] >= 0 || (P.listen_fd[i] = listen_on(P.ports[i])) >= 0)
+            continue;
+        failed = errno;
+        if (P.stations && failed == EADDRINUSE)
+            end_cpd();
+        if (said != failed)
+            gp_log("cannot listen on port %d: %s", P.ports[i], strerror(failed));
+    }
+    if (said && !failed)
+        gp_log("listening on port %d", P.ports[P.nports - 1]);
+    said = failed;
+    return failed ? -1 : 0;
 }
 
 static void hex(const uint8_t *b, size_t n, char *out)
@@ -982,13 +1035,10 @@ int rmc_portal_main(int argc, char *argv[])
         gp_log("cannot read %s", page ? page : "the page");
         return 1;
     }
-    for (i = 0; i < P.nports; i++) {
-        P.listen_fd[i] = listen_on(P.ports[i]);
-        if (P.listen_fd[i] < 0) {
-            gp_log("cannot listen on port %d: %s", P.ports[i], strerror(errno));
-            return 1;
-        }
-    }
+    for (i = 0; i < P.nports; i++)
+        P.listen_fd[i] = -1;
+    if (listen_all() != 0 && !P.stations)
+        return 1;
     for (i = 0; i < MAX_CONN; i++)
         P.conns[i].fd = -1;
     gp_random(P.key, sizeof(P.key));
@@ -1010,6 +1060,7 @@ int rmc_portal_main(int argc, char *argv[])
         if (now >= next_tick) {
             gp_reload(&P.g, gp_hup);
             gp_hup = 0;
+            listen_all();
             next_tick = now + 1000;
         }
         if (P.stations && now >= next_check) {

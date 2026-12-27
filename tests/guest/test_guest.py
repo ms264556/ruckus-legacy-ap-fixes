@@ -1020,6 +1020,43 @@ def test_stations_terms():
         p.stop()
 
 
+HOLDER = """
+import socket, sys, time
+open("/proc/self/comm", "w").write(sys.argv[2])
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", int(sys.argv[1]))); s.listen(5); print("up", flush=True); time.sleep(60)
+"""
+
+
+def test_stations_port():
+    print("portal: the port the firmware's own program has")
+    d = fresh_dir()
+    Stations(d).put("127.0.0.2", "02:00:00:00:0d:01")
+    passes = Passes(os.path.join(d, "guests"))
+    passes.write()
+    pid = os.environ["RMC_PORTAL_CPD_PID"] = os.path.join(d, "cpd.pid")
+    p = StationPortal(d, passes)
+    try:
+        for name in "other", "cpd":
+            p.stop()
+            holder = subprocess.Popen([sys.executable, "-c", HOLDER, str(p.port), name], stdout=subprocess.PIPE)
+            holder.stdout.readline()
+            with open(pid, "w") as f:
+                f.write("%d\n" % holder.pid)
+            p.start()
+            if name == "other":
+                time.sleep(1.5 * SLOW)
+                check(holder.poll() is None and p.proc.poll() is None, "another program keeps the port, and the portal waits")
+                holder.kill()
+                holder.wait()
+            else:
+                check(wait_for(lambda: holder.poll() is not None, 5), "the firmware's own program is ended")
+            check(wait_for(lambda: p.get("127.0.0.2")[0].startswith("HTTP/1.1 302"), 5), "the portal has the port then")
+    finally:
+        p.stop()
+        del os.environ["RMC_PORTAL_CPD_PID"]
+
+
 def main():
     print("running", " ".join(CMD), "(byte order %s)" % {"<": "little", ">": "big", "=": "native"}[E])
     test_args()
@@ -1035,6 +1072,7 @@ def main():
         test_stations_pass()
         test_stations_end()
         test_stations_terms()
+        test_stations_port()
     print("%d checks passed, %d failed" % (passed, failures))
     sys.exit(1 if failures else 0)
 
