@@ -88,4 +88,8 @@ The second ARM layout (R610 and similar) matches the R610's kernel, but has not
 run on an AP. A power mode that turns off the R730's 1 Gbps port, such as
 802.3at, leaves only its PoE port for a child.
 
+On ZoneDirector 10.1.2.0.318 (ZF7372) the module loads, the hooks start, and a
+client passes traffic (127/66 Mbit/s). Whether they stop the bursts
+there is **not shown**: no mesh child with a cabled device was available.
+
 `tests/mesh-gari/run.sh` runs every module's hooks on made-up frames under qemu.

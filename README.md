@@ -67,13 +67,30 @@ You need a root shell on the AP and a way to copy files to it.
    /writable/data/scripts/start/00-ruckus-ap-fixes start
    ```
 
-4. Check the result with `dmesg | grep -e wlanpatch -e mesh-gari` and
+4. SmartZone 5.2.2.0.2132, 6.1.2 and 7.x and Unleashed 200.15 empty that folder at
+   every boot, unless you run this in the AP's CLI. Older firmware does not know
+   the command and keeps the folder.
+
+   ```
+   set debug-scripts-persistent enable
+   ```
+
+5. Check the result with `dmesg | grep -e wlanpatch -e mesh-gari` and
    `cat /writable/ruckus-ap-fixes/hook.log`. "No such device" means this firmware
    needs none of the fixes.
 
 The start script loads the module only if the kernel version and the module's
 SHA-256 match `manifest.env`. If the AP goes down while the module is loading,
-the script does not try again.
+the script does not try again. If it goes down within five minutes after that,
+three starts in a row, the script leaves the stock driver too. `hook.log` says
+so, and `reboot` in the AP's CLI gives the module one more try. Restarts you
+order and power cuts do not count.
+
+`FIRMWARE=` in `manifest.env` limits the module to the firmware versions you
+name there, separated by commas, for example `FIRMWARE=9.12.3.0.166`. On any
+other version the script leaves the stock driver as it is, so a firmware
+upgrade cannot start with a module that was never tried on it. Empty, as in the
+release, means every version.
 
 To remove the fixes, delete the start script and `/writable/ruckus-ap-fixes`,
 then reboot. `rmmod wlanpatch` undoes most of them without a reboot; the
