@@ -53,6 +53,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -605,7 +607,7 @@ static const char *session_over(const struct session *e, int here)
     return !here && gp_mono_ms() - e->seen_ms >= P.grace_ms ? "away" : NULL;
 }
 
-/* Signs out whoever's session is over; a station that cannot be signed out is tried again the next time. */
+/* Signs in whoever's session holds, and out whose is over; a station that cannot be signed out is tried again the next time. */
 static void check_sessions(void)
 {
     size_t i = 0;
@@ -623,6 +625,9 @@ static void check_sessions(void)
             const char *why = session_over(e, here);
 
             if (!why) {
+                /* The AP restricts a guest again who comes back or whose network it renews. */
+                if (here && !st.signed_in && gp_now() >= e->start)
+                    gp_station_sign(&st, 1);
                 i++;
                 continue;
             }
@@ -711,21 +716,26 @@ static int let_in(struct conn *c, const uint8_t mac[6], const char *uuid, int64_
         struct gp_station st;
         struct session *e;
         int64_t now = gp_now();
-        int fd;
+        int fd, written;
 
-        if (gp_station_by_address(c->peer, &st) != 0 || memcmp(st.mac, mac, 6) || gp_station_sign(&st, 1) != 0)
+        if (gp_station_by_address(c->peer, &st) != 0 || memcmp(st.mac, mac, 6))
             return -1;
+        /* The session is on file before the guest is let through: one that is not would never be signed out again if
+         * this process ended now. */
         e = put_session(mac, uuid ? uuid : "-", now, now + seconds);
-        if (!e) {
-            /* Without a session nothing would sign the guest out again. */
-            gp_station_sign(&st, 0);
+        if (!e)
             return -1;
-        }
         fd = open(P.sessions_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
-        if (fd < 0 || write_session(fd, e) != 0)
+        written = fd >= 0 && write_session(fd, e) == 0;
+        if (!written)
             gp_log("cannot append to %s: %s", P.sessions_path, strerror(errno));
         if (fd >= 0)
             close(fd);
+        if (!written || gp_station_sign(&st, 1) != 0) {
+            *e = P.sessions[--P.nsessions];
+            save_sessions();
+            return -1;
+        }
         return 0;
     }
     gp_format_mac(mac, m);
@@ -973,6 +983,62 @@ static int minutes(const char *s)
     return !*s || *end || v < 0 || v > 14400 ? -1 : (int)v;
 }
 
+static volatile pid_t kept;
+
+static void pass_on(int sig)
+{
+    if (sig != SIGHUP)
+        gp_stop = 1;
+    if (kept > 0)
+        kill(kept, sig);
+}
+
+/*
+ * Starts the portal again whenever it ends by itself, for --stations: nothing else on the AP would sign a guest out whose
+ * session is over. Returns in the portal's own process; the one that keeps it exits here, with it or when told to.
+ */
+static void keep_running(void)
+{
+    static const int sigs[] = { SIGHUP, SIGTERM, SIGINT };
+    struct sigaction sa;
+    sigset_t held, before;
+    size_t i;
+
+    memset(&sa, 0, sizeof(sa));
+    sigemptyset(&held);
+    for (i = 0; i < 3; i++)
+        sigaddset(&held, sigs[i]);
+    sigprocmask(SIG_BLOCK, &held, &before);
+    sa.sa_handler = pass_on;
+    for (i = 0; i < 3; i++)
+        sigaction(sigs[i], &sa, NULL);
+    for (;;) {
+        pid_t keeper = getpid();
+        int status = 0;
+
+        kept = gp_stop ? -1 : fork();
+        if (kept == 0) {
+            /* Without its keeper it ends too, so that a new pair finds the port free. */
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+            if (getppid() != keeper)
+                _exit(0);
+            gp_signals();
+            sigprocmask(SIG_SETMASK, &before, NULL);
+            return;
+        }
+        sigprocmask(SIG_SETMASK, &before, NULL);
+        if (kept > 0)
+            while (waitpid(kept, &status, 0) < 0 && errno == EINTR)
+                ;
+        kept = 0;
+        if (gp_stop || (WIFEXITED(status) && WEXITSTATUS(status)))
+            _exit(gp_stop ? 0 : WEXITSTATUS(status));
+        gp_log("ended by itself, started again");
+        sleep(1);
+        sigprocmask(SIG_BLOCK, &held, NULL);
+    }
+}
+
 int rmc_portal_main(int argc, char *argv[])
 {
     const char *passes = NULL, *bindings = NULL, *log = NULL, *pidfile = NULL, *page = NULL, *env;
@@ -1031,6 +1097,8 @@ int rmc_portal_main(int argc, char *argv[])
         fprintf(stderr, "cannot open %s\n", log);
         return 1;
     }
+    if (P.stations)
+        keep_running();
     if (load_page(page) != 0) {
         gp_log("cannot read %s", page ? page : "the page");
         return 1;

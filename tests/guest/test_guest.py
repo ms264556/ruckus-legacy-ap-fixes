@@ -585,6 +585,7 @@ def test_restart_reload_shutdown():
         # the controller collects the bindings by renaming the file away; the next line starts a new file
         os.rename(g.bindings, g.bindings + ".taken")
         r, _ = g.ask(5, "02:00:00:00:05:05", "9090912121")
+        wait_for(lambda: g.bindings_lines())       # it answers first, then writes
         lines = g.bindings_lines()
         check(len(lines) == 1 and lines[0][1:] == [later, "02:00:00:00:05:05", "device"],
               "after the file is renamed away the next line goes to a new file (%r)" % lines)
@@ -954,6 +955,10 @@ def test_stations_pass():
         st, h, body = p.get("127.0.0.2")
         check(table.signed_in(a), "the session survives a restart")
 
+        # the AP restricts a signed-in guest (it renews the network, or the guest comes back): no page needs opening
+        table.put("127.0.0.2", a, 0)
+        check(wait_for(lambda: table.signed_in(a), 5), "a guest the AP restricts again is let through by itself")
+
         # the pass is withdrawn
         passes = Passes(passes.path)
         passes.add("2468013579", duration=7200)
@@ -996,6 +1001,65 @@ def test_stations_end():
         check("has expired" in body, "the pass is spent")
     finally:
         p.stop()
+
+
+def children(pid):
+    with open("/proc/%d/task/%d/children" % (pid, pid)) as f:
+        return [int(x) for x in f.read().split()]
+
+
+def test_stations_killed():
+    print("portal: killed, with guests signed in on the station table")
+    d = fresh_dir()
+    table = Stations(d)
+    a, b, c = "02:00:00:00:0c:01", "02:00:00:00:0c:02", "02:00:00:00:0c:03"
+    table.put("127.0.0.2", a, 1)
+    table.put("127.0.0.3", b, 1)
+    table.put("127.0.0.4", c)
+    passes = Passes(os.path.join(d, "guests"))
+    passes.add("1357924680", duration=3600, max_devices=5)
+    passes.write()
+    now = int(time.time())
+    with open(os.path.join(d, "guest-sessions"), "w") as f:
+        f.write("%d %s %d -\n%d %s %d -\n" % (now - 60, a, now + int(6 * SLOW), now - 60, b, now + 3600))
+    p = StationPortal(d, passes, session=60, grace=30)
+    try:
+        # the portal alone is killed: its keeper starts it again, which ends the session that ran out
+        first = children(p.proc.pid)
+        os.kill(first[0], signal.SIGKILL)
+        check(wait_for(lambda: children(p.proc.pid) not in ([], first), 6), "a killed portal is started again")
+        check(table.signed_in(b), "whose guests stay signed in")
+        check(wait_for(lambda: not table.signed_in(a), 14), "and are signed out when their session is over")
+        check(table.signed_in(b), "each at their own time")
+
+        # the keeper is killed: the portal goes with it, and the next pair takes over
+        child = children(p.proc.pid)[0]
+        p.proc.kill()
+        p.proc.wait()
+        check(wait_for(lambda: not os.path.exists("/proc/%d" % child), 6), "without its keeper the portal ends")
+        with open(p.sessions, "w") as f:
+            f.write("%d %s %d -\n" % (now - 60, b, int(time.time()) - 1))
+        p.start()
+        check(wait_for(lambda: not table.signed_in(b), 6), "a session that ran out meanwhile ends at the start")
+
+        # a session that cannot be put on file signs nobody in
+        wait_for(lambda: p.lines() == [], 5)
+        fields, body = p.form("127.0.0.4")
+        os.path.exists(p.sessions) and os.remove(p.sessions)
+        os.mkdir(p.sessions)
+        p.post("127.0.0.4", dict(fields, code="1357924680"))
+        time.sleep(1.5)
+        check(not table.signed_in(c), "without a session on file nobody is signed in")
+        os.rmdir(p.sessions)
+        fields, body = p.form("127.0.0.4")
+        p.post("127.0.0.4", dict(fields, code="1357924680"))
+        check(table.signed_in(c) and len(p.lines()) == 1, "and with one the guest is (%r)" % p.lines())
+        child = children(p.proc.pid)[0]
+        p.stop()
+        check(not os.path.exists("/proc/%d" % child) and table.signed_in(c), "told to end, both do, and leave the guests")
+    finally:
+        if p.proc.poll() is None:
+            p.stop()
 
 
 def test_stations_terms():
@@ -1071,6 +1135,7 @@ def main():
     if os.environ.get("RMC_TEST_STATIONS"):
         test_stations_pass()
         test_stations_end()
+        test_stations_killed()
         test_stations_terms()
         test_stations_port()
     print("%d checks passed, %d failed" % (passed, failures))

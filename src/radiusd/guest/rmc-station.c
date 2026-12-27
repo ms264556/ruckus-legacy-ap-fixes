@@ -18,8 +18,9 @@
  * lists the firmware's controller daemon gives a guest whom its controller signs in, and signing out takes them away,
  * which leaves the client with the network's.
  *
- * Command 5 is what that daemon uses for the controller's own "signed in", with the same two lifetimes. Both exist in 10.1.2, 10.3.1, 10.5.1 and Unleashed 200.15 (not in 9.8.3 and 9.12.3). The record's layout
- * differs between them; it is recognised by the interface's name, which the record holds beside its index.
+ * Command 5 is what that daemon uses for the controller's own "signed in", with the same two lifetimes. Both exist in
+ * 10.1.2, 10.3.1, 10.5.1 and Unleashed 200.15 (not in 9.8.3 and 9.12.3). The record's layout differs between them; it is
+ * recognised by the interface's name, which the record holds beside its index.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
