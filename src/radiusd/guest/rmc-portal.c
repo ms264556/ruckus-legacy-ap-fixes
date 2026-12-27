@@ -703,7 +703,12 @@ static void redirect(struct conn *c, const char *target)
     for (i = 0; url[i]; i++)
         n += (size_t)sprintf(enc + n, strchr("&%+#=", url[i]) ? "%%%02x" : "%c", url[i]);
     enc[n] = 0;
-    snprintf(loc, sizeof(loc), "http://%s:%d/login?t=%s&u=%s", P.address, P.ports[P.nports - 1], ticket, enc);
+    /* A link-local address is one many guests have no route to. The firmware sends port 80 of any host here, so the form
+     * stays on the host the guest asked for. */
+    if (P.stations)
+        snprintf(loc, sizeof(loc), "/login?t=%s&u=%s", ticket, enc);
+    else
+        snprintf(loc, sizeof(loc), "http://%s:%d/login?t=%s&u=%s", P.address, P.ports[P.nports - 1], ticket, enc);
     respond_redirect(c, loc);
 }
 

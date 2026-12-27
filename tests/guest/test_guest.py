@@ -890,10 +890,10 @@ class StationPortal:
         """Follows the redirect; the form's hidden fields and the page."""
         st, h, _ = self.get(src, **kw)
         loc = h.get("location", "")
-        check(st.startswith("HTTP/1.1 302") and loc.startswith("http://127.0.0.1:%d/login?t=" % self.port),
-              "a guest is sent to the form (%s %s)" % (st, loc))
+        check(st.startswith("HTTP/1.1 302") and loc.startswith("/login?t="),
+              "a guest is sent to the form on the host it asked for (%s %s)" % (st, loc))
         u = urllib.parse.urlparse(loc)
-        st, h, body = self.get(src, path=u.path + "?" + u.query)
+        st, h, body = self.get(src, **dict(kw, path=u.path + "?" + u.query))
         fields = dict(re.findall(r'type="hidden" name="(\w)" value="([^"]*)"', body))
         return {k: html.unescape(v) for k, v in fields.items()}, body
 
