@@ -13,7 +13,8 @@
  * a wired neighbour that has no other way to the network.  meshd reads 0 as the
  * lowest score.  A neighbour that is a root, has a wireless uplink, is about to
  * take one, or hangs on another AP is left alone: dropping the uplink then is what
- * prevents a loop.  See docs/mesh-yield.md.
+ * prevents a loop.  Only this AP gets the changed beacon: one that goes on to
+ * another wired port keeps its score.  See docs/mesh-yield.md.
  *
  * Included by mesh_gari.h, whose hooks see the beacons.
  */
@@ -59,22 +60,24 @@ static int my_on_path(const u8 *m, const u8 *own)
     return 0;
 }
 
-/* A beacon from a wired neighbour, with MY_NEED bytes present. */
-static void my_wired_beacon(u8 *m, const u8 *own)
+/* Whether the score of this wired neighbour's beacon, MY_NEED bytes, does not count. */
+static int my_keeps(const u8 *m, const u8 *own)
 {
     u8 flags = m[MY_FLAGS];
 
     if (!my_air || jiffies - my_air_at > MY_FRESH)
-        return;
+        return 0;
     if (m[MY_IE] != 0xdd || m[MY_CAND_IE] != 0xdd || !(m[MY_SCORE] | m[MY_SCORE + 1]))
-        return;
+        return 0;
     if (flags & (MY_ASSOCIATED | MY_ROOT | MY_PRIORITY))
-        return;
-    if (m[MY_STATE] == 'I') {
-        if (flags & MY_UPLINK)
-            return;
-    } else if (m[MY_STATE] != 'K' || !my_on_path(m, own))
-        return;
+        return 0;
+    if (m[MY_STATE] == 'I')
+        return !(flags & MY_UPLINK);
+    return m[MY_STATE] == 'K' && my_on_path(m, own);
+}
+
+static void my_clear(u8 *m)
+{
     m[MY_SCORE] = m[MY_SCORE + 1] = 0;
     if (!my_said) {
         my_said = 1;

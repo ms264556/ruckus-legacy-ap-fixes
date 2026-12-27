@@ -51,7 +51,7 @@ static int hooked(void)
 }
 #else
 static struct nf_hook_ops *ops;
-int nf_register_hooks(struct nf_hook_ops *o, unsigned int n) { ops = n == 3 ? o : 0; return 0; }
+int nf_register_hooks(struct nf_hook_ops *o, unsigned int n) { ops = n == 4 ? o : 0; return 0; }
 void nf_unregister_hooks(struct nf_hook_ops *o, unsigned int n) { (void)n; if (o == ops) ops = 0; }
 static int hooked(void) { return ops != 0; }
 #endif
@@ -68,7 +68,22 @@ static const u8 CHILD[6] = { 0x02, 0, 0, 0, 0, 3 }, CLIENT[6] = { 0x02, 0, 0, 0,
 static u8 buffer[1300], skb[512];
 #define FRAME (buffer + 32)
 
-enum { IN, THROUGH, OUT };
+/* The kernel's copy for one sk_buff of bytes that others may share. */
+static u8 copied[sizeof(buffer)];
+static int no_memory;
+static int make_writable(void *s, unsigned int len)
+{
+    u32 *data = (u32 *)((u8 *)s + mg_skb->data);
+
+    if (no_memory || len > *(u32 *)((u8 *)s + mg_skb->len)) return 0;
+    memcpy(copied, buffer, sizeof(buffer));
+    *data += copied - buffer;
+    *(u32 *)((u8 *)s + (mg_skb->head ? mg_skb->head : mg_skb->mac_header)) += copied - buffer;
+    return 1;
+}
+static u8 *frame_of_skb(void) { return mg_frame(skb, 14); }
+
+enum { IN, THROUGH, OUT };      /* IN: to this AP itself */
 
 /* Makes FRAME an sk_buff; its data starts after `pulled` header bytes. */
 static void make_skb(const struct mg_layout *l, const char *dev, u32 length, u32 pulled, u32 paged)
@@ -106,14 +121,15 @@ static void run(const struct mg_layout *l, int way, const char *dev, u32 length,
               "the firmware's output handler runs");
     }
 #else
-    static const u8 number[] = { 0, 2, 3 };
-    unsigned int i, verdict = 0;
+    static const u8 number[] = { 1, 2, 3 };
+    unsigned int i, pass, verdict = 0;
 
     make_skb(l, 0, length, way == OUT ? 0 : 14, paged);
-    for (i = 0; i < 3; i++)
-        if (ops[i].hooknum == number[way] && ops[i].pf == 7)
-            verdict = ops[i].hook(0, skb, dev, 0, 0);
-    check(verdict == 1, "the frame goes on");
+    for (pass = 0; pass < 2; pass++)
+        for (i = 0; i < 4; i++)
+            if (ops[i].hooknum == (pass ? number[way] : 0) && ops[i].pf == 7 && (pass || way != OUT))
+                verdict += ops[i].hook(0, skb, dev, 0, 0);
+    check(verdict == (way == OUT ? 1 : 2), "the frame goes on");
 #endif
 }
 
@@ -191,17 +207,32 @@ static void own(const struct mg_layout *l, char state, u8 flags)
     run(l, OUT, "eth0", BEACON, 0);
 }
 
-/* Whether the score of the beacon in FRAME is cleared on its way in, and nothing else. */
+/*
+ * Whether the score of the beacon in FRAME is cleared for this AP, and nothing else;
+ * the same beacon goes on to another wired port as it came.
+ */
 static int cleared(const struct mg_layout *l, const char *in, u32 length, u32 paged)
 {
-    u8 before[sizeof(buffer)];
+    u8 before[sizeof(buffer)], came[sizeof(buffer)], *m;
     int c;
 
     memcpy(before, buffer, sizeof(buffer));
+    memcpy(came, buffer, sizeof(buffer));
     run(l, IN, in, length, paged);
-    c = !(FRAME[SCORE] | FRAME[SCORE + 1]);
+    m = frame_of_skb();
+    c = !(m[SCORE] | m[SCORE + 1]);
     if (c) before[32 + SCORE] = before[32 + SCORE + 1] = 0;
-    check(!memcmp(before, buffer, sizeof(buffer)), "only the score changes");
+    check(!memcmp(before, m - 32, sizeof(buffer)), "only the score changes");
+#ifndef MG_BRIDGE_HOOKS
+    check(!memcmp(came, buffer, sizeof(buffer)), "the bytes others share stay as they are");
+#endif
+#ifdef MG_BRIDGE_HOOKS
+    if (c) run(l, OUT, in, length, paged);      /* the same frame, that came in once */
+#else
+    run(l, THROUGH, in, length, paged);
+#endif
+    check(!memcmp(came, frame_of_skb() - 32, sizeof(buffer)), "another port gets it as it came");
+    memcpy(buffer, came, sizeof(buffer));
     return c;
 }
 
@@ -270,6 +301,11 @@ static void test_yield(const struct mg_layout *l)
     check(!cleared(l, "eth0", 0x3cf, 0), "a short beacon is left alone");
     full_beacon(CHILD, 'I', 0x00, 0); FRAME[0x3b8] = 0;
     check(!cleared(l, "eth0", BEACON, 0), "another layout is left alone");
+#ifndef MG_BRIDGE_HOOKS
+    no_memory = 1;
+    check(yields(l, 'I', 0x00, 0), "without memory for a copy nothing changes");
+    no_memory = 0;
+#endif
     full_beacon(CHILD, 'K', 0x08, PARENT); FRAME[0x2df] = 0xff;
     check(!cleared(l, "eth0", BEACON, 0), "a path of an impossible length is left alone");
 }
@@ -306,6 +342,9 @@ static void test_layout(const struct mg_layout *l)
     newer_firmware = 0;
     check(start() == 0 && hooked() && mg_skb == l, "the layout is recognised");
     if (!hooked()) return;
+
+    check((unsigned long)mg_make_writable == (unsigned long)code[0], "the kernel's function is found");
+    mg_make_writable = make_writable;
 
     jiffies = 1000;
     check(!marked(l, "wlan63", CHILD, 2, 0, 0), "nothing is marked before any beacon");

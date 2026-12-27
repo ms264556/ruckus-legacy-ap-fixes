@@ -37,6 +37,13 @@ reads as the lowest one, but only while
 - the neighbour has no uplink (state `I`), or is cabled behind this AP (state `K`,
   with this AP on the path in its beacon).
 
+Only this AP's own copy of the beacon changes. The firmware keeps these beacons on
+a bridge of their own with the Ethernet ports (`brm1`, seen on an H500 with 3.6.2),
+so an AP with two cables can pass one on to another AP, and that one gets it as it
+was sent. On MIPS and PowerPC the change is made in the bridge's local-in hook, on a
+private copy. The ARM hooks sit before and behind the bridge, so there the score is
+put back, on a private copy too, when the beacon leaves on another port.
+
 The neighbour then takes the cable. Everything else stays as the firmware does
 it, because giving up the uplink is what prevents a loop when both APs have
 a way to the network. That covers a neighbour that

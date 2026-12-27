@@ -54,6 +54,7 @@ static struct {
 #ifdef MG_BRIDGE_HOOKS
     u8 reply, from[6];          /* a reply from the mesh, and its Ethernet source */
     unsigned long reply_at;
+    u8 score[2];                /* what was cleared in its last beacon */
 #endif
 } mg_nbr[MG_SLOTS];
 static u8 mg_own[6];
@@ -131,13 +132,26 @@ static int mg_is_uplink(const char *n)
            !n[6];
 }
 
-/* A beacon that came in on a wired port. */
-static void mg_from_wire(void *skb)
+/* The kernel's skb_make_writable(), looked up by name: not every kernel need export it. */
+static int (*mg_make_writable)(void *skb, unsigned int len);
+
+/* The MAC header of a beacon as mg_frame(), in bytes only this skb has; else 0. */
+static u8 *mg_private(void *skb)
+{
+    u8 *m = mg_frame(skb, MY_NEED);
+
+    if (!m || !mg_make_writable ||
+        !mg_make_writable(skb, MY_NEED - ((u8 *)SKB_U32(skb, mg_skb->data) - m)))
+        return 0;
+    return mg_frame(skb, MY_NEED);
+}
+
+/* A wired neighbour's beacon whose score is to be cleared, else 0. */
+static u8 *mg_to_clear(void *skb)
 {
     u8 *m = mg_own_known ? mg_frame(skb, MY_NEED) : 0;
 
-    if (m && !mg_same(mg_own, m + MESH_ADDR))
-        my_wired_beacon(m, mg_own);
+    return m && !mg_same(mg_own, m + MESH_ADDR) && my_keeps(m, mg_own) ? m : 0;
 }
 
 /* Lists the sender of a beacon that came in. */
@@ -221,6 +235,16 @@ extern void synchronize_net(void) __attribute__((weak));
 static void (*mg_next_input)(void *skb);
 static int (*mg_next_output)(int arg, void *skb);
 
+static u32 mg_slot(const u8 *addr)
+{
+    u32 i;
+
+    for (i = 0; i < MG_SLOTS; i++)
+        if (mg_nbr[i].used && mg_same(mg_nbr[i].mac, addr))
+            break;
+    return i;
+}
+
 static void mg_input(void *skb)
 {
     const char *dev = (const char *)SKB_U32(skb, mg_skb->dev);
@@ -230,8 +254,14 @@ static void mg_input(void *skb)
 
     if (dev && addr) {
         mg_heard(addr, mg_is_wire(dev));
-        if (mg_is_wire(dev))
-            mg_from_wire(skb);
+        if ((i = mg_slot(addr)) < MG_SLOTS)
+            mg_nbr[i].score[0] = mg_nbr[i].score[1] = 0;
+        /* The bridge copies it after this; mg_output() puts the score back. */
+        if (mg_is_wire(dev) && i < MG_SLOTS && (m = mg_to_clear(skb)) != 0) {
+            mg_nbr[i].score[0] = m[MY_SCORE];
+            mg_nbr[i].score[1] = m[MY_SCORE + 1];
+            my_clear(m);
+        }
     } else if (dev && mg_own_known && (m = mg_reply(skb, &i)) != 0) {
         mg_nbr[i].reply = 0;
         if (mg_is_uplink(dev)) {
@@ -254,11 +284,12 @@ static int mg_output(int arg, void *skb)
     if (dev && mg_is_wire(dev)) {
         if (addr) {
             /* a forwarded beacon was heard on its way in */
-            for (i = 0; i < MG_SLOTS; i++)
-                if (mg_nbr[i].used && mg_same(mg_nbr[i].mac, addr))
-                    break;
-            if (i == MG_SLOTS)
+            if ((i = mg_slot(addr)) == MG_SLOTS)
                 mg_set_own(skb, addr);
+            else if ((mg_nbr[i].score[0] | mg_nbr[i].score[1]) && (m = mg_private(skb)) != 0) {
+                m[MY_SCORE] = mg_nbr[i].score[0];
+                m[MY_SCORE + 1] = mg_nbr[i].score[1];
+            }
         } else if (mg_own_known && (m = mg_reply(skb, &i)) != 0 &&
                    mg_nbr[i].reply && jiffies - mg_nbr[i].reply_at <= MG_HOLD &&
                    mg_same(mg_nbr[i].from, m + 6))
@@ -308,6 +339,7 @@ extern void nf_unregister_hooks(struct nf_hook_ops *reg, unsigned int n) __attri
 #define NF_ACCEPT        1
 #define PF_BRIDGE        7
 #define BR_PRE_ROUTING   0
+#define BR_LOCAL_IN      1
 #define BR_FORWARD       2
 #define BR_LOCAL_OUT     3
 
@@ -324,10 +356,18 @@ static unsigned int mg_pre_routing(MG_ARGS)
 {
     const u8 *addr = mg_beacon(skb);
 
-    if (addr && in && mg_is_wire(in)) {
+    if (addr && in && mg_is_wire(in))
         mg_heard(addr, 1);
-        mg_from_wire(skb);
-    }
+    return NF_ACCEPT;
+}
+
+/* What the bridge gives this AP itself. */
+static unsigned int mg_local_in(MG_ARGS)
+{
+    u8 *m;
+
+    if (in && mg_is_wire(in) && mg_beacon(skb) && mg_to_clear(skb) && (m = mg_private(skb)) != 0)
+        my_clear(m);
     return NF_ACCEPT;
 }
 
@@ -344,6 +384,7 @@ static unsigned int mg_forward(MG_ARGS)
 static struct nf_hook_ops mg_hooks[] = {
     { .hook = mg_local_out,   .pf = PF_BRIDGE, .hooknum = BR_LOCAL_OUT },
     { .hook = mg_pre_routing, .pf = PF_BRIDGE, .hooknum = BR_PRE_ROUTING },
+    { .hook = mg_local_in,    .pf = PF_BRIDGE, .hooknum = BR_LOCAL_IN },
     { .hook = mg_forward,     .pf = PF_BRIDGE, .hooknum = BR_FORWARD },
 };
 #define MG_HOOKS (sizeof(mg_hooks) / sizeof(mg_hooks[0]))
@@ -411,6 +452,7 @@ static int mg_start(void)
     mg_skb = mg_find_layout();
     if (!mg_skb)
         return 0;
+    mg_make_writable = (int (*)(void *, unsigned int))kallsyms_lookup_name("skb_make_writable");
     if (mg_hook()) {
         mg_skb = 0;
         return 0;
