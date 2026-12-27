@@ -75,6 +75,12 @@ The start script loads the module only if the kernel version and the module's
 SHA-256 match `manifest.env`. If the AP goes down while the module is loading,
 the script does not try again.
 
+`FIRMWARE=` in `manifest.env` limits the module to the firmware versions you
+name there, separated by commas, for example `FIRMWARE=9.12.3.0.166`. On any
+other version the script leaves the stock driver as it is, so a firmware
+upgrade cannot start with a module that was never tried on it. Empty, as in the
+release, means every version.
+
 To remove the fixes, delete the start script and `/writable/ruckus-ap-fixes`,
 then reboot. `rmmod wlanpatch` undoes most of them without a reboot; the
 mesh-vlan-rx change on MIPS stays until the AP restarts.
