@@ -88,6 +88,7 @@ X
 start cut "user reboot" 32;          is "the controller's gateway watch does not"  yes 1
 start cut "user reboot" 33;          is "a crash after it does"                    yes 2
 start cut "user reboot" 34 "$CLI";   is "an ordered restart after that does not"   yes 2
+start cut "application reboot" 35 "application, cubic, reboot due to WLAN migration"; is "nor does one for a new configuration" yes 2
 fresh
 start cut "unknown" 5
 start cut "unknown" 1;               is "a power cut does not count"               yes 1

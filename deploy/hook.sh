@@ -166,7 +166,8 @@ if [ ! -e "$COUNTED" ] && [ "$tries" -gt 0 ]; then
         reason=$restart
         case "$restart" in
         # The controller's gateway watch orders its restart at the CLI and adds a line of its own.
-        *"user requests reboot"* | *" rmc-gateway AP lost Gateway "* | *"ser push reset button"* | *"ser push Reset button"*) why="ordered restart" ;;
+        # A new configuration can restart the AP too ("WLAN migration", R510 on 5.2.2 after its conversion).
+        *"user requests reboot"* | *" rmc-gateway AP lost Gateway "* | *"reboot due to WLAN migration"* | *"ser push reset button"* | *"ser push Reset button"*) why="ordered restart" ;;
         esac
     fi
     if [ -n "$why" ]; then
