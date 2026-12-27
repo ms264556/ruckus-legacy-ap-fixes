@@ -10,7 +10,8 @@ hostapd's own SHA-256 and HMAC, and nothing but libc otherwise.
 rmc-radiusd guestd --passes <file> --bindings <file> --layout short|long \
                    --status run:<path>|int:<path> [--log <file>] [-B] [-P <pidfile>]
 rmc-radiusd portal --passes <file> --bindings <file> --address <AP IP> \
-                   [--terms] [--log <file>] [-B] [-P <pidfile>]
+                   [--terms] [--page <file>] [--session <minutes>] [--log <file>] [-B] [-P <pidfile>]
+rmc-radiusd portal ... --stations --sessions <file> --session <minutes> --grace <minutes>
 ```
 
 * **guestd** (SmartZone 3.6.2 to 7.x) puts itself in front of idm. authd sends
@@ -34,6 +35,21 @@ rmc-radiusd portal --passes <file> --bindings <file> --address <AP IP> \
   uk:<uuid>`, sent to each socket in `/var/run/hostapd` until one answers `OK`.
   With `--terms`, the form is an accept button instead.
 
+  `--page` names a file with the portal's title (percent-encoded), the page to go to
+  after sign-in, or `-` for either, and the terms from the third line on. `--session`
+  ends a sign-in after that many minutes, or with the pass when that is sooner.
+* **portal --stations** (ZoneDirector 10.1 to 10.5 and Unleashed 200.15) is the same
+  portal on firmware whose own controller signs guests in. That firmware sends the
+  TCP 80 of a guest who is not signed in to 169.254.17.11:9999 on the AP. The portal
+  listens there in place of the firmware's `cpd`, which it ends to get the port, and
+  takes the guest's MAC from the AP's station table (`rmc-station.c`). It signs the
+  guest in there and gives them the firmware's guest access lists. The firmware does
+  not end sessions by itself, so the portal does: it keeps them in `--sessions`, puts
+  each on file before its guest is let in, and looks at them every second. A session
+  ends when its time is up, its pass is withdrawn, or its guest has been away for
+  `--grace` minutes. A guest the AP restricts again while the session holds is let in
+  again. A second process starts the portal again when it ends by itself.
+
 Both stay in the foreground unless given `-B`, and log to stderr (syslog when
 detached) unless given `--log`. Each checks the pass list's file every second
 and reloads it when it changes; SIGHUP reloads it at once. Every pass accepted
@@ -47,7 +63,9 @@ own timestamp.
 
 ## Tested
 
+`--stations` has only run against a stand-in for the station table so far, not with a guest on an AP.
+
 guestd has signed phones in with the controller stopped on an R700 (5.1.1), R500
 (5.2.2), R650 (6.1.2) and R560 (7.2). `tests/guest/run.sh` tests both roles with stand-ins for idm,
-authd, the controller's port and hostapd, on the build host or under qemu
+authd, the controller's port, hostapd and the station table, on the build host or under qemu
 (`tests/guest/run.sh qemu-mips out/radiusd/rmc-radiusd-mips`).

@@ -19,7 +19,7 @@
  *          With --terms there is no pass: the form is an accept button and the command is AUTH mac <mac> proxy 0 u:guest.
  *
  * ZoneDirector and Unleashed firmware (--stations). The firmware sends the TCP 80 of a guest who is not signed in to
- * 169.254.17.12:9999, an address on the AP. The portal listens there only (--address), in place of the firmware's own
+ * 169.254.17.11:9999, an address on the AP. The portal listens there only (--address), in place of the firmware's own
  * program (cpd, which it ends to get the port), and answers only stations of this AP:
  *
  *   9999   the form and everything else, as on 9997 and 8090 above. The client's MAC comes from the AP's station table
