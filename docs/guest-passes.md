@@ -68,7 +68,8 @@ own timestamp.
 
 ## Tested
 
-`--stations` has only run against a stand-in for the station table so far, not with a guest on an AP.
+`--stations` has signed a Wi-Fi client in on an H510 (ZoneDirector 10.5.1), with a pass and with terms only, also with
+the AP cut off from its controller. The other releases have not been tried yet.
 
 guestd has signed phones in with the controller stopped on an R700 (5.1.1), R500
 (5.2.2), R650 (6.1.2) and R560 (7.2). `tests/guest/run.sh` tests both roles with stand-ins for idm,
