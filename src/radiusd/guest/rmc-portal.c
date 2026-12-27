@@ -30,11 +30,15 @@
  * pass list no longer has the pass usable for the device, and when the guest was away longer than the grace period. A
  * guest with a session whom the AP restricts again (a new association) is signed in again without the form.
  *
+ * What a signed-in guest may reach over IPv6 is up to the network's IPv6 access list on the AP: the --ipv6 files name it,
+ * one "<BSSID> <list number>" line each, 190 for the firmware's "allow all". A guest of a network without a line gets no
+ * IPv6. A changed number reaches the guests who are signed in within a second.
+ *
  * Plain HTTP only, one process, at most MAX_CONN connections, each closed after one answer or CONN_TIMEOUT_MS.
  *
  * Usage: rmc-radiusd portal --passes <file> --bindings <file> --address <AP IP> [--terms] [--page <file>]
- *                           [--session <minutes>] [--stations --sessions <file> --grace <minutes>] [--log <file>]
- *                           [-B] [-P <pidfile>]
+ *                           [--session <minutes>] [--stations --sessions <file> --grace <minutes>
+ *                           [--ipv6 <file>]...] [--log <file>] [-B] [-P <pidfile>]
  *   --page: line 1 the page's title, percent-encoded, or "-"; line 2 the address a guest goes to after signing in, or
  *           "-" for the page asked for; the rest the terms of use as plain text, or nothing. Read at start.
  *   SIGHUP reloads the pass list (it is also reloaded when the file changes); SIGTERM or SIGINT exits.
@@ -74,6 +78,7 @@
 #define PAGE_MAX         34000
 #define URL_LEN          256       /* the configured redirect (255 characters), and the longest asked-for page kept */
 #define MAX_SESSIONS     4096
+#define MAX_IPV6_FILES   2
 #define SESSION_CHECK_MS 1000
 #define TICKET_SECONDS   3600
 #define HOSTAPD_WAIT_MS  1000
@@ -97,6 +102,7 @@ struct session {
     int64_t start, until;
     int64_t seen_ms;               /* last found in the station table */
     int ended;                     /* to be signed out */
+    int ipv6;                      /* the list its device was given, -1 when not known */
 };
 
 static struct {
@@ -105,6 +111,7 @@ static struct {
     const char *address;
     const char *hostapd_dir;
     int stations;
+    const char *ipv6_files[MAX_IPV6_FILES];
     int nports;
     int ports[2];
     int listen_fd[2];
@@ -568,6 +575,7 @@ static struct session *put_session(const uint8_t mac[6], const char *uuid, int64
     snprintf(e->uuid, sizeof(e->uuid), "%s", uuid);
     e->start = start;
     e->until = until;
+    e->ipv6 = -1;
     e->seen_ms = gp_mono_ms();
     return e;
 }
@@ -607,6 +615,38 @@ static const char *session_over(const struct session *e, int here)
     return !here && gp_mono_ms() - e->seen_ms >= P.grace_ms ? "away" : NULL;
 }
 
+/* The access list for the IPv6 of a network's guests; 0 when no file names one. */
+static int ipv6_list(const uint8_t bssid[6])
+{
+    int i, list = 0;
+
+    for (i = 0; i < MAX_IPV6_FILES && !list; i++) {
+        FILE *f = P.ipv6_files[i] ? fopen(P.ipv6_files[i], "r") : NULL;
+        char line[64], m[18];
+        uint8_t mac[6];
+        int n;
+
+        while (f && !list && fgets(line, sizeof(line), f))
+            if (sscanf(line, "%17s %d", m, &n) == 2 && !gp_parse_mac(m, mac) && !memcmp(mac, bssid, 6) && n > 0 && n < 256)
+                list = n;
+        if (f)
+            fclose(f);
+    }
+    return list;
+}
+
+/* Signs the session's device in with the lists of the network it is on; 0 once the AP has done so. */
+static int let_through(struct session *e, struct gp_station *st)
+{
+    int ipv6 = ipv6_list(st->bssid);
+
+    st->ipv6 = ipv6;
+    if (gp_station_sign(st, 1) != 0)
+        return -1;
+    e->ipv6 = ipv6;
+    return 0;
+}
+
 /* Signs in whoever's session holds, and out whose is over; a station that cannot be signed out is tried again the next time. */
 static void check_sessions(void)
 {
@@ -626,8 +666,8 @@ static void check_sessions(void)
 
             if (!why) {
                 /* The AP restricts a guest again who comes back or whose network it renews. */
-                if (here && !st.signed_in && gp_now() >= e->start)
-                    gp_station_sign(&st, 1);
+                if (here && gp_now() >= e->start && (!st.signed_in || e->ipv6 != ipv6_list(st.bssid)))
+                    let_through(e, &st);
                 i++;
                 continue;
             }
@@ -685,7 +725,7 @@ static void redirect(struct conn *c, const char *target)
             return;                /* gone since it connected */
         memcpy(mac, st.mac, 6);
         e = find_session(mac);
-        if (e && !e->ended && gp_now() >= e->start && !session_over(e, 1) && !st.signed_in && gp_station_sign(&st, 1) == 0) {
+        if (e && !e->ended && gp_now() >= e->start && !session_over(e, 1) && !st.signed_in && let_through(e, &st) == 0) {
             e->seen_ms = gp_mono_ms();
             connected(c, url);
             return;
@@ -736,7 +776,7 @@ static int let_in(struct conn *c, const uint8_t mac[6], const char *uuid, int64_
             gp_log("cannot append to %s: %s", P.sessions_path, strerror(errno));
         if (fd >= 0)
             close(fd);
-        if (!written || gp_station_sign(&st, 1) != 0) {
+        if (!written || let_through(e, &st) != 0) {
             *e = P.sessions[--P.nsessions];
             save_sessions();
             return -1;
@@ -1049,7 +1089,7 @@ int rmc_portal_main(int argc, char *argv[])
     const char *passes = NULL, *bindings = NULL, *log = NULL, *pidfile = NULL, *page = NULL, *env;
     struct pollfd pfd[2 + MAX_CONN];
     int map[2 + MAX_CONN];
-    int i, daemon = 0, session = 0, grace = -1;
+    int i, daemon = 0, session = 0, grace = -1, nipv6 = 0;
     int64_t next_tick = 0, next_check = 0;
     struct in_addr check;
 
@@ -1067,6 +1107,7 @@ int rmc_portal_main(int argc, char *argv[])
         else if (!strcmp(a, "--sessions")) P.sessions_path = v;
         else if (!strcmp(a, "--session")) session = minutes(v);
         else if (!strcmp(a, "--grace")) grace = minutes(v);
+        else if (!strcmp(a, "--ipv6") && nipv6 < MAX_IPV6_FILES) P.ipv6_files[nipv6++] = v;
         else if (!strcmp(a, "--log")) log = v;
         else if (!strcmp(a, "-P")) pidfile = v;
         else { usage(); return 2; }

@@ -11,7 +11,8 @@ rmc-radiusd guestd --passes <file> --bindings <file> --layout short|long \
                    --status run:<path>|int:<path> [--log <file>] [-B] [-P <pidfile>]
 rmc-radiusd portal --passes <file> --bindings <file> --address <AP IP> \
                    [--terms] [--page <file>] [--session <minutes>] [--log <file>] [-B] [-P <pidfile>]
-rmc-radiusd portal ... --stations --sessions <file> --session <minutes> --grace <minutes>
+rmc-radiusd portal ... --stations --sessions <file> --session <minutes> --grace <minutes> \
+                   [--ipv6 <file>]...
 ```
 
 * **guestd** (SmartZone 3.6.2 to 7.x) puts itself in front of idm. authd sends
@@ -49,6 +50,10 @@ rmc-radiusd portal ... --stations --sessions <file> --session <minutes> --grace 
   ends when its time is up, its pass is withdrawn, or its guest has been away for
   `--grace` minutes. A guest the AP restricts again while the session holds is let in
   again. A second process starts the portal again when it ends by itself.
+
+  A signed-in guest's IPv6 is limited by an access list of the network's, which the `--ipv6`
+  files (two at most) name with one `<BSSID> <list number>` line each; 190 is the firmware's
+  "allow all". Without a line the guest gets no IPv6. A changed number is applied within a second.
 
 Both stay in the foreground unless given `-B`, and log to stderr (syslog when
 detached) unless given `--log`. Each checks the pass list's file every second

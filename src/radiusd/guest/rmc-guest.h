@@ -93,6 +93,8 @@ struct gp_station {
     uint32_t ifindex;
     int signed_in;
     int layout;                    /* of its record (rmc-station.c) */
+    uint8_t bssid[6];              /* of the network it is on */
+    int ipv6;                      /* the access list for its IPv6 once signed in, 0 for no IPv6; set by the caller */
 };
 int gp_station_by_address(struct in_addr address, struct gp_station *st);
 int gp_station_by_mac(const uint8_t mac[6], struct gp_station *st);

@@ -27,6 +27,7 @@
 #endif
 #include <arpa/inet.h>
 #include <net/if.h>
+#include <net/if_arp.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -47,9 +48,11 @@
  * the controller, then "allow all"; for IPv6 neighbour discovery, DHCPv6 and DNS first. */
 static const uint32_t guest_lists[2][7] = {
     { 0xc0, 0xca, 0xc1, 0xc2, 0xcd, 0xbe },
-    { 0xc5, 0xc7, 0xc6, 0xc9, 0xc8, 0xd1, 0xbe },
+    { 0xc5, 0xc7, 0xc6, 0xc9, 0xc8, 0xd1 },  /* then the network's own list, and "allow all" */
 };
-static const uint32_t guest_list_count[2] = { 6, 7 };
+static const uint32_t guest_list_count[2] = { 6, 6 };
+#define ALLOW_ALL          0xbe
+#define DENY_ALL           0xbf
 
 /* Offsets in the record, then the length of command 13's argument and the MAC's offset in it. */
 static const struct { int mac, ifindex, signed_in, ifname, lists_len, lists_mac; } layouts[] = {
@@ -71,6 +74,22 @@ static int call(uint32_t command, void *arg, uint32_t len)
     return ret == -1 ? -1 : 0;
 }
 
+/* The BSSID: the address of the network's interface. */
+static int bssid_of(const char *ifname, uint8_t bssid[6])
+{
+    struct ifreq r;
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), ret;
+
+    if (s < 0)
+        return -1;
+    memset(&r, 0, sizeof(r));
+    strncpy(r.ifr_name, ifname, sizeof(r.ifr_name) - 1);
+    ret = ioctl(s, SIOCGIFHWADDR, &r);
+    close(s);
+    memcpy(bssid, r.ifr_hwaddr.sa_data, 6);
+    return ret == -1 ? -1 : 0;
+}
+
 static int parse(const uint8_t *record, struct gp_station *st)
 {
     size_t i;
@@ -87,6 +106,9 @@ static int parse(const uint8_t *record, struct gp_station *st)
         st->ifindex = ifindex;
         st->signed_in = record[layouts[i].signed_in] != 0;
         st->layout = (int)i;
+        st->ipv6 = 0;
+        if (bssid_of(name, st->bssid))
+            memset(st->bssid, 0, 6);
         return 0;
     }
     return -1;
@@ -131,18 +153,28 @@ static int set_lists(const struct gp_station *st, int give)
     int ret = 0;
 
     for (family = 0; family < 2; family++) {
-        uint32_t lists[30] = { 0 };
+        uint32_t lists[30] = { 0 }, count = 0;
         union {
             struct { uint32_t zero; void *lists; uint32_t ifindex, count, family; } head;
             uint8_t bytes[36];
         } a;
 
         memset(&a, 0, sizeof(a));
-        if (give)
-            memcpy(lists, guest_lists[family], sizeof(guest_lists[family]));
+        if (give && family && !st->ipv6) {
+            /* None would leave its IPv6 to the network's lists, or on 200.15 to its IPv4 ones. */
+            lists[count++] = DENY_ALL;
+        } else if (give) {
+            count = guest_list_count[family];
+            memcpy(lists, guest_lists[family], count * sizeof(lists[0]));
+            if (family) {
+                if (st->ipv6 != ALLOW_ALL)
+                    lists[count++] = (uint32_t)st->ipv6;
+                lists[count++] = ALLOW_ALL;
+            }
+        }
         a.head.lists = lists;
         a.head.ifindex = st->ifindex;
-        a.head.count = give ? guest_list_count[family] : 0;
+        a.head.count = count;
         a.head.family = family;
         memcpy(a.bytes + layouts[st->layout].lists_mac, st->mac, 6);
         if (call(SET_LISTS, &a, (uint32_t)layouts[st->layout].lists_len))

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 /*
  * station.c - a stand-in for rmc-station.c on the build host: the station table is the file named by RMC_STATIONS, one
- * "<IPv4 address> <mac> <signed in>" line per station, which signing in or out rewrites.
+ * "<IPv4 address> <mac> <signed in>" line per station, which signing in or out rewrites. All are on the network 02:00:00:00:00:aa; the IPv6
+ * list each one was given goes to "<file>.ipv6", one "<mac> <list>" line per sign-in.
  */
 #include <arpa/inet.h>
 #include <stdio.h>
@@ -35,6 +36,7 @@ static int find(const struct in_addr *address, const uint8_t *mac, int set, stru
                 in = set;
             memcpy(st->mac, bytes, 6);
             st->ifindex = 1;
+            memcpy(st->bssid, "\x02\0\0\0\0\xaa", 6);
             st->signed_in = in;
             found = 0;
         }
@@ -64,5 +66,17 @@ int gp_station_sign(struct gp_station *st, int signed_in)
     uint8_t mac[6];
 
     memcpy(mac, st->mac, 6);
+    if (signed_in) {
+        char path[512], m[18];
+        FILE *f;
+
+        snprintf(path, sizeof(path), "%s.ipv6", getenv("RMC_STATIONS"));
+        f = fopen(path, "a");
+        if (!f)
+            return -1;
+        gp_format_mac(mac, m);
+        fprintf(f, "%s %d\n", m, st->ipv6);
+        fclose(f);
+    }
     return find(NULL, mac, signed_in != 0, st);
 }

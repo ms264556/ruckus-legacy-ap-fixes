@@ -1003,6 +1003,51 @@ def test_stations_end():
         p.stop()
 
 
+def test_stations_ipv6():
+    print("portal: the IPv6 access list of a guest's network")
+    d = fresh_dir()
+    table = Stations(d)
+    a = "02:00:00:00:0d:01"
+    table.put("127.0.0.2", a)
+    passes = Passes(os.path.join(d, "guests"))
+    passes.add("1357924680", duration=3600)
+    passes.write()
+    lasting, now = os.path.join(d, "ipv6-open"), os.path.join(d, "ipv6-now")
+    p = StationPortal(d, passes, extra=["--ipv6", lasting, "--ipv6", now])
+
+    def given():
+        try:
+            with open(table.path + ".ipv6") as f:
+                return [int(l.split()[1]) for l in f]
+        except FileNotFoundError:
+            return []
+
+    def name(path, *lines):
+        with open(path + ".new", "w") as f:
+            f.write("".join(l + "\n" for l in lines))
+        os.rename(path + ".new", path)
+    try:
+        fields, _ = p.form("127.0.0.2")
+        p.post("127.0.0.2", dict(fields, code="1357924680"))
+        check(table.signed_in(a) and given() == [0], "without a list the guest gets no IPv6 (%r)" % given())
+        name(now, "02:00:00:00:00:ab 57", "rubbish", "02:00:00:00:00:aa 56")
+        check(wait_for(lambda: given() == [0, 56], 5), "the network's list reaches a guest who is signed in (%r)" % given())
+        name(now, "02:00:00:00:00:aa 58")
+        check(wait_for(lambda: given() == [0, 56, 58], 5), "and so does another one (%r)" % given())
+        os.remove(now)
+        check(wait_for(lambda: given() == [0, 56, 58, 0], 5), "without its list the guest has no IPv6 again (%r)" % given())
+        name(lasting, "02:00:00:00:00:aa 190")
+        check(wait_for(lambda: given()[-1] == 190, 5), "an open network's guest has all of it (%r)" % given())
+        n = len(given())
+        time.sleep(2.5)
+        check(len(given()) == n and table.signed_in(a), "and nothing is set again while nothing changes")
+        p.stop()
+        p.start()
+        check(wait_for(lambda: given()[n:] == [190], 5), "a restarted portal gives the list once more (%r)" % given())
+    finally:
+        p.stop()
+
+
 def children(pid):
     with open("/proc/%d/task/%d/children" % (pid, pid)) as f:
         return [int(x) for x in f.read().split()]
@@ -1136,6 +1181,7 @@ def main():
         test_stations_pass()
         test_stations_end()
         test_stations_killed()
+        test_stations_ipv6()
         test_stations_terms()
         test_stations_port()
     print("%d checks passed, %d failed" % (passed, failures))
