@@ -132,6 +132,32 @@ def harness_source():
     return '#include "patch_engine.h"\n' + part + MAIN.replace("SWAPS", swaps)
 
 
+# The whole module: its rules, init_module() and cleanup_module(), with the kernel's side left out.
+WHOLE = r"""
+#include "patch_engine.h"
+unsigned long wlan_base, wlan_size;
+SAE
+#define printk(...) 0
+static int mg_start(void) { return 1; }
+static void mg_stop(void) { }
+"""
+
+
+def whole_source():
+    with open(rules.C_SOURCE) as fh:
+        text = fh.read()
+    part = text[text.index("/* ---- rules: mesh-vlan-rx"):].replace("static const struct edit ", "static struct edit ")
+    swaps = "\n    ".join("to_target(%s, sizeof(%s) / sizeof(%s[0]));" % (n, n, n)
+                          for n in re.findall(r"static struct edit (\w+)\[\]", part))
+    main = MAIN.replace("SWAPS", swaps).replace("argc != 4", "argc != 4 && argc != 5")
+    main = main.replace("rc = sae_apply((unsigned long)d, (unsigned long)n, &t);",
+                        "wlan_base = (unsigned long)d; wlan_size = n; t = (struct mp_tally){ 0 };\n"
+                        "    if (argc == 5) sae = strtoul(argv[4], 0, 0);\n    rc = init_module();")
+    main = main.replace("sae_revert();\n    save", "cleanup_module();\n    save")
+    declared = re.search(r"^unsigned long sae;", text, re.M).group(0)    # no initial value: off
+    return WHOLE.replace("SAE", declared) + part + main
+
+
 @unittest.skipUnless(CC, "no host C compiler")
 class SaeModule(unittest.TestCase):
     @classmethod
@@ -142,18 +168,22 @@ class SaeModule(unittest.TestCase):
             fh.write(harness_source())
         cls.exe = os.path.join(cls.dir, "h")
         subprocess.run([CC, "-O2", "-w", "-I", COMMON, "-o", cls.exe, src], check=True)
+        with open(src, "w") as fh:
+            fh.write(whole_source())
+        cls.whole = os.path.join(cls.dir, "w")
+        subprocess.run([CC, "-O2", "-w", "-I", COMMON, "-o", cls.whole, src], check=True)
 
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.dir)
 
-    def load(self, image):
+    def load(self, image, *how):
         """(sae_apply's return and tally, its writes, sae_revert's writes, the
         image after each)"""
         paths = [os.path.join(self.dir, n) for n in ("in", "patched", "reverted")]
         with open(paths[0], "wb") as fh:
             fh.write(image)
-        out = subprocess.run([self.exe] + paths, check=True, capture_output=True, text=True).stdout.split("\n")
+        out = subprocess.run(list(how[:1] or [self.exe]) + paths + list(how[1:]), check=True, capture_output=True, text=True).stdout.split("\n")
         result, writes, back, seen = None, [], [], None
         seen = writes
         for line in out:
@@ -191,6 +221,16 @@ class SaeModule(unittest.TestCase):
         self.assertEqual(patched, image, what)
         self.assertEqual(reverted, image, what)
 
+    def assert_off_by_default(self, image, what):
+        """insmod without sae=1 leaves the seven words as the vendor made them; with it the same module writes them"""
+        seven = [at for at, _ in self.assert_applied(image, what)]
+        for how, written in (((self.whole,), []), ((self.whole, "0"), []), ((self.whole, "1"), seven)):
+            _, writes, _, patched, reverted = self.load(image, *how)
+            self.assertEqual([at for at, _ in writes if at in seven], written, "%s %s" % (what, how[1:]))
+            for at in seven:
+                self.assertEqual(patched[at:at + 4] != image[at:at + 4], bool(written), "%s %s 0x%x" % (what, how[1:], at))
+            self.assertEqual(reverted, image, what)
+
     # ---- made-up images ----------------------------------------------------
 
     @staticmethod
@@ -208,6 +248,10 @@ class SaeModule(unittest.TestCase):
             start = image.find(recv.sig)
             self.assertEqual([at - start for at, _ in writes[:5]], [o for o, _, _ in recv.edits], name)
         self.assertEqual([o for o, _, _ in rules.RECV_9123.edits], [16, 8, 0, 4, 12])
+
+    def test_the_module_leaves_them_alone_without_sae_1(self):
+        for name, recv, parse in self.builds():
+            self.assert_off_by_default(self.image(recv.sig, rules.RODATA.sig, parse.sig), name)
 
     def test_mixed_and_incomplete_places_are_refused(self):
         r1, r912 = rules.RECV[1].sig, rules.RECV_9123.sig
@@ -243,9 +287,10 @@ class SaeModule(unittest.TestCase):
                 sys.stderr.write("\n  %s %s: nothing written" % (sha, what))
                 continue
             writes = self.assert_applied(image, what)
+            self.assert_off_by_default(image, what)
             if what.startswith("9.12.3"):
                 self.assertEqual([(at, struct.unpack_from(">I", image, at)[0], word) for at, word in writes], SITES_9123)
-            sys.stderr.write("\n  %s %s: 7 written at %s, stock after revert" % (
+            sys.stderr.write("\n  %s %s: 7 written at %s, none without sae=1, stock after revert" % (
                 sha, what, " ".join("0x%x" % at for at, _ in writes)))
         sys.stderr.write("\n")
 
