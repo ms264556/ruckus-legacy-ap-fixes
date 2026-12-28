@@ -45,12 +45,12 @@
 #define RECORD_MAX         4096    /* more than any release writes (1216) */
 
 /* The guest's access lists, by the firmware's fixed numbers and in its order: ARP, PPPoE, DHCP and DNS, the guest rules of
- * the controller, then "allow all"; for IPv6 neighbour discovery, DHCPv6 and DNS first. */
-static const uint32_t guest_lists[2][7] = {
-    { 0xc0, 0xca, 0xc1, 0xc2, 0xcd, 0xbe },
-    { 0xc5, 0xc7, 0xc6, 0xc9, 0xc8, 0xd1 },  /* then the network's own list, and "allow all" */
+ * the controller; for IPv6 neighbour discovery, DHCPv6 and DNS first. The network's own list and "allow all" follow. */
+static const uint32_t guest_lists[2][6] = {
+    { 0xc0, 0xca, 0xc1, 0xc2, 0xcd },
+    { 0xc5, 0xc7, 0xc6, 0xc9, 0xc8, 0xd1 },
 };
-static const uint32_t guest_list_count[2] = { 6, 6 };
+static const uint32_t guest_list_count[2] = { 5, 6 };
 #define ALLOW_ALL          0xbe
 #define DENY_ALL           0xbf
 
@@ -146,6 +146,23 @@ int gp_station_by_mac(const uint8_t mac[6], struct gp_station *st)
     return found;
 }
 
+/* The lists of a signed-in guest, IPv4 (family 0) or IPv6 (1), with the network's own; returns how many. */
+uint32_t gp_station_lists(uint32_t family, int own, uint32_t lists[GP_STATION_LISTS])
+{
+    uint32_t count = guest_list_count[family];
+
+    /* None would leave its IPv6 to the network's lists, or on 200.15 to its IPv4 ones. */
+    if (family && !own) {
+        lists[0] = DENY_ALL;
+        return 1;
+    }
+    memcpy(lists, guest_lists[family], count * sizeof(lists[0]));
+    if (own && own != ALLOW_ALL)
+        lists[count++] = (uint32_t)own;
+    lists[count++] = ALLOW_ALL;
+    return count;
+}
+
 /* Gives a station the guest's access lists, or takes its own away. */
 static int set_lists(const struct gp_station *st, int give)
 {
@@ -153,25 +170,15 @@ static int set_lists(const struct gp_station *st, int give)
     int ret = 0;
 
     for (family = 0; family < 2; family++) {
-        uint32_t lists[30] = { 0 }, count = 0;
+        uint32_t lists[GP_STATION_LISTS] = { 0 }, count = 0;
         union {
             struct { uint32_t zero; void *lists; uint32_t ifindex, count, family; } head;
             uint8_t bytes[36];
         } a;
 
         memset(&a, 0, sizeof(a));
-        if (give && family && !st->ipv6) {
-            /* None would leave its IPv6 to the network's lists, or on 200.15 to its IPv4 ones. */
-            lists[count++] = DENY_ALL;
-        } else if (give) {
-            count = guest_list_count[family];
-            memcpy(lists, guest_lists[family], count * sizeof(lists[0]));
-            if (family) {
-                if (st->ipv6 != ALLOW_ALL)
-                    lists[count++] = (uint32_t)st->ipv6;
-                lists[count++] = ALLOW_ALL;
-            }
-        }
+        if (give)
+            count = gp_station_lists(family, st->ipv6, lists);
         a.head.lists = lists;
         a.head.ifindex = st->ifindex;
         a.head.count = count;

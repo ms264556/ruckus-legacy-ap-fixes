@@ -51,7 +51,7 @@ rmc-radiusd portal ... --stations --sessions <file> --session <minutes> --grace 
   `--grace` minutes. A guest the AP restricts again while the session holds is let in
   again. A second process starts the portal again when it ends by itself.
 
-  A signed-in guest's IPv6 is limited by an access list of the network's, which the `--ipv6`
+  A signed-in guest is limited by an access list of the network's, over IPv4 as well, which the `--ipv6`
   files (two at most) name with one `<BSSID> <list number>` line each; 190 is the firmware's
   "allow all". Without a line the guest gets no IPv6. A changed number is applied within a second.
 
