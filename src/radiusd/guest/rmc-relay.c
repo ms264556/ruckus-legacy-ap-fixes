@@ -4,9 +4,12 @@
  *
  * That firmware's driver sends such a request to the controller. With no address in the network's redirect the patched
  * driver module offers it on this AP instead, as a frame of EtherType 0x88b5 on lo (guest_page.h). From there it goes, with
- * its addresses translated (rmc-nat.c), into the tun device "rmcguest", where the kernel's own TCP serves the portal; the
+ * its addresses translated (rmc-nat.c), into the tap device "rmcguest", where the kernel's own TCP serves the portal; the
  * answers come out of it and leave as frames on the guest's network. The device has the portal's address and nothing is
  * routed through it. The portal listens on this device alone.
+ *
+ * A tap device and not a tun one: this kernel's tun leaves a packet without its device, and the kernel faults on it (seen on a
+ * ZF7962, 2026-12-28). It asks for no address (IFF_NOARP), so every frame out of it is an answer.
  *
  * The firmware writes the redirect's address again whenever it sets the network up. gr_networks() takes it out within a
  * second; until then the request goes to the controller, which does not answer, so the guest just waits.
@@ -35,7 +38,8 @@
 static struct gn_table table;
 static struct { uint8_t bssid[6]; uint32_t ifindex; } networks[MAX_NETWORKS];
 static int nnetworks;
-static int tun = -1, from = -1, to = -1;
+static uint8_t own[6];                 /* the device's MAC */
+static int tap = -1, from = -1, to = -1;
 
 static int set_up(void)
 {
@@ -53,8 +57,9 @@ static int set_up(void)
     a->sin_family = AF_INET;
     a->sin_addr.s_addr = htonl(0xffffff00u);
     bad = bad || ioctl(s, SIOCSIFNETMASK, &r) || ioctl(s, SIOCGIFFLAGS, &r);
-    r.ifr_flags |= IFF_UP | IFF_RUNNING;
-    bad = bad || ioctl(s, SIOCSIFFLAGS, &r);
+    r.ifr_flags |= IFF_UP | IFF_RUNNING | IFF_NOARP;
+    bad = bad || ioctl(s, SIOCSIFFLAGS, &r) || ioctl(s, SIOCGIFHWADDR, &r);
+    memcpy(own, r.ifr_hwaddr.sa_data, 6);
     close(s);
     return bad ? -1 : 0;
 }
@@ -69,13 +74,13 @@ int gr_open(void)
         return 0;
     memset(&r, 0, sizeof(r));
     strcpy(r.ifr_name, GR_DEVICE);
-    r.ifr_flags = IFF_TUN | IFF_NO_PI;
+    r.ifr_flags = IFF_TAP | IFF_NO_PI;
     memset(&lo, 0, sizeof(lo));
     lo.sll_family = AF_PACKET;
     lo.sll_protocol = htons(GN_ETHERTYPE);
     lo.sll_ifindex = (int)if_nametoindex("lo");
-    tun = open("/dev/net/tun", O_RDWR | O_NONBLOCK | O_CLOEXEC);
-    if (tun < 0 || ioctl(tun, TUNSETIFF, &r) || set_up())
+    tap = open("/dev/net/tun", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (tap < 0 || ioctl(tap, TUNSETIFF, &r) || set_up())
         goto failed;
     /* Bound to no protocol first: until bind() names lo it would take frames from every interface. */
     from = socket(AF_PACKET, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -86,11 +91,11 @@ int gr_open(void)
         return 0;
 failed:
     e = errno;
-    if (tun >= 0)
-        close(tun);
+    if (tap >= 0)
+        close(tap);
     if (from >= 0)
         close(from);
-    tun = from = -1;
+    tap = from = -1;
     errno = e;
     return -1;
 }
@@ -136,13 +141,13 @@ static uint32_t network(const uint8_t bssid[6])
 void gr_poll(struct pollfd fds[GR_FDS])
 {
     fds[0].fd = from;
-    fds[1].fd = tun;
+    fds[1].fd = tap;
     fds[0].events = fds[1].events = POLLIN;
 }
 
 void gr_pump(void)
 {
-    static uint8_t in[2048], out[GN_FRAME_MAX];
+    static uint8_t in[2048], out[GN_FRAME_MAX], packet[GN_FRAME_MAX];
     int64_t now = gp_mono_ms();
     ssize_t n;
     size_t len;
@@ -150,13 +155,19 @@ void gr_pump(void)
 
     /* A longer frame is cut to the buffer, and dropped for its length. A full queue loses the packet, as any network may. */
     for (i = 0; i < MAX_AT_ONCE && (n = recv(from, in, sizeof(in), 0)) >= 0; i++)
-        if (n >= 14 && network(in) && (len = gn_from_guest(&table, now, in, (size_t)n, out)) && write(tun, out, len) < 0
-            && errno != EAGAIN && errno != ENOBUFS)
-            gp_log("cannot write to " GR_DEVICE ": %s", strerror(errno));
-    for (i = 0; i < MAX_AT_ONCE && (n = read(tun, in, sizeof(in))) >= 0; i++) {
+        if (n >= 14 && network(in) && (len = gn_from_guest(&table, now, in, (size_t)n, packet + 14))) {
+            memcpy(packet, own, 6);
+            memcpy(packet + 6, in + 6, 6);
+            packet[12] = ETH_P_IP >> 8;
+            packet[13] = ETH_P_IP & 0xff;
+            if (write(tap, packet, 14 + len) < 0 && errno != EAGAIN && errno != ENOBUFS)
+                gp_log("cannot write to " GR_DEVICE ": %s", strerror(errno));
+        }
+    for (i = 0; i < MAX_AT_ONCE && (n = read(tap, in, sizeof(in))) >= 0; i++) {
         struct sockaddr_ll a;
 
-        if (!(len = gn_to_guest(&table, now, in, (size_t)n, out)))
+        if (n < 14 || in[12] != ETH_P_IP >> 8 || in[13] != (ETH_P_IP & 0xff)
+            || !(len = gn_to_guest(&table, now, in + 14, (size_t)n - 14, out)))
             continue;
         memset(&a, 0, sizeof(a));
         a.sll_family = AF_PACKET;
