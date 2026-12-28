@@ -27,7 +27,7 @@
  * controller: a second thread fetches GET /rmc-filter?have=<content id> every hour and keeps the file in
  * FILTER_DIR (/writable, so it survives a reboot) or, without the room, in FILTER_DIR_TMP. When the controller has not
  * been reached for AWOL_AFTER and the file is older than REBUILD_EVERY, the thread rebuilds it from the lists named in
- * it, downloaded with curl.
+ * it, downloaded with curl. SIGUSR1 has it load a filter.bin that was put in place of its own, and ask at once.
  *
  * Usage: rmc-urlfilter [-f] [-v] [-s socket] [-p pidfile] [-a host:port] [-d filter dir]
  *        rmc-urlfilter -q host [-x] [-s socket]               one lookup against the running agent (-x: 7.x request)
@@ -363,7 +363,7 @@ static void drop_filter(void)
     for (int i = 0; i < 2; i++) { path_in(path, sizeof path, dirs[i], "filter.bin"); unlink(path); }
 }
 
-/* At start-up: the filter kept from before, so lookups work before (or without) the controller. */
+/* At start-up: the filter kept from before, so lookups work before (or without) the controller. On SIGUSR1: one that was put there. */
 static void load_kept_filter(void)
 {
     const char *dirs[] = { filter_dir_override ? filter_dir_override : FILTER_DIR, FILTER_DIR_TMP };
@@ -373,9 +373,12 @@ static void load_kept_filter(void)
         struct rmc_filter f;
         if (rmc_filter_open(&f, path) != 0) continue;
         pthread_mutex_lock(&lock);
-        filter = f;
-        snprintf(filter_home, sizeof filter_home, "%s", dirs[i]);
+        struct rmc_filter old = filter;
+        int same = old.base && old.content_id == f.content_id;
+        if (!same) { filter = f; snprintf(filter_home, sizeof filter_home, "%s", dirs[i]); }
         pthread_mutex_unlock(&lock);
+        rmc_filter_close(same ? &f : &old);
+        if (same) return;
         syslog(LOG_INFO, "filter from %s: %u names, built %lld", path, f.names, (long long)f.built_at);
         return;
     }
@@ -511,10 +514,14 @@ static void filter_round(void)
 static void *filter_worker(void *arg)
 {
     (void)arg;
-    sleep(5);
+    sigset_t told;
+    sigemptyset(&told);
+    sigaddset(&told, SIGUSR1);
+    struct timespec wait = { 5, 0 };
     for (;;) {
+        if (sigtimedwait(&told, NULL, &wait) == SIGUSR1) load_kept_filter();
         filter_round();
-        sleep(FETCH_EVERY);
+        wait.tv_sec = FETCH_EVERY;
     }
     return NULL;
 }
@@ -644,6 +651,11 @@ int main(int argc, char **argv)
             return 2;
         }
     }
+    /* For filter_worker alone; every thread has it blocked from here on, so that none dies of it. */
+    sigset_t told;
+    sigemptyset(&told);
+    sigaddset(&told, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &told, NULL);
     read_fw_version();
     if (query_host) return query(query_host, query_len);
     if (build_sources) {
