@@ -67,12 +67,19 @@ SITES_9123 = [(0x16FE0, 0x14600040, 0x00000000), (0x16FD8, 0x10400011, 0x9662004
 MAIN = r"""
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static const unsigned char *image;
+static unsigned char *stock;
+static int writes, stuck;               /* the write that does not take, counted from 1 */
 void wlanpatch_flush(volatile u32 *p)
 {
-    u32 w = *p;
+    u32 w;
     const unsigned char *b = (const unsigned char *)&w;
+
+    if (++writes == stuck)
+        memcpy((void *)p, stock + ((const unsigned char *)p - image), 4);
+    w = *p;
     printf("write %lu %02x%02x%02x%02x\n", (unsigned long)((const unsigned char *)p - image),
            b[0], b[1], b[2], b[3]);
 }
@@ -83,7 +90,7 @@ static void to_target(const struct edit *e, unsigned n)
     struct edit *m = (struct edit *)e;
     unsigned i;
 
-    for (i = 0; host.b[0] && i < n; i++) {
+    for (i = 0; host.b[0] != LITTLE && i < n; i++) {
         m[i].stock = __builtin_bswap32(m[i].stock);
         m[i].patched = __builtin_bswap32(m[i].patched);
     }
@@ -110,6 +117,8 @@ int main(int argc, char **argv)
     if (!d || fread(d, 1, n, f) != (size_t)n)
         return 2;
     image = d;
+    stock = malloc(n);
+    memcpy(stock, d, n);
     SWAPS
     rc = sae_apply((unsigned long)d, (unsigned long)n, &t);
     printf("apply %d %d %d %d %d\n", rc, t.matched, t.written, t.already, t.failed);
@@ -129,7 +138,7 @@ def harness_source():
     part = part.replace("static const struct edit ", "static struct edit ")
     swaps = "\n    ".join("to_target(%s, sizeof(%s) / sizeof(%s[0]));" % (n, n, n)
                           for n in re.findall(r"static struct edit (\w+)\[\]", part))
-    return '#include "patch_engine.h"\n' + part + MAIN.replace("SWAPS", swaps)
+    return '#define LITTLE 0\n#include "patch_engine.h"\n' + part + MAIN.replace("SWAPS", swaps)
 
 
 # The whole module: its rules, init_module() and cleanup_module(), with the kernel's side left out.
@@ -143,19 +152,25 @@ static void mg_stop(void) { }
 """
 
 
-def whole_source():
-    with open(rules.C_SOURCE) as fh:
-        text = fh.read()
-    part = text[text.index("/* ---- rules: mesh-vlan-rx"):].replace("static const struct edit ", "static struct edit ")
+def source(arch):
+    with open(os.path.join(HERE, "..", "..", "src", arch, "wlanpatch.c")) as fh:
+        return fh.read()
+
+
+def whole_source(arch):
+    text = source(arch)
+    part = text[re.search(r"/\* ---- rules?: ", text).start():].replace("static const struct edit ", "static struct edit ")
     swaps = "\n    ".join("to_target(%s, sizeof(%s) / sizeof(%s[0]));" % (n, n, n)
                           for n in re.findall(r"static struct edit (\w+)\[\]", part))
-    main = MAIN.replace("SWAPS", swaps).replace("argc != 4", "argc != 4 && argc != 5")
+    main = MAIN.replace("SWAPS", swaps).replace("argc != 4", "argc < 4")
     main = main.replace("rc = sae_apply((unsigned long)d, (unsigned long)n, &t);",
                         "wlan_base = (unsigned long)d; wlan_size = n; t = (struct mp_tally){ 0 };\n"
-                        "    if (argc == 5) sae = strtoul(argv[4], 0, 0);\n    rc = init_module();")
+                        "    if (argc > 4) sae = strtoul(argv[4], 0, 0);\n    if (argc > 5) stuck = atoi(argv[5]);\n"
+                        "    rc = init_module();")
     main = main.replace("sae_revert();\n    save", "cleanup_module();\n    save")
-    declared = re.search(r"^unsigned long sae;", text, re.M).group(0)    # no initial value: off
-    return WHOLE.replace("SAE", declared) + part + main
+    # no initial value: off
+    declared = re.search(r"^unsigned long sae;", text, re.M).group(0) if arch == "mips" else "static unsigned long sae;"
+    return "#define LITTLE %d\n" % (arch == "arm") + WHOLE.replace("SAE", declared) + part + main
 
 
 @unittest.skipUnless(CC, "no host C compiler")
@@ -168,10 +183,17 @@ class SaeModule(unittest.TestCase):
             fh.write(harness_source())
         cls.exe = os.path.join(cls.dir, "h")
         subprocess.run([CC, "-O2", "-w", "-I", COMMON, "-o", cls.exe, src], check=True)
-        with open(src, "w") as fh:
-            fh.write(whole_source())
-        cls.whole = os.path.join(cls.dir, "w")
-        subprocess.run([CC, "-O2", "-w", "-I", COMMON, "-o", cls.whole, src], check=True)
+        cls.modules = {}
+        for arch in ("mips", "ppc", "arm", "open"):
+            text = whole_source("mips" if arch == "open" else arch)
+            if arch == "open":
+                text, n = re.subn(r"(msk_sae_rodata\[24\] = \{\s*1,\s*1,\s*1,\s*)1", r"\g<1>0", text)
+                assert n == 1
+            with open(src, "w") as fh:
+                fh.write(text)
+            cls.modules[arch] = os.path.join(cls.dir, arch)
+            subprocess.run([CC, "-O2", "-w", "-I", COMMON, "-o", cls.modules[arch], src], check=True)
+        cls.whole = cls.modules["mips"]
 
     @classmethod
     def tearDownClass(cls):
@@ -252,6 +274,62 @@ class SaeModule(unittest.TestCase):
     def test_the_module_leaves_them_alone_without_sae_1(self):
         for name, recv, parse in self.builds():
             self.assert_off_by_default(self.image(recv.sig, rules.RODATA.sig, parse.sig), name)
+
+    @staticmethod
+    def other_sites(arch):
+        """One stock window for each rule beside the WPA3 ones that can be on a driver together, and their number of words"""
+        text, order = re.sub(r"/\*.*?\*/", "", source(arch), flags=re.S), "<I" if arch == "arm" else ">I"
+        sites, words = [], 0
+        for sig, edit in re.findall(r'\{ "(?:mesh-vlan-rx(?:-zd)?|mcs-htcap-\w)",\s*(\w+),\s*\w+,\s*sizeof\(\w+\),\s*(\w+),', text):
+            raw = re.search(r"static const u8 %s\[\d+\] = \{(.*?)\};" % sig, text, re.S).group(1)
+            site = bytearray(int(x, 16) for x in re.findall(r"0x[0-9a-fA-F]+", raw))
+            for off, stock in re.findall(r"\{ (\d+), (0x[0-9a-f]+)u,",
+                                         re.search(r"static const struct edit %s\[\] = \{(.*?)\};" % edit, text, re.S).group(1)):
+                struct.pack_into(order, site, int(off), int(stock, 16))
+                words += 1
+            sites.append(bytes(site))
+        return sites, words
+
+    def test_a_load_that_fails_leaves_every_word_as_it_was(self):
+        """The kernel calls no cleanup for a module whose init failed."""
+        for arch, count in (("mips", 4), ("ppc", 3), ("arm", 1)):
+            sites, words = self.other_sites(arch)
+            self.assertEqual(words, count, arch)
+            images = [("without WPA3", self.image(*sites), "0", words)]
+            if arch == "mips":
+                images += [(name, self.image(*sites, recv.sig, rules.RODATA.sig, parse.sig), "1", words + 7)
+                           for name, recv, parse in self.builds()]
+            for name, image, sae, total in images:
+                result, writes, _, patched, _ = self.load(image, self.modules[arch], sae)
+                self.assertEqual((result[0], len(writes)), (0, total), "%s %s" % (arch, name))
+                self.assertNotEqual(patched, image)
+                for stuck in range(1, total + 1):
+                    what = "%s %s: write %d does not take" % (arch, name, stuck)
+                    result, _, _, patched, _ = self.load(image, self.modules[arch], sae, str(stuck))
+                    self.assertEqual(result[0], -5, what)
+                    self.assertEqual(patched, image, what)
+
+    def test_a_wrong_wpa3_word_leaves_wpa3_out_and_the_other_fixes_in(self):
+        """The signatures hold the WPA3 words in full, so a place with another word is not found."""
+        sites, words = self.other_sites("mips")
+        for name, recv, parse in self.builds():
+            stock = self.image(*sites, recv.sig, rules.RODATA.sig, parse.sig)
+            for rule in (recv, rules.RODATA, parse):
+                for off, _, _ in rule.edits:
+                    image = bytearray(stock)
+                    image[image.find(rule.sig) + off + 3] ^= 0x55
+                    result, writes, _, _, _ = self.load(bytes(image), self.whole, "1")
+                    self.assertEqual((result[0], len(writes)), (0, words), "%s %s +%d" % (name, rule.name, off))
+
+    def test_a_refused_wpa3_patch_takes_the_other_fixes_back_too(self):
+        """With a signature that leaves a byte of its word open, as those of the other fixes do; no WPA3 rule has one today."""
+        sites, words = self.other_sites("mips")
+        for name, recv, parse in self.builds():
+            image = bytearray(self.image(*sites, recv.sig, rules.RODATA.sig, parse.sig))
+            image[image.find(rules.RODATA.sig) + rules.RODATA.edits[0][0] + 3] ^= 0x55
+            result, writes, _, patched, _ = self.load(bytes(image), self.modules["open"], "1")
+            self.assertEqual((result[0], len(writes)), (-5, 2 * words), name)
+            self.assertEqual(patched, bytes(image), name)
 
     def test_mixed_and_incomplete_places_are_refused(self):
         r1, r912 = rules.RECV[1].sig, rules.RECV_9123.sig

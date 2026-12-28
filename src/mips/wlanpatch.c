@@ -566,8 +566,10 @@ int init_module(void)
     printk("wlanpatch: matched=%d written=%d already=%d failed=%d\n",
            t.matched, t.written, t.already, t.failed);
 
-    if (t.failed)
+    if (t.failed) {
+        mp_undo();
         return -5;                  /* -EIO: a write-back did not verify */
+    }
 
     /* WPA3-SAE pass-through is opt-in (sae=1) and all-or-nothing. */
     if (sae) {
@@ -575,11 +577,10 @@ int init_module(void)
         sae_rc = sae_apply(wlan_base, wlan_size, &st);
         printk("wlanpatch: sae matched=%d written=%d already=%d failed=%d\n",
                st.matched, st.written, st.already, st.failed);
-        if (sae_rc < 0)
-            return -5;              /* -EIO: a target build, but a site was wrong: refused */
-        if (st.failed) {
-            sae_revert();           /* a write did not read back: all or nothing */
-            return -5;
+        if (sae_rc < 0 || st.failed) {
+            sae_revert();           /* refused, or a write did not read back: all or nothing, */
+            mp_undo();              /* the other rules' words too */
+            return -5;              /* -EIO */
         }
     }
 

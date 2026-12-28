@@ -148,8 +148,10 @@ int init_module(void)
     printk("wlanpatch: matched=%d written=%d already=%d failed=%d\n",
            t.matched, t.written, t.already, t.failed);
 
-    if (t.failed)
+    if (t.failed) {
+        mp_undo();
         return -5;
+    }
     if (!mg_start() && !t.matched)
         return -19;
     return 0;
