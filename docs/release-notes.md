@@ -1,3 +1,3 @@
 - WPA3 for clients on a ZF7962 with ZoneDirector 9.12.3.0.166. `manifest.env` names that release and the SHA-256 of its driver; on any other release or driver the module loads without it.
 - If a module refuses to load after it has begun to write, it now puts back every word it wrote. Before, the words of the other fixes stayed in the driver until the next restart.
-- `rmc-radiusd`: the closed list of a guest network now shuts IPv4 as well as IPv6. Seen on a ZF7372 with ZoneDirector 10.1.2; IPv6 was not tried on an AP.
+- `rmc-radiusd`: a guest network's own access list now applies to signed-in guests over IPv4 too, not only over IPv6. Seen on a ZF7372 with ZoneDirector 10.1.2; IPv6 was not tried on an AP.

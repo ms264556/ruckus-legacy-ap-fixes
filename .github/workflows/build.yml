@@ -61,6 +61,9 @@ jobs:
       - name: Test the URL filter stand-in
         run: ./tests/urlfilter/run.sh
 
+      - name: Test the guest pass roles of rmc-radiusd
+        run: ./tests/guest/run.sh
+
       - name: Build static iperf3
         run: |
           ARCH=mips ./scripts/build-iperf3.sh
