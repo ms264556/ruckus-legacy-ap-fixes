@@ -6,14 +6,15 @@ T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 fails=0
 mkdir -p "$T/bin" "$T/base"
-printf '#!/bin/sh\necho insmod "$@" >> "%s/loaded"\n' "$T" > "$T/bin/insmod"
+printf '#!/bin/sh\necho insmod "$@" >> "%s/loaded"\n[ ! -e "%s/noted" ] || cat "%s/noted" >> "%s/restarts"\n' "$T" "$T" "$T" "$T" > "$T/bin/insmod"
+echo "84.12 100.00" > "$T/uptime"
 printf '#!/bin/sh\n[ ! -e "%s/loaded" ] || echo "wlanpatch 1 0"\n' "$T" > "$T/bin/lsmod"
 printf '#!/bin/sh\n[ "$1" = -m ] && cat "%s/machine" || echo 2.6.32.24\n' "$T" > "$T/bin/uname"
 echo mips > "$T/machine"
 printf '#!/bin/sh\nkill $PPID\n' > "$T/bin/sleep"
 chmod 755 "$T/bin/"*
 echo module > "$T/base/m.ko"
-sed -e "s|^BASE=.*|BASE=$T/base|" -e "s|^VERSION=.*|VERSION=$T/version|" -e "s|^BSP=.*|BSP=$T/bsp|" -e "s|^RESTARTS=.*|RESTARTS=$T/restarts|" -e "s|^COUNTED=.*|COUNTED=$T/counted|" -e "s|^MODULES=.*|MODULES=$T/modules|" -e "s|^DRIVER=.*|DRIVER=$T/wlan.ko|" "$HERE/../../deploy/hook.sh" > "$T/hook.body"
+sed -e "s|^BASE=.*|BASE=$T/base|" -e "s|^VERSION=.*|VERSION=$T/version|" -e "s|^BSP=.*|BSP=$T/bsp|" -e "s|^RESTARTS=.*|RESTARTS=$T/restarts|" -e "s|^COUNTED=.*|COUNTED=$T/counted|" -e "s|^UPTIME=.*|UPTIME=$T/uptime|" -e "s|^MODULES=.*|MODULES=$T/modules|" -e "s|^DRIVER=.*|DRIVER=$T/wlan.ko|" "$HERE/../../deploy/hook.sh" > "$T/hook.body"
 # Functions, because busybox ash runs its own applets before anything in PATH.
 { for c in insmod lsmod uname sleep; do echo "$c() { $T/bin/$c \"\$@\"; }"; done; cat "$T/hook.body"; } > "$T/hook.sh"
 mkdir -p "$T/bsp"
@@ -90,7 +91,7 @@ fresh() { rm -f "$T/base/tries" "$T/base/stopped" "$T/base/hook.log" "$T/restart
 CLI="CLI, user requests reboot via CLI command"
 # start <lasts|cut> <reason of this start> <total_boot> [what the firmware noted]: sets got (did it load) and tries (the number left in flash).
 start() {
-    [ -z "${4:-}" ] || printf ' Sun Dec 27 16:21:34 2026     0 day 00:01:41        %3d %s\n' "$3" "$4" >> "$T/restarts"
+    [ -z "${4:-}" ] || printf ' Sun Dec 27 16:21:34 2026     0 day 00:01:41        %3d %s\n' $(($3 - 1)) "$4" >> "$T/restarts" # the number of the start it was noted in
     printf '#!/bin/sh\n%s\n' "$([ "$1" = lasts ] && echo 'exit 0' || echo 'kill $PPID')" > "$T/bin/sleep"
     echo "$2 " > "$T/bsp/reason"
     printf ' reboot_cnt: 0\n total_boot: %s\n reboot_reason: %s\n' "$3" "$2" > "$T/bsp/himem"
@@ -166,6 +167,40 @@ slot; start cut "kernel panic" 8;    is "three over both slots stop it"         
 start cut "kernel panic" 9;          is "it stays stopped on that firmware"        no  3
 slot; start cut "user reboot" 10;    is "the stock driver ran, so another firmware starts anew" yes 1
 start cut "application reboot" 11 "/usr/sbin/apmgr -r start APMgr, Receives Reset command from ZD in Run state by WLAN migration"; is "nor does a restart by ZoneDirector's controller count" yes 1
+# A restart that is ordered soon after a start, before the hook runs, while it runs, or before the controller runs it once
+# more: the AP is still up then, and the order says nothing about how this start came about (R510, 2026-12-28).
+again() { ${HOOK_SHELL:-sh} "$T/hook.sh" start 2>/dev/null; }
+order() { printf ' Sun Dec 27 20:36:48 2026     0 day 00:01:%s        %3d %s\n' "${2:-19}" "$1" "$CLI"; }
+stop3() { fresh; start cut "user reboot" 5; start cut "user reboot" 6; start cut "user reboot" 7; start cut "user reboot" 8; }
+echo 9.12.3.0.166 > "$T/version"
+stop3;                               is "three plain restarts stop it"             no  3
+order 8 >> "$T/restarts"; again
+start cut "user reboot" 9;           is "a restart ordered before the controller's run gives one more try" yes 3
+stop3; order 8 >> "$T/restarts"; again; again
+start cut "user reboot" 9;           is "nor do two of its runs undo that"         yes 3
+fresh; start cut "user reboot" 5
+order 5 >> "$T/restarts"; again
+start cut "user reboot" 6;           is "it does not count where nothing had stopped" yes 1
+fresh; start cut "user reboot" 5
+order 6 > "$T/noted"; start cut "user reboot" 6; : > "$T/noted"
+                                     is "one ordered while the hook loads the module: this start counts" yes 2
+start cut "user reboot" 7;           is "and the ordered one does not"             yes 2
+fresh; start cut "user reboot" 5
+order 6 >> "$T/restarts"; start cut "kernel panic" 6
+                                     is "one ordered before the hook runs: this start counts" yes 2
+again; start cut "user reboot" 7;    is "and the ordered one does not either"      yes 2
+start cut "user reboot" 8;           is "the one after it counts again"            yes 3
+fresh; start cut "user reboot" 5
+order 5 >> "$T/restarts"; again
+start cut "unknown" 1;               is "a power cut before the ordered restart comes does not count" yes 1
+start cut "user reboot" 2;           is "and the start after it does"              yes 2
+fresh; start cut "unknown" 1
+order 1 >> "$T/restarts"
+start cut "unknown" 1;               is "nor does one where both starts are the first" yes 1
+printf '3 %s 9.12.3.0.166 %s\n' "$SHA" "$(order 7 | tr -s ' ' | sed 's/^ //')" > "$T/base/tries"; order 7 > "$T/restarts"
+start cut "user reboot" 9;           is "stopped by the hook of v0.1.13, which leaves no other mark" no 3
+order 9 >> "$T/restarts"; again
+start cut "user reboot" 10;          is "an ordered restart gives that one more try too" yes 3
 echo 9.12.3.0.166 > "$T/version"; fresh
 start cut "user reboot" 5
 sed -i "s/ $SHA / $(echo x | sha256sum | cut -d' ' -f1) /" "$T/base/tries"
