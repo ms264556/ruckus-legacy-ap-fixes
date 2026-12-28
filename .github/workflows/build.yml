@@ -114,8 +114,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" release/* \
-            --title "$GITHUB_REF_NAME" --notes-file - <<EOF
+          # What this release changes; docs/release-notes.md is written anew for each one.
+          { cat docs/release-notes.md; echo; cat <<EOF
           Runtime wlan.ko bug-fix modules for discontinued Ruckus APs, built by
           GitHub Actions run ${{ github.run_id }} from commit ${{ github.sha }}.
 
@@ -137,3 +137,5 @@ jobs:
           Verify any asset: \`gh attestation verify <file> --repo ${{ github.repository }}\`
           then check it against \`SHA256SUMS\`.
           EOF
+          } | gh release create "$GITHUB_REF_NAME" release/* \
+            --title "$GITHUB_REF_NAME" --notes-file -

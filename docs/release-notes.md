@@ -1,0 +1,2 @@
+- WPA3 for clients on a ZF7962 with ZoneDirector 9.12.3.0.166. `manifest.env` names that release and the SHA-256 of its driver; on any other release or driver the module loads without it.
+- If a module refuses to load after it has begun to write, it now puts back every word it wrote. Before, the words of the other fixes stayed in the driver until the next restart.
