@@ -11,8 +11,10 @@
 
 #define GR_DEVICE "rmcguest"
 #define GR_FDS    2
+#define GR_TAINTED "/proc/sys/kernel/tainted"
+#define GR_OFF    "/writable/ruckus-ap-fixes/guest-page.off"
 
-/* Sets the device up, unless it is already; 0 or -1 (errno), to be tried again. */
+/* Sets the device up, unless it is already; 0 or -1 (errno), to be tried again. Takes it down when it may no longer be used. */
 int gr_open(void);
 /* Finds the guest networks and takes the address out of their redirects; to be called every second. */
 void gr_networks(void);

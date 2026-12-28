@@ -77,6 +77,7 @@ static const struct mg_layout mg_layouts[] = {
 
 unsigned long wlan_base;
 unsigned long wlan_size;
+unsigned long guest_page = 1;   /* 0 leaves the guest page out: the hook says so to an AP that did not stay up with it */
 unsigned long sae;              /* opt-in: WPA3-SAE pass-through (default off) */
 
 extern int param_set_int(const char *val, struct kernel_param *kp);
@@ -85,6 +86,7 @@ extern int param_get_int(char *buffer, struct kernel_param *kp);
 static const char param_name_base[] = "wlan_base";
 static const char param_name_size[] = "wlan_size";
 static const char param_name_sae[] = "sae";
+static const char param_name_guest[] = "guest_page";
 
 static struct kernel_param __param_wlan_base
     __attribute__((used, section("__param"), aligned(sizeof(void *)))) = {
@@ -97,6 +99,10 @@ static struct kernel_param __param_wlan_size
 static struct kernel_param __param_sae
     __attribute__((used, section("__param"), aligned(sizeof(void *)))) = {
     param_name_sae, 0, 0, param_set_ulong, param_get_ulong, { (void *)&sae }
+};
+static struct kernel_param __param_guest_page
+    __attribute__((used, section("__param"), aligned(sizeof(void *)))) = {
+    param_name_guest, 0, 0, param_set_ulong, param_get_ulong, { (void *)&guest_page }
 };
 
 /* ---- MIPS instruction-stream flush --------------------------------------- */
@@ -589,7 +595,7 @@ int init_module(void)
         }
     }
 
-    if (!(mg_start() | gp_start()) && !t.matched && sae_rc <= 0)
+    if (!(mg_start() | (guest_page ? gp_start() : 0)) && !t.matched && sae_rc <= 0)
         return -19;                 /* -ENODEV: nothing to fix on this firmware */
     return 0;
 }

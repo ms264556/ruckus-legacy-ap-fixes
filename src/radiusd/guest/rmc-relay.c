@@ -11,6 +11,10 @@
  * A tap device and not a tun one: this kernel's tun leaves a packet without its device, and the kernel faults on it (seen on a
  * ZF7962, 2026-12-28). It asks for no address (IFF_NOARP), so every frame out of it is an answer.
  *
+ * A kernel that has faulted since the start (whatever faulted) gets no device, and the module's part for guests stays off
+ * at the next start: deploy/hook.sh reads GR_OFF, and writes it when the AP restarts soon after loading the module. While
+ * that file is there, or the kernel has faulted, no guest gets a page, and all stay shut out.
+ *
  * The firmware writes the redirect's address again whenever it sets the network up. gr_networks() takes it out within a
  * second; until then the request goes to the controller, which does not answer, so the guest just waits.
  */
@@ -23,6 +27,8 @@
 #include <linux/if_tun.h>
 #include <net/if.h>
 #include <netpacket/packet.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -64,12 +70,70 @@ static int set_up(void)
     return bad ? -1 : 0;
 }
 
+static const char *path_of(const char *variable, const char *path)
+{
+    const char *env = getenv(variable);     /* tests */
+
+    return env && *env ? env : path;
+}
+
+/* 1 after an oops: the kernel's die() sets this bit (add_taint(TAINT_DIE)). */
+static int faulted(void)
+{
+    unsigned long mask = 0;
+    FILE *f = fopen(path_of("RMC_TAINTED", GR_TAINTED), "re");
+
+    if (!f)
+        return 0;
+    if (fscanf(f, "%lu", &mask) != 1)
+        mask = 0;
+    fclose(f);
+    return (mask >> 7) & 1;
+}
+
+static void gr_close(void)
+{
+    if (tap >= 0)
+        close(tap);
+    if (from >= 0)
+        close(from);
+    if (to >= 0)
+        close(to);
+    tap = from = to = -1;
+}
+
+static int allowed(void)
+{
+    static int told;
+    const char *mark = path_of("RMC_GUEST_PAGE_OFF", GR_OFF);
+    int fault = faulted(), noted = access(mark, F_OK) == 0, off = fault || noted;
+
+    if (fault && !noted) {
+        FILE *f = fopen(mark, "we");
+        if (f) {
+            fputs("fault\n", f);
+            fclose(f);
+        }
+    }
+    if (off) {
+        if (!told)
+            gp_log("the guest page is off: %s", fault ? "the kernel has faulted" : "the AP did not stay up with it");
+        gr_close();
+    }
+    told = off;
+    return !off;
+}
+
 int gr_open(void)
 {
     struct sockaddr_ll lo;
     struct ifreq r;
     int e;
 
+    if (!allowed()) {
+        errno = EPERM;
+        return -1;
+    }
     if (to >= 0)
         return 0;
     memset(&r, 0, sizeof(r));
@@ -80,7 +144,14 @@ int gr_open(void)
     lo.sll_protocol = htons(GN_ETHERTYPE);
     lo.sll_ifindex = (int)if_nametoindex("lo");
     tap = open("/dev/net/tun", O_RDWR | O_NONBLOCK | O_CLOEXEC);
-    if (tap < 0 || ioctl(tap, TUNSETIFF, &r) || set_up())
+    /* TUNSETIFF refuses a tun device of this name; asked again all the same, for what a tun does to this kernel. */
+    if (tap < 0 || ioctl(tap, TUNSETIFF, &r) || ioctl(tap, TUNGETIFF, &r))
+        goto failed;
+    if ((r.ifr_flags & 0x000f) != IFF_TAP) {
+        errno = EINVAL;
+        goto failed;
+    }
+    if (set_up())
         goto failed;
     /* Bound to no protocol first: until bind() names lo it would take frames from every interface. */
     from = socket(AF_PACKET, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -91,11 +162,7 @@ int gr_open(void)
         return 0;
 failed:
     e = errno;
-    if (tap >= 0)
-        close(tap);
-    if (from >= 0)
-        close(from);
-    tap = from = -1;
+    gr_close();
     errno = e;
     return -1;
 }
@@ -103,7 +170,7 @@ failed:
 void gr_networks(void)
 {
     struct if_nameindex *all = if_nameindex(), *i;
-    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), n = 0;
+    int s = to < 0 ? -1 : socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), n = 0;
 
     for (i = all; i && i->if_index && s >= 0 && n < MAX_NETWORKS; i++) {
         struct ifreq r;
