@@ -207,11 +207,22 @@ if [ ! -e "$COUNTED" ] && [ "$tries" -gt 0 ]; then
     if [ "$restart" != "$seen" ]; then
         reason=$restart
         case "$restart" in
-        # "Reset command from ZD": the controller of ZoneDirector firmware. "firmware change": an upgrade of SmartZone firmware.
+        # The texts the firmwares write for a restart by a person, the controller or a new configuration, as read in the
+        # programs of 2.6 to 6.1, ZoneDirector 9.8 to 10.5 and Unleashed 200.5 to 200.18. Restarts after a failure
+        # ("firmware download can't be completed", "AP lost SCG", "Failed to get ... Response") are not among them.
         # The controller's gateway watch orders its restart at the CLI and adds a line of its own.
-        # A new configuration can restart the AP too ("WLAN migration", R510 on 5.2.2; "country code change", R700 on
-        # 3.6.2), and so does setting it back for another controller ("init cubic", on 3.6.2 "init wsgclient").
-        *"user requests reboot"* | *" rmc-gateway AP lost Gateway "* | *"reboot due to WLAN migration"* | *"reboot due to country code change"* | *"reboot due to firmware change"* | *"Receives Reset command from ZD"* | *"user requests init cubic"* | *"user requests init wsgclient"* | *"ser push reset button"* | *"ser push Reset button"*) why="ordered restart" ;;
+        *"user requests reboot"* | *"user requests a reboot"* | *" rmc-gateway AP lost Gateway "* | *"ser push reset button"* | *"ser push Reset button"* | \
+        *"user requests init cubic"* | *"user requests init wsgclient"* | *"user requests init cia"* | \
+        *"rebooting for new software image"* | *"rebooting for new firmware image"* | *"rebooting for new configure"* | \
+        *"Receives reset command from ZD"* | *"Receives Reset command from ZD"* | *"Received Reset command from ZD"* | \
+        *"Receives Reset command from Unleashed Master"* | *"Received Reset command from Unleashed Master"* | \
+        *"Receives Reset command from Master AP"* | *"Received Reset command from Master AP"* | \
+        *"reboot by SZ"* | *"reboot by WSG"* | *"reboot due to firmware change"* | *"reboot due to WLAN migration"* | \
+        *"reboot due to country code change"* | *"reboot due to certificate upgrading"* | *"reboot due to enable mesh"* | \
+        *"reboot due to mesh mode change"* | *"reboot due to mesh radio changes on non-root ap"* | *"reboot due to ipmode change"* | \
+        *"reboot due to management VLAN change"* | *"reboot due to max station change for AP"* | *"reboot due to switch radio band"* | \
+        *"reboot due to 3radio band changed"* | *"reboot due to monitoring mode changed"* | *"reboot due to SSH Tunnel cipher changed"* | \
+        *"reboot due to fips mode change"* | *"reboot due to user deleted"* | *"reboot because ssh/tls key enhance"*) why="ordered restart" ;;
         esac
     fi
     if [ -n "$why" ]; then

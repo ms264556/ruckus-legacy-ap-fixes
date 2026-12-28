@@ -146,6 +146,57 @@ start cut "application reboot" 11 "/usr/sbin/apmgr -r start APMgr, Receives Rese
 # A restart that is ordered soon after a start, before the hook runs, while it runs, or before the controller runs it once
 # more: the AP is still up then, and the order says nothing about how this start came about (R510, 2026-12-28).
 again() { ${HOOK_SHELL:-sh} "$T/hook.sh" start 2>/dev/null; }
+# The texts as the firmwares hold them: tries stays 1 when the restart does not count and goes to 2 when it does.
+texts() { # texts <tries after> <what>, one text a line
+    while IFS= read -r text; do
+        fresh; start cut "application reboot" 5; start cut "application reboot" 6 "$text"; is "$2: $text" yes "$1"
+    done
+}
+texts 1 "ordered" <<'EOF'
+apmgr, Receives reset command from ZD in Run state
+apmgr, Receives reset command from ZD in Sole Run state
+APMgr, Receives Reset command from ZD in Run state
+APMgr, Received Reset command from ZD in Sole Run state
+APMgr, Receives Reset command from Unleashed Master in Run state
+APMgr, Received Reset command from Unleashed Master in Sole Run state
+APMgr, Receives Reset command from Master AP in Run state by user
+APMgr, Received Reset command from Master AP in Sole Run state
+WebUI, user requests a reboot
+WebUI, rebooting for new software image to take effect
+WebUI, rebooting for new firmware image to take effect
+WebUI, rebooting for new configure to take effect
+user requests init cubic via CLI command
+user requests init cia via CLI command
+User push reset button
+user push Reset button
+application, cubic, reboot by SZ;
+application, wsgclient, reboot by WSG
+application, cubic, reboot due to certificate upgrading;
+application, cubic, reboot due to enable mesh;
+application, cubic, reboot due to mesh mode change;
+APMgr: reboot due to mesh radio changes on non-root ap
+application, cubic, reboot due to ipmode change;
+application, cubic, reboot due to management VLAN change;
+application, wsgclient, reboot due to max station change for AP
+application, cubic, reboot due to switch radio band;
+application, cia, reboot due to 3radio band changed;
+application, cubic, reboot due to monitoring mode changed;
+application, cubic, reboot due to SSH Tunnel cipher changed;
+application, cia, reboot due to fips mode change;
+application, cia, reboot due to user deleted;
+application, cia, reboot because ssh/tls key enhance mode is enabled;
+EOF
+texts 2 "not ordered" <<'EOF'
+apmgr, Failed to get Join Response messagae and reboot
+apmgr, Failed to get Change State Response messagae and reboot.
+Apmgr in IMAGE state more then 600 seconds, reboot AP
+AP lost SCG more than 7200 seconds
+application, cubic, reboot due to firmware download can't be completed;
+application, cia, reboot due to system internal failure;
+application, cia, reboot because config process is abnormal;
+WebUI, Rebooting AP since firmware upgrade has taken too long!
+RESET from AC is lost because its Parent AP is down. AP reboot itself.
+EOF
 order() { printf ' Sun Dec 27 20:36:48 2026     0 day 00:01:%s        %3d %s\n' "${2:-19}" "$1" "$CLI"; }
 stop3() { fresh; start cut "user reboot" 5; start cut "user reboot" 6; start cut "user reboot" 7; start cut "user reboot" 8; }
 echo 9.12.3.0.166 > "$T/version"
