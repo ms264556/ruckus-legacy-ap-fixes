@@ -92,6 +92,10 @@ order do not count, and neither do power cuts, except on PowerPC. One case does 
 SmartZone 3.6.2, an AP set back to factory settings and set back again within about 90
 seconds of the restart.
 
+The hook knows an ordered restart by the text the firmware notes for it. Some of these
+texts were seen on APs, among them ZoneDirector 9.12.3's `Receives reset command from ZD`;
+the others were read in the firmware and not yet seen on an AP.
+
 `FIRMWARE=` in `manifest.env` limits the module to the firmware versions you
 name there, separated by commas, for example `FIRMWARE=9.12.3.0.166`. On any
 other version the script leaves the stock driver as it is, so a firmware
