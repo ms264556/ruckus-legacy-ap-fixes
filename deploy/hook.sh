@@ -40,6 +40,7 @@ TRIES=$BASE/tries
 MAX_TRIES=3
 BSP=/proc/v54bsp
 RESTARTS=/writable/etc/system/reboot_reason
+UPTIME=/proc/uptime
 STOPPED=$BASE/stopped
 COUNTED=/tmp/ruckus-ap-fixes.counted
 
@@ -173,10 +174,26 @@ if [ -e "$TRIES" ]; then
     # Stopped on the other firmware, so the stock driver ran there.
     [ "$fw" = "$firmware" ] || [ ! -e "$STOPPED" ] || tries=0
 fi
+boots=$(sed -n 's/.*total_boot[=:] *\([0-9]*\).*/\1/p' "$BSP/himem" 2>/dev/null | head -n 1)
+if [ -e "$COUNTED" ] && [ -e "$TRIES" ]; then
+    # A later run in the same start: what was noted since the first one is a restart still to come.
+    restart=$seen
+elif [ "$restart" != "$seen" ] && [ -n "$boots" ]; then
+    # Nor is one noted in this start before the hook ran: such a line has this start's number and an uptime
+    # not yet passed ("... 2026 0 day 00:01:19 8 CLI, user requests reboot ...").
+    read -r up _ < "$UPTIME"
+    restart=$(tail -n 20 "$RESTARTS" 2>/dev/null | tr -s ' \t' ' ' | sed 's/^ //; s/ $//' | awk -v boots="$boots" -v up="$up" '
+        NF {
+            for (i = 2; i < NF && $i != "day"; i++) ;
+            split($(i + 1), t, ":")
+            if ($(i + 2) == boots && ($(i - 1) * 24 + t[1]) * 3600 + t[2] * 60 + t[3] <= up) next
+            last = $0
+        }
+        END { print last }')
+fi
 # Once per start: the last try did not last, and why the AP restarted says whether that counts.
 if [ ! -e "$COUNTED" ] && [ "$tries" -gt 0 ]; then
     reason=$(cat "$BSP/reason" 2>/dev/null)
-    boots=$(sed -n 's/.*total_boot[=:] *\([0-9]*\).*/\1/p' "$BSP/himem" 2>/dev/null | head -n 1)
     why=
     # A power cut empties the RAM that holds both; some loaders count two for a start.
     case "$reason" in
