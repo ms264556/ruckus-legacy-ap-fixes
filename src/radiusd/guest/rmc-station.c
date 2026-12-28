@@ -129,7 +129,7 @@ static int driver_call(const char *ifname, uint16_t op, void *arg, uint16_t len)
     return ret == -1 ? -1 : 0;
 }
 
-/* A client of the interface's radio, on whichever of its networks. */
+/* A client of the interface's radio, on whichever of its networks. mac may be st's own. */
 static int driver_client(const char *ifname, const uint8_t mac[6], struct gp_station *st, uint16_t *flags)
 {
     static uint8_t record[CLIENT_RECORD];
@@ -145,7 +145,7 @@ static int driver_client(const char *ifname, const uint8_t mac[6], struct gp_sta
     a.ifname[sizeof(a.ifname) - 1] = 0;
     memcpy(flags, record + 6, sizeof(*flags));
     memset(st, 0, sizeof(*st));
-    memcpy(st->mac, mac, 6);
+    memcpy(st->mac, record, 6);
     memcpy(st->bssid, a.bssid, 6);
     st->ifindex = if_nametoindex(a.ifname);
     st->signed_in = (*flags & (CLIENT_AUTHORISED | CLIENT_RESTRICTED)) == CLIENT_AUTHORISED;
