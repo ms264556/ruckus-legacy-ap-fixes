@@ -75,7 +75,7 @@ int gp_station_sign(struct gp_station *st, int signed_in)
         if (!f)
             return -1;
         gp_format_mac(mac, m);
-        fprintf(f, "%s %d\n", m, st->ipv6);
+        fprintf(f, "%s %d\n", m, st->list);
         fclose(f);
     }
     return find(NULL, mac, signed_in != 0, st);

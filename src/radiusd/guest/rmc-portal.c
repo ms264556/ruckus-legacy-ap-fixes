@@ -30,9 +30,9 @@
  * pass list no longer has the pass usable for the device, and when the guest was away longer than the grace period. A
  * guest with a session whom the AP restricts again (a new association) is signed in again without the form.
  *
- * What a signed-in guest may reach over IPv6 is up to the network's IPv6 access list on the AP: the --ipv6 files name it,
- * one "<BSSID> <list number>" line each, 190 for the firmware's "allow all". A guest of a network without a line gets no
- * IPv6. A changed number reaches the guests who are signed in within a second.
+ * What a signed-in guest may reach is up to the network's access list on the AP: the --ipv6 files name it, one
+ * "<BSSID> <list number>" line each, 190 for the firmware's "allow all", 191 for "deny all". A guest of a network without a
+ * line gets no IPv6 and all of IPv4. A changed number reaches the guests who are signed in within a second.
  *
  * Plain HTTP only, one process, at most MAX_CONN connections, each closed after one answer or CONN_TIMEOUT_MS.
  *
@@ -102,7 +102,7 @@ struct session {
     int64_t start, until;
     int64_t seen_ms;               /* last found in the station table */
     int ended;                     /* to be signed out */
-    int ipv6;                      /* the list its device was given, -1 when not known */
+    int list;                      /* the list its device was given, -1 when not known */
 };
 
 static struct {
@@ -575,7 +575,7 @@ static struct session *put_session(const uint8_t mac[6], const char *uuid, int64
     snprintf(e->uuid, sizeof(e->uuid), "%s", uuid);
     e->start = start;
     e->until = until;
-    e->ipv6 = -1;
+    e->list = -1;
     e->seen_ms = gp_mono_ms();
     return e;
 }
@@ -615,8 +615,8 @@ static const char *session_over(const struct session *e, int here)
     return !here && gp_mono_ms() - e->seen_ms >= P.grace_ms ? "away" : NULL;
 }
 
-/* The access list for the IPv6 of a network's guests; 0 when no file names one. */
-static int ipv6_list(const uint8_t bssid[6])
+/* The access list for a network's guests; 0 when no file names one. */
+static int network_list(const uint8_t bssid[6])
 {
     int i, list = 0;
 
@@ -638,12 +638,12 @@ static int ipv6_list(const uint8_t bssid[6])
 /* Signs the session's device in with the lists of the network it is on; 0 once the AP has done so. */
 static int let_through(struct session *e, struct gp_station *st)
 {
-    int ipv6 = ipv6_list(st->bssid);
+    int list = network_list(st->bssid);
 
-    st->ipv6 = ipv6;
+    st->list = list;
     if (gp_station_sign(st, 1) != 0)
         return -1;
-    e->ipv6 = ipv6;
+    e->list = list;
     return 0;
 }
 
@@ -666,7 +666,7 @@ static void check_sessions(void)
 
             if (!why) {
                 /* The AP restricts a guest again who comes back or whose network it renews. */
-                if (here && gp_now() >= e->start && (!st.signed_in || e->ipv6 != ipv6_list(st.bssid)))
+                if (here && gp_now() >= e->start && (!st.signed_in || e->list != network_list(st.bssid)))
                     let_through(e, &st);
                 i++;
                 continue;

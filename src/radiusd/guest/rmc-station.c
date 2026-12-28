@@ -106,7 +106,7 @@ static int parse(const uint8_t *record, struct gp_station *st)
         st->ifindex = ifindex;
         st->signed_in = record[layouts[i].signed_in] != 0;
         st->layout = (int)i;
-        st->ipv6 = 0;
+        st->list = 0;
         if (bssid_of(name, st->bssid))
             memset(st->bssid, 0, 6);
         return 0;
@@ -178,7 +178,7 @@ static int set_lists(const struct gp_station *st, int give)
 
         memset(&a, 0, sizeof(a));
         if (give)
-            count = gp_station_lists(family, st->ipv6, lists);
+            count = gp_station_lists(family, st->list, lists);
         a.head.lists = lists;
         a.head.ifindex = st->ifindex;
         a.head.count = count;

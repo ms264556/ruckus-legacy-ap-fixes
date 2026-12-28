@@ -53,7 +53,7 @@ rmc-radiusd portal ... --stations --sessions <file> --session <minutes> --grace 
 
   A signed-in guest is limited by an access list of the network's, over IPv4 as well, which the `--ipv6`
   files (two at most) name with one `<BSSID> <list number>` line each; 190 is the firmware's
-  "allow all". Without a line the guest gets no IPv6. A changed number is applied within a second.
+  "allow all", 191 its "deny all". Without a line the guest gets all of IPv4 and no IPv6. A changed number is applied within a second.
 
 Both stay in the foreground unless given `-B`, and log to stderr (syslog when
 detached) unless given `--log`. Each checks the pass list's file every second

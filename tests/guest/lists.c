@@ -30,6 +30,7 @@ int main(void)
     EXPECT("IPv4, a network with a list", 0, 57, 192, 202, 193, 194, 205, 57, 190);
     EXPECT("IPv4, an open network", 0, 190, 192, 202, 193, 194, 205, 190);
     EXPECT("IPv4, no line for the network", 0, 0, 192, 202, 193, 194, 205, 190);
+    EXPECT("IPv4, a network that is closed", 0, 191, 192, 202, 193, 194, 205, 191, 190);
     EXPECT("IPv6, a network with a list", 1, 57, 197, 199, 198, 201, 200, 209, 57, 190);
     EXPECT("IPv6, an open network", 1, 190, 197, 199, 198, 201, 200, 209, 190);
     EXPECT("IPv6, no line for the network", 1, 0, 191);
