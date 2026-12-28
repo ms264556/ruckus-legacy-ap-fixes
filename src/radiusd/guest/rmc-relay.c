@@ -18,7 +18,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/if_tun.h>
-#include <net/ethernet.h>
 #include <net/if.h>
 #include <netpacket/packet.h>
 #include <string.h>
@@ -161,7 +160,7 @@ void gr_pump(void)
             continue;
         memset(&a, 0, sizeof(a));
         a.sll_family = AF_PACKET;
-        a.sll_protocol = htons(ETHERTYPE_IP);
+        a.sll_protocol = htons(ETH_P_IP);
         a.sll_ifindex = (int)network(out + 6);
         if (a.sll_ifindex)
             sendto(to, out, len, 0, (struct sockaddr *)&a, sizeof(a));
