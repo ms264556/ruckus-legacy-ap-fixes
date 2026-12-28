@@ -58,6 +58,9 @@ jobs:
       - name: Test the boot hook
         run: ./tests/hook/run.sh
 
+      - name: Test the URL filter stand-in
+        run: ./tests/urlfilter/run.sh
+
       - name: Build static iperf3
         run: |
           ARCH=mips ./scripts/build-iperf3.sh
