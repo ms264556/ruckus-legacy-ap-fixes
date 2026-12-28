@@ -71,6 +71,9 @@ jobs:
       - name: Test the guest pass roles of rmc-radiusd
         run: ./tests/guest/run.sh
 
+      - name: Test the check of the tested files
+        run: ./tests/tested/run.sh
+
       - name: Build static iperf3
         run: |
           ARCH=mips ./scripts/build-iperf3.sh
@@ -97,6 +100,11 @@ jobs:
           ver="$GITHUB_REF_NAME"
           case "$GITHUB_REF" in refs/tags/*) ;; *) ver="$(git rev-parse --short HEAD)" ;; esac
           ./scripts/release.sh "$ver"
+
+      # A tag is only released when these are the files that ran on APs (tested.sha256).
+      - name: Compare with the files tested on APs
+        run: |
+          case "$GITHUB_REF" in refs/tags/*) ./scripts/check-tested.sh --release ;; *) ./scripts/check-tested.sh ;; esac
 
       - name: Show module facts
         run: |

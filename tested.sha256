@@ -1,0 +1,9 @@
+# The files of this release that run on APs, as GitHub Actions built them, and
+# where each one ran. scripts/check-tested.sh compares them with a build; a
+# release needs every file listed. "not-run": it ran on no AP.
+#
+# sha256 or not-run  file  where and when
+bec08fce0671156f18bca5dc571f121eaa92d46c0fd3c884e7c77a4c22a562b6  hook.sh  ZF7962 9.12.3 and 2.6, ZF7372 10.1.2, R510 5.2.2, R700 3.6.2, 2026-12-28
+8e9e23501465758b8560e9e254ecc7e332e2bd98e759174d9f694dc295d1c113  wlanpatch-mips.ko  ZF7962 9.12.3 with sae=1, 2026-12-28
+4750887073fe019c4a1329c5945158ed77255bbcbb77259f68600956dcb6e840  rmc-radiusd-mips  ZF7372 10.1.2, a guest signed in behind both of its lists, 2026-12-28
+e92f8d0887c18907a92d4b83a6072bac2076c7804a217b3c8c6d65a294e54f11  rmc-urlfilter-mips  ZF7372 10.1.2, started by hand, 2026-12-28
