@@ -88,7 +88,9 @@ SHA-256 match `manifest.env`. If the AP goes down while the module is loading,
 the script does not try again. If it goes down within five minutes after that,
 three starts in a row, the script leaves the stock driver too. `hook.log` says
 so, and `reboot` in the AP's CLI gives the module one more try. Restarts you
-order do not count, and neither do power cuts, except on PowerPC.
+order do not count, and neither do power cuts, except on PowerPC. One case does count: on
+SmartZone 3.6.2, an AP set back to factory settings and set back again within about 90
+seconds of the restart.
 
 `FIRMWARE=` in `manifest.env` limits the module to the firmware versions you
 name there, separated by commas, for example `FIRMWARE=9.12.3.0.166`. On any
