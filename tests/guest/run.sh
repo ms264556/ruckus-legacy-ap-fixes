@@ -17,7 +17,16 @@ if [ $# -eq 0 ]; then
     BUILD=$(mktemp -d)
     trap 'rm -rf "$BUILD"' EXIT
     ${CC:-cc} -std=gnu99 -Os -Wall -Wextra -Werror -I"$SRC" -o "$BUILD/rmc-guest-host" \
-        "$HERE/main.c" "$HERE/sha256.c" "$SRC/rmc-guest.c" "$SRC/rmc-guestd.c" "$SRC/rmc-portal.c" "$HERE/station.c"
+        "$HERE/main.c" "$HERE/sha256.c" "$SRC/rmc-guest.c" "$SRC/rmc-guestd.c" "$SRC/rmc-portal.c" \
+        "$SRC/rmc-relay.c" "$SRC/rmc-nat.c" "$HERE/station.c"
+    ${CC:-cc} -std=gnu99 -g -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$SRC" \
+        -o "$BUILD/nat" "$HERE/nat.c" "$SRC/rmc-nat.c"
+    "$BUILD/nat"
+    if unshare -Urnm true 2>/dev/null; then
+        unshare -Urnm python3 "$HERE/relay.py" "$BUILD/rmc-guest-host"
+    else
+        echo "relay: skipped, this host allows no user namespaces"
+    fi
     ${CC:-cc} -std=gnu99 -Os -Wall -Wextra -Werror -I"$SRC" -o "$BUILD/lists" "$HERE/lists.c" "$SRC/rmc-station.c"
     "$BUILD/lists"
     RMC_TEST_STATIONS=1; export RMC_TEST_STATIONS

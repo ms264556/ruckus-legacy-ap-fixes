@@ -21,6 +21,11 @@
  * Command 5 is what that daemon uses for the controller's own "signed in", with the same two lifetimes. Both exist in
  * 10.1.2, 10.3.1, 10.5.1 and Unleashed 200.15 (not in 9.8.3 and 9.12.3). The record's layout differs between them; it is
  * recognised by the interface's name, which the record holds beside its index.
+ *
+ * 9.12.3 has no such table (gp_old_driver). There the wireless driver itself holds a guest back: a client has the flags
+ * 0x04 (authorised) and 0x08 (restricted), and a restricted one gets ARP, DHCP and DNS through and its web requests to the
+ * network's redirect. They are read and written with ioctl 0x89f8 on the network's interface, the calls its configuration
+ * daemon uses, and the redirect with ioctl 0x898f as { 4, 0 set / 1 get, the length, { interface name, settings* } }.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -92,6 +97,108 @@ static int bssid_of(const char *ifname, uint8_t bssid[6])
     return ret == -1 ? -1 : 0;
 }
 
+/* ---- 9.12.3 -------------------------------------------------------------------------------------------------------- */
+
+int gp_old_driver;
+
+#define TAC_IOCTL        0x89f8
+#define TAC_SET_CLIENT   0x1000
+#define TAC_GET_CLIENT   0x4000
+#define CLIENT_SETTINGS  0x13e
+#define CLIENT_RECORD    0x70
+#define CLIENT_AUTHORISED 0x04
+#define CLIENT_RESTRICTED 0x08
+#define CLIENT_KEPT      0x41      /* the others a set would clear */
+#define REDIRECT_LEN     0x1f0
+#define REDIRECT_ON      0x12e
+
+static int driver_call(const char *ifname, uint16_t op, void *arg, uint16_t len)
+{
+    struct { char name[IFNAMSIZ]; void *arg; uint16_t len, op; } r;
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), ret;
+
+    if (s < 0)
+        return -1;
+    memset(&r, 0, sizeof(r));
+    strncpy(r.name, ifname, sizeof(r.name) - 1);
+    r.arg = arg;
+    r.len = len;
+    r.op = op;
+    ret = ioctl(s, TAC_IOCTL, &r);
+    close(s);
+    return ret == -1 ? -1 : 0;
+}
+
+/* A client of the interface's radio, on whichever of its networks. */
+static int driver_client(const char *ifname, const uint8_t mac[6], struct gp_station *st, uint16_t *flags)
+{
+    static uint8_t record[CLIENT_RECORD];
+    struct { uint16_t count; uint8_t mac[6], bssid[6]; char ifname[16]; uint8_t pad[2], address[4]; void *record; } a;
+
+    memset(&a, 0, sizeof(a));
+    memset(record, 0, sizeof(record));
+    a.count = 1;
+    memcpy(a.mac, mac, 6);
+    a.record = record;
+    if (driver_call(ifname, TAC_GET_CLIENT, &a, sizeof(a)) || memcmp(record, mac, 6))
+        return -1;
+    a.ifname[sizeof(a.ifname) - 1] = 0;
+    memcpy(flags, record + 6, sizeof(*flags));
+    memset(st, 0, sizeof(*st));
+    memcpy(st->mac, mac, 6);
+    memcpy(st->bssid, a.bssid, 6);
+    st->ifindex = if_nametoindex(a.ifname);
+    st->signed_in = (*flags & (CLIENT_AUTHORISED | CLIENT_RESTRICTED)) == CLIENT_AUTHORISED;
+    return st->ifindex ? 0 : -1;
+}
+
+static int driver_sign(struct gp_station *st, int signed_in)
+{
+    uint8_t settings[CLIENT_SETTINGS];
+    struct { uint32_t zero[2], len; void *settings; uint32_t rest[2]; } a = { { 0, 0 }, sizeof(settings), settings, { 0, 0 } };
+    char name[IF_NAMESIZE];
+    uint16_t flags;
+
+    if (!if_indextoname(st->ifindex, name) || driver_client(name, st->mac, st, &flags) || !if_indextoname(st->ifindex, name))
+        return -1;
+    if (st->signed_in == (signed_in != 0))
+        return 0;
+    flags = (uint16_t)((flags & CLIENT_KEPT) | CLIENT_AUTHORISED | (signed_in ? 0 : CLIENT_RESTRICTED));
+    memset(settings, 0, sizeof(settings));     /* 0 leaves its VLAN, key and idle time alone */
+    memcpy(settings + 3, st->mac, 6);
+    memcpy(settings + 9, &flags, sizeof(flags));
+    if (driver_call(name, TAC_SET_CLIENT, &a, sizeof(a)) || driver_client(name, st->mac, st, &flags))
+        return -1;
+    return st->signed_in == (signed_in != 0) ? 0 : -1;
+}
+
+int gp_take_redirect(const char *ifname)
+{
+    static uint8_t settings[REDIRECT_LEN];
+    struct { char name[IFNAMSIZ]; void *settings; } c;
+    struct { uint32_t module, command, len; void *arg; } a = { 4, 1, sizeof(c), &c };
+    uint32_t address;
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0), ret;
+
+    if (s < 0)
+        return -1;
+    memset(&c, 0, sizeof(c));
+    memset(settings, 0, sizeof(settings));
+    strncpy(c.name, ifname, sizeof(c.name) - 1);
+    c.settings = settings;
+    ret = ioctl(s, RKS_IOCTL, &a) == -1 || !settings[REDIRECT_ON] ? -1 : 0;
+    memcpy(&address, settings, sizeof(address));
+    if (!ret && address) {
+        memset(settings, 0, sizeof(address));
+        a.command = 0;
+        ret = ioctl(s, RKS_IOCTL, &a) == -1 ? -1 : 1;
+    }
+    close(s);
+    return ret;
+}
+
+/* ---- the station table --------------------------------------------------------------------------------------------- */
+
 static int parse(const uint8_t *record, struct gp_station *st)
 {
     size_t i;
@@ -141,8 +248,11 @@ int gp_station_by_mac(const uint8_t mac[6], struct gp_station *st)
     int found = -1;
 
     for (i = all; i && i->if_index && found; i++)
-        if (!strncmp(i->if_name, "wlan", 4))
-            found = by_mac_on(i->if_index, mac, st);
+        if (!strncmp(i->if_name, "wlan", 4)) {
+            uint16_t flags;
+
+            found = gp_old_driver ? driver_client(i->if_name, mac, st, &flags) : by_mac_on(i->if_index, mac, st);
+        }
     if (all)
         if_freenameindex(all);
     return found;
@@ -207,8 +317,11 @@ static int set_signed_in(struct gp_station *st, int signed_in)
 
 int gp_station_sign(struct gp_station *st, int signed_in)
 {
-    int lists = set_lists(st, signed_in);
+    int lists;
 
+    if (gp_old_driver)
+        return driver_sign(st, signed_in);
+    lists = set_lists(st, signed_in);
     if (signed_in && (lists || set_signed_in(st, 1))) {
         set_lists(st, 0);
         set_signed_in(st, 0);

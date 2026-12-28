@@ -216,7 +216,8 @@ replace("src/radius/radius_server.c",
 	addr.sin_port = htons(port);
 	if (bind(s, (struct sockaddr *) &addr, sizeof(addr)) < 0) {""")
 
-GUEST_SOURCES = ["rmc-guest.h", "rmc-guest.c", "rmc-guestd.c", "rmc-portal.c", "rmc-station.c", "rmc-guest-crypto.c"]
+GUEST_SOURCES = ["rmc-guest.h", "rmc-guest.c", "rmc-guestd.c", "rmc-portal.c", "rmc-station.c", "rmc-relay.h", "rmc-relay.c",
+                 "rmc-nat.h", "rmc-nat.c", "rmc-guest-crypto.c"]
 for name in GUEST_SOURCES:
     shutil.copyfile(here / "guest" / name, root / "hostapd" / name)
 
@@ -224,7 +225,7 @@ replace("hostapd/Makefile",
 """OBJS += main.o
 """,
 """OBJS += main.o
-OBJS += rmc-guest.o rmc-guestd.o rmc-portal.o rmc-station.o rmc-guest-crypto.o
+OBJS += rmc-guest.o rmc-guestd.o rmc-portal.o rmc-station.o rmc-relay.o rmc-nat.o rmc-guest-crypto.o
 """)
 
 replace("hostapd/main.c",

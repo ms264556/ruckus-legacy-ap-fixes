@@ -102,6 +102,11 @@ int gp_station_by_mac(const uint8_t mac[6], struct gp_station *st);
 int gp_station_sign(struct gp_station *st, int signed_in);
 #define GP_STATION_LISTS 8
 uint32_t gp_station_lists(uint32_t family, int own, uint32_t lists[GP_STATION_LISTS]);
+/* 9.12.3: its driver holds guests back itself, and there is no station table to look an address up in. */
+extern int gp_old_driver;
+/* Takes the address out of an interface's web redirect, so that the driver hands the requests over untranslated. 1 when
+ * it did, 0 when there was none any more, -1 when the interface has no redirect. */
+int gp_take_redirect(const char *ifname);
 
 /* Finds a pass by its id; NULL when the list has none. */
 struct gp_pass *gp_find_pass(struct gp_ctx *g, const char *uuid);

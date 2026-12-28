@@ -80,3 +80,35 @@ int gp_station_sign(struct gp_station *st, int signed_in)
     }
     return find(NULL, mac, signed_in != 0, st);
 }
+
+/* The web redirects of 9.12.3: the file "<file>.redirect" names the interfaces that have one, one "<name> <address set>"
+ * line each. */
+int gp_old_driver;
+
+int gp_take_redirect(const char *ifname)
+{
+    char path[512], tmp[520], name[32];
+    int set, found = -1;
+    FILE *f, *out;
+
+    snprintf(path, sizeof(path), "%s.redirect", getenv("RMC_STATIONS"));
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    f = fopen(path, "r");
+    if (!f)
+        return -1;
+    out = fopen(tmp, "w");
+    while (fscanf(f, "%31s %d", name, &set) == 2) {
+        if (!strcmp(name, ifname)) {
+            found = set;
+            set = 0;
+        }
+        if (out)
+            fprintf(out, "%s %d\n", name, set);
+    }
+    fclose(f);
+    if (out)
+        fclose(out);
+    if (found == 1)
+        rename(tmp, path);
+    return found;
+}

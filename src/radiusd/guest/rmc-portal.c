@@ -34,11 +34,15 @@
  * "<BSSID> <list number>" line each, 190 for the firmware's "allow all", 191 for "deny all". A guest of a network without a
  * line gets no IPv6 and all of IPv4. A changed number reaches the guests who are signed in within a second.
  *
+ * ZoneDirector 9.12.3 (--relay beside --stations) has no such address: rmc-relay.c brings the requests there, to a device
+ * that is there for the portal alone, and the driver keeps the state of a guest. The --ipv6 files say nothing there: the
+ * driver holds back all of a guest's IPv6 before the sign-in and none after it.
+ *
  * Plain HTTP only, one process, at most MAX_CONN connections, each closed after one answer or CONN_TIMEOUT_MS.
  *
  * Usage: rmc-radiusd portal --passes <file> --bindings <file> --address <AP IP> [--terms] [--page <file>]
  *                           [--session <minutes>] [--stations --sessions <file> --grace <minutes>
- *                           [--ipv6 <file>]...] [--log <file>] [-B] [-P <pidfile>]
+ *                           [--ipv6 <file>]... [--relay]] [--log <file>] [-B] [-P <pidfile>]
  *   --page: line 1 the page's title, percent-encoded, or "-"; line 2 the address a guest goes to after signing in, or
  *           "-" for the page asked for; the rest the terms of use as plain text, or nothing. Read at start.
  *   SIGHUP reloads the pass list (it is also reloaded when the file changes); SIGTERM or SIGINT exits.
@@ -65,6 +69,8 @@
 #include <unistd.h>
 
 #include "rmc-guest.h"
+#include "rmc-nat.h"
+#include "rmc-relay.h"
 
 #define REDIRECT_PORT    8090
 #define FORM_PORT        9997
@@ -110,7 +116,7 @@ static struct {
     int terms;
     const char *address;
     const char *hostapd_dir;
-    int stations;
+    int stations, relay;
     const char *ipv6_files[MAX_IPV6_FILES];
     int nports;
     int ports[2];
@@ -141,7 +147,7 @@ static int listen_on(int port)
     a.sin_addr.s_addr = htonl(INADDR_ANY);
     if (P.stations)
         inet_aton(P.address, &a.sin_addr);
-    if (bind(s, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(s, 16) != 0) {
+    if ((P.relay && setsockopt(s, SOL_SOCKET, SO_BINDTODEVICE, GR_DEVICE, sizeof(GR_DEVICE)) != 0) || bind(s, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(s, 16) != 0) {
         int e = errno;
 
         close(s);
@@ -184,6 +190,14 @@ static int listen_all(void)
     static int said;
     int i, failed = 0;
 
+    /* The device too is there only once a portal that is still ending has let go of it. */
+    if (P.relay && gr_open() != 0) {
+        failed = errno;
+        if (said != failed)
+            gp_log("cannot set up " GR_DEVICE ": %s", strerror(failed));
+        said = failed;
+        return -1;
+    }
     for (i = 0; i < P.nports; i++) {
         if (P.listen_fd[i] >= 0 || (P.listen_fd[i] = listen_on(P.ports[i])) >= 0)
             continue;
@@ -546,6 +560,16 @@ static void save_sessions(void)
     }
 }
 
+/* The station behind a connection to the portal. */
+static int station_of(struct in_addr peer, struct gp_station *st)
+{
+    uint8_t mac[6];
+
+    if (!P.relay)
+        return gp_station_by_address(peer, st);
+    return gr_guest(peer, mac) || gp_station_by_mac(mac, st) ? -1 : 0;
+}
+
 static struct session *find_session(const uint8_t mac[6])
 {
     size_t i;
@@ -721,7 +745,7 @@ static void redirect(struct conn *c, const char *target)
         struct gp_station st;
         struct session *e;
 
-        if (gp_station_by_address(c->peer, &st) != 0)
+        if (station_of(c->peer, &st) != 0)
             return;                /* gone since it connected */
         memcpy(mac, st.mac, 6);
         e = find_session(mac);
@@ -763,7 +787,7 @@ static int let_in(struct conn *c, const uint8_t mac[6], const char *uuid, int64_
         int64_t now = gp_now();
         int fd, written;
 
-        if (gp_station_by_address(c->peer, &st) != 0 || memcmp(st.mac, mac, 6))
+        if (station_of(c->peer, &st) != 0 || memcmp(st.mac, mac, 6))
             return -1;
         /* The session is on file before the guest is let through: one that is not would never be signed out again if
          * this process ended now. */
@@ -932,7 +956,7 @@ static void accept_on(int which)
     while ((fd = accept(P.listen_fd[which], (struct sockaddr *)&a, &alen)) >= 0) {
         struct gp_station st;
 
-        if (P.stations && gp_station_by_address(a.sin_addr, &st) != 0) {
+        if (P.stations && station_of(a.sin_addr, &st) != 0) {
             close(fd);             /* not a station of this AP */
             continue;
         }
@@ -978,7 +1002,7 @@ static void read_conn(struct conn *c)
 static void usage(void)
 {
     fprintf(stderr, "usage: rmc-radiusd portal --passes <file> --bindings <file> --address <AP IP> [--terms]"
-                    " [--page <file>] [--session <minutes>] [--stations --sessions <file> --grace <minutes>]"
+                    " [--page <file>] [--session <minutes>] [--stations --sessions <file> --grace <minutes> [--relay]]"
                     " [--log <file>] [-B] [-P <pidfile>]\n");
 }
 
@@ -1087,7 +1111,7 @@ static void keep_running(void)
 int rmc_portal_main(int argc, char *argv[])
 {
     const char *passes = NULL, *bindings = NULL, *log = NULL, *pidfile = NULL, *page = NULL, *env;
-    struct pollfd pfd[2 + MAX_CONN];
+    struct pollfd pfd[2 + MAX_CONN + GR_FDS];
     int map[2 + MAX_CONN];
     int i, daemon = 0, session = 0, grace = -1, nipv6 = 0;
     int64_t next_tick = 0, next_check = 0;
@@ -1099,6 +1123,7 @@ int rmc_portal_main(int argc, char *argv[])
         if (!strcmp(a, "-B")) { daemon = 1; continue; }
         if (!strcmp(a, "--terms")) { P.terms = 1; continue; }
         if (!strcmp(a, "--stations")) { P.stations = 1; continue; }
+        if (!strcmp(a, "--relay")) { P.relay = gp_old_driver = 1; continue; }
         if (!v) { usage(); return 2; }
         if (!strcmp(a, "--passes")) passes = v;
         else if (!strcmp(a, "--bindings")) bindings = v;
@@ -1114,7 +1139,7 @@ int rmc_portal_main(int argc, char *argv[])
         i++;
     }
     if (!P.address || !inet_aton(P.address, &check) || (!P.terms && (!passes || !bindings))
-        || session < 0 || (P.stations && (!P.sessions_path || !session || grace < 0))) {
+        || session < 0 || (P.relay && (!P.stations || check.s_addr != htonl(GN_SERVER))) || (P.stations && (!P.sessions_path || !session || grace < 0))) {
         usage();
         return 2;
     }
@@ -1175,6 +1200,8 @@ int rmc_portal_main(int argc, char *argv[])
             gp_reload(&P.g, gp_hup);
             gp_hup = 0;
             listen_all();
+            if (P.relay)
+                gr_networks();
             next_tick = now + 1000;
         }
         if (P.stations && now >= next_check) {
@@ -1197,8 +1224,12 @@ int rmc_portal_main(int argc, char *argv[])
             pfd[n].events = P.conns[i].out ? POLLOUT : POLLIN;
             map[n++] = i;
         }
-        if (poll(pfd, (nfds_t)n, 250) <= 0)
+        if (P.relay)
+            gr_poll(pfd + n);
+        if (poll(pfd, (nfds_t)(P.relay ? n + GR_FDS : n), 250) <= 0)
             continue;
+        if (P.relay)
+            gr_pump();
         for (i = 0; i < n; i++) {
             if (!(pfd[i].revents & (POLLIN | POLLOUT | POLLHUP | POLLERR)))
                 continue;
