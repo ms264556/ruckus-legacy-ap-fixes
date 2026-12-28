@@ -28,6 +28,13 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0        # the next step looks at the whole history
+
+      - name: Refuse a vendor's code
+        run: |
+          ./tests/vendor-code/run.sh
+          ./scripts/check-vendor-code.py
 
       - name: Install cross toolchains
         run: |
