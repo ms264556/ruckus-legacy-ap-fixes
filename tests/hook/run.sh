@@ -66,7 +66,7 @@ KNOWN=9.12.3.0.166:$(sha256sum "$T/driver" | cut -d' ' -f1)
 sae() {
     EXTRA="WLAN=1
 $([ "$2" = - ] || echo "SAE=$2")"
-    run "$1: loads" "9.12.3.0.*" "$3" yes
+    run "$1: loads" "9.12.3.0.*,10.1.2.0.*" "$3" yes
     params=$(cut -d' ' -f3- "$T/loaded" 2>/dev/null)
     if [ "$params" = "wlan_base=0x82000000 wlan_size=2670592${4:+ $4}" ]; then echo "ok   $1"; else echo "FAIL $1: insmod with [$params]"; fails=$((fails + 1)); fi
 }
@@ -76,6 +76,7 @@ sae "no WPA3 on another driver of that build" "$KNOWN" 9.12.3.0.166
 cp "$T/driver" "$T/wlan.ko"
 sae "WPA3 on the driver it is known on"       "$KNOWN" 9.12.3.0.166 sae=1
 sae "no WPA3 on another build"                "$KNOWN" 9.12.3.0.170
+sae "no WPA3 on 10.1.2, whose words the module has too" "$KNOWN" 10.1.2.0.318
 sae "no WPA3 where the manifest names none"   "" 9.12.3.0.166
 sae "no WPA3 with an older manifest"          - 9.12.3.0.166
 sae "no WPA3 without a hash"                  9.12.3.0.166 9.12.3.0.166
