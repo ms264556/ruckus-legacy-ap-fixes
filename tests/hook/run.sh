@@ -90,7 +90,7 @@ sae "no WPA3 where the manifest names none"   "" 9.12.3.0.166
 sae "no WPA3 with an older manifest"          - 9.12.3.0.166
 sae "no WPA3 without a hash"                  9.12.3.0.166 9.12.3.0.166
 # The release's own SAE line against the five drivers that hold the words the module looks for.
-SHIPPED=$(sed -n 's/^emit mips .* \(9[^ ]*:[0-9a-f]*\)$/\1/p' "$HERE/../../scripts/package.sh")
+SHIPPED=$(sed -n 's/^emit mips .* \(9[^ ]*:[0-9a-f]*\) 1$/\1/p' "$HERE/../../scripts/package.sh")
 echo ad4392d0ab5b67605fcd7b9ceaba30b5f80be6df0f6ffa0bb942a90923b64a25 > "$T/driver.sha"
 sae "shipped line: WPA3 on the ZF7962's 9.12.3 driver" "$SHIPPED" 9.12.3.0.166 sae=1
 while read -r version sha name; do
@@ -287,4 +287,31 @@ for bad in "" "x" "3" "-1 $SHA 9.12.3.0.166" "2 abc 9.12.3.0.166"; do
 done
 start cut "kernel panic" 8;          is "the start after that leaves it too"       no  3
 start lasts "user reboot" 9 "$CLI";         is "an ordered restart tries again"           yes 0
+
+# The guest page: out after the first try that did not last, and after a fault its helper saw.
+OFF=$T/base/guest-page.off
+echo "GUEST_PAGE=1" >> "$T/base/manifest.env"
+page() { # page <name> <module loads: yes|no> <with the guest page: yes|no>
+    with=yes; grep -q guest_page=0 "$T/loaded" 2>/dev/null && with=no
+    if [ "$got" = "$2" ] && [ "$with" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: loaded=$got page=$with"; fails=$((fails + 1)); fi
+}
+fresh; rm -f "$OFF"
+start cut "user reboot" 5;           page "the first start has the guest page"     yes yes
+start cut "kernel panic" 6;          page "the start after a crash loads the module without it" yes no
+start lasts "kernel panic" 7;        page "and so does the next"                   yes no
+start lasts "unknown" 1;             page "a power cut does not bring it back"     yes no
+start lasts "user reboot" 8 "$CLI";  page "an ordered restart does"                yes yes
+start lasts "user reboot" 9 "$CLI";  page "and it stays"                           yes yes
+echo fault > "$OFF"
+start lasts "user reboot" 10 "$CLI"; page "after a fault even an ordered start goes without it" yes no
+start lasts "user reboot" 11 "$CLI"; page "the ordered one after that has it"      yes yes
+echo fault > "$OFF"
+rm -f "$T/loaded"; ${HOOK_SHELL:-sh} "$T/hook.sh" start 2>/dev/null
+page "the controller's run after a fault leaves it out" yes no
+[ "$(cat "$OFF")" = fault ] && echo "ok   and the next start still knows" || { echo "FAIL the fault was forgotten"; fails=$((fails + 1)); }
+echo 0123 > "$OFF"
+start lasts "unknown" 1;             page "another module starts with it"          yes yes
+[ ! -e "$OFF" ] && echo "ok   without the old mark" || { echo "FAIL the old mark is still there"; fails=$((fails + 1)); }
+sed -i '$d' "$T/base/manifest.env"; echo 1 > "$OFF"
+start cut "kernel panic" 12;         page "a module without one gets no such word" yes yes
 [ "$fails" = 0 ]

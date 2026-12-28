@@ -89,14 +89,27 @@ try:
        f"ethtool -K g0 tx off >/dev/null 2>&1 || true'")
     threading.Thread(target=driver, daemon=True).start()
 
-    env = dict(os.environ, RMC_STATIONS=stations)
+    tainted, off = tmp + "/tainted", tmp + "/guest-page.off"
+    with open(tainted, "w") as f:
+        f.write("1\n")
+    env = dict(os.environ, RMC_STATIONS=stations, RMC_TAINTED=tainted, RMC_GUEST_PAGE_OFF=off)
     cmd = [binary, "portal", "--stations", "--relay", "--address", "169.254.17.11", "--terms", "--sessions", tmp + "/sessions",
            "--session", "60", "--grace", "30", "--log", tmp + "/log"]
     check("another address is refused", subprocess.run([c if c != "169.254.17.11" else "10.0.0.1" for c in cmd], env=env,
                                                       capture_output=True, timeout=10).returncode == 2)
     check("nothing answers without the portal", get("/", wait=1.5).startswith("none"))
+    # /sys shows the devices of the namespace it was mounted in.
+    def device():
+        return subprocess.run(["ip", "-d", "addr", "show", "dev", "rmcguest"], capture_output=True, text=True).stdout
+    # A tun device faults the kernel of 9.12.3: one that has the name already is not used either.
+    sh("ip tuntap add dev rmcguest mode tun")
     portal = subprocess.Popen(cmd, env=env)
     time.sleep(1.5)
+    check("a tun device of that name is not used", get("/", wait=1.5).startswith("none") and "type tun" in device()
+          and "169.254.17.11" not in device() and "UP" not in device())
+    sh("ip tuntap del dev rmcguest mode tun")
+    time.sleep(1.5)
+    check("its own is a tap device", "type tap" in device() and "link/ether" in device())
 
     r = get("/news?x=1")
     m = re.match(r"302 (/login\?t=\S+)", r)
@@ -136,6 +149,23 @@ try:
     r = get("/login", "POST", urllib.parse.urlencode({"t": ticket, "accept": "1"}))
     check("accepting signs the guest in", r.startswith("200") and "You are connected" in r and signed_in())
     check("its requests are its own from then on", get("/", wait=1.5).startswith("none"))
+
+    # The kernel faults, whatever the reason: the device goes at once, and does not come back at the next start either.
+    with open(tainted, "w") as f:
+        f.write("129\n")
+    time.sleep(1.5)
+    check("after a kernel fault the device is gone", not device())
+    check("and the next start is told", open(off).read() == "fault\n")
+    with open(stations, "w") as f:
+        f.write(f"{GUEST} {GUEST_MAC} 0\n")
+    check("a session goes on without it", time.sleep(2) or signed_in())
+    with open(tainted, "w") as f:
+        f.write("1\n")
+    time.sleep(1.5)
+    check("the mark alone keeps it off", not device())
+    os.unlink(off)
+    time.sleep(1.5)
+    check("without the mark it is there again", device())
 
     # A second portal while the first is ending waits for the device.
     other = subprocess.Popen(cmd, env=env)

@@ -28,6 +28,9 @@
 # the firmware has added to its list of restarts since the load: the reason in
 # /proc/v54bsp stays from an earlier restart when the last one gave none.
 #
+# The module's guest page (ZoneDirector 9.12.3) is left out after the first try
+# that did not last, and after a kernel fault that the guest helper saw.
+#
 # Install: copy the bundle (module, hook.sh, manifest.env) to BASE below, then
 # copy hook.sh to /writable/data/scripts/start/00-ruckus-ap-fixes.
 BASE=/writable/ruckus-ap-fixes
@@ -45,6 +48,8 @@ RESTARTS=/writable/etc/system/reboot_reason
 UPTIME=/proc/uptime
 STOPPED=$BASE/stopped
 COUNTED=/tmp/ruckus-ap-fixes.counted
+# There while the module leaves its guest page out; the guest helper writes it too, after a kernel fault ("fault").
+GUEST_OFF=$BASE/guest-page.off
 
 mkdir -p "$BASE"
 if [ -e "$SENTINEL" ]; then
@@ -56,6 +61,28 @@ log() { echo "$*" >> "$LOG"; }
 # The MIPS and PowerPC firmware has no sync; a remount writes out what is pending too.
 flush() { busybox sync 2>/dev/null || mount -o remount /writable 2>/dev/null || true; }
 done_ok() { flush; exit 0; }
+# Was the restart the firmware noted last an ordered one?
+ordered() {
+    case "$restart" in
+    # The texts the firmwares write for a restart by a person, the controller or a new configuration, as read in the
+    # programs of 2.6 to 6.1, ZoneDirector 9.8 to 10.5 and Unleashed 200.5 to 200.18. Restarts after a failure
+    # ("firmware download can't be completed", "AP lost SCG", "Failed to get ... Response") are not among them.
+    # The controller's gateway watch orders its restart at the CLI and adds a line of its own.
+    *"user requests reboot"* | *"user requests a reboot"* | *" rmc-gateway AP lost Gateway "* | *"ser push reset button"* | *"ser push Reset button"* | \
+    *"user requests init cubic"* | *"user requests init wsgclient"* | *"user requests init cia"* | \
+    *"rebooting for new software image"* | *"rebooting for new firmware image"* | *"rebooting for new configure"* | \
+    *"Receives reset command from ZD"* | *"Receives Reset command from ZD"* | *"Received Reset command from ZD"* | \
+    *"Receives Reset command from Unleashed Master"* | *"Received Reset command from Unleashed Master"* | \
+    *"Receives Reset command from Master AP"* | *"Received Reset command from Master AP"* | \
+    *"reboot by SZ"* | *"reboot by WSG"* | *"reboot due to firmware change"* | *"reboot due to WLAN migration"* | \
+    *"reboot due to country code change"* | *"reboot due to certificate upgrading"* | *"reboot due to enable mesh"* | \
+    *"reboot due to mesh mode change"* | *"reboot due to mesh radio changes on non-root ap"* | *"reboot due to ipmode change"* | \
+    *"reboot due to management VLAN change"* | *"reboot due to max station change for AP"* | *"reboot due to switch radio band"* | \
+    *"reboot due to 3radio band changed"* | *"reboot due to monitoring mode changed"* | *"reboot due to SSH Tunnel cipher changed"* | \
+    *"reboot due to fips mode change"* | *"reboot due to user deleted"* | *"reboot because ssh/tls key enhance"*) return 0 ;;
+    esac
+    return 1
+}
 # Written beside the file and moved, so that a crash leaves the old or the new number.
 set_tries() {
     echo "$1 $EXPECTED_SHA $firmware $restart" > "$TRIES.new" || return 1
@@ -70,6 +97,7 @@ EXPECTED_KERNEL=
 FIRMWARE=
 WLAN=1
 SAE=
+GUEST_PAGE=
 if [ -f "$MANIFEST" ]; then
     # shellcheck disable=SC1090
     . "$MANIFEST"
@@ -217,24 +245,7 @@ if [ ! -e "$COUNTED" ] && [ "$tries" -gt 0 ]; then
     esac
     if [ "$restart" != "$seen" ]; then
         reason=$restart
-        case "$restart" in
-        # The texts the firmwares write for a restart by a person, the controller or a new configuration, as read in the
-        # programs of 2.6 to 6.1, ZoneDirector 9.8 to 10.5 and Unleashed 200.5 to 200.18. Restarts after a failure
-        # ("firmware download can't be completed", "AP lost SCG", "Failed to get ... Response") are not among them.
-        # The controller's gateway watch orders its restart at the CLI and adds a line of its own.
-        *"user requests reboot"* | *"user requests a reboot"* | *" rmc-gateway AP lost Gateway "* | *"ser push reset button"* | *"ser push Reset button"* | \
-        *"user requests init cubic"* | *"user requests init wsgclient"* | *"user requests init cia"* | \
-        *"rebooting for new software image"* | *"rebooting for new firmware image"* | *"rebooting for new configure"* | \
-        *"Receives reset command from ZD"* | *"Receives Reset command from ZD"* | *"Received Reset command from ZD"* | \
-        *"Receives Reset command from Unleashed Master"* | *"Received Reset command from Unleashed Master"* | \
-        *"Receives Reset command from Master AP"* | *"Received Reset command from Master AP"* | \
-        *"reboot by SZ"* | *"reboot by WSG"* | *"reboot due to firmware change"* | *"reboot due to WLAN migration"* | \
-        *"reboot due to country code change"* | *"reboot due to certificate upgrading"* | *"reboot due to enable mesh"* | \
-        *"reboot due to mesh mode change"* | *"reboot due to mesh radio changes on non-root ap"* | *"reboot due to ipmode change"* | \
-        *"reboot due to management VLAN change"* | *"reboot due to max station change for AP"* | *"reboot due to switch radio band"* | \
-        *"reboot due to 3radio band changed"* | *"reboot due to monitoring mode changed"* | *"reboot due to SSH Tunnel cipher changed"* | \
-        *"reboot due to fips mode change"* | *"reboot due to user deleted"* | *"reboot because ssh/tls key enhance"*) why="ordered restart" ;;
-        esac
+        ! ordered || why="ordered restart"
     fi
     if [ -n "$why" ]; then
         tries=$((tries - 1))
@@ -243,6 +254,23 @@ if [ ! -e "$COUNTED" ] && [ "$tries" -gt 0 ]; then
         log "=== $(date) last try cut short by: $why; not counted"
     else
         log "=== $(date) last try did not last: ${reason:-reason unknown}; $tries of $MAX_TRIES"
+        # The guest page goes at the first such start, the module's fixes at the third.
+        [ "$GUEST_PAGE" != 1 ] || echo "$EXPECTED_SHA" > "$GUEST_OFF"
+    fi
+fi
+# It stays out until the module changes, or an ordered restart gives it one more try. After a fault the
+# next start goes without it whatever ordered that start.
+if [ -e "$GUEST_OFF" ]; then
+    sha=
+    read -r sha < "$GUEST_OFF"
+    if [ "$sha" = fault ]; then
+        [ -e "$COUNTED" ] || echo "$EXPECTED_SHA" > "$GUEST_OFF"
+    elif [ "$sha" != "$EXPECTED_SHA" ] || { [ ! -e "$COUNTED" ] && [ "$restart" != "$seen" ] && ordered; }; then
+        rm -f "$GUEST_OFF"
+    fi
+    if [ -e "$GUEST_OFF" ] && [ "$GUEST_PAGE" = 1 ]; then
+        params="$params guest_page=0"
+        log "=== $(date) without the guest page: the AP did not stay up with it, or the kernel faulted"
     fi
 fi
 : > "$COUNTED"

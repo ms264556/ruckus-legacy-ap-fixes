@@ -65,6 +65,9 @@ jobs:
       - name: Test the boot hook
         run: ./tests/hook/run.sh
 
+      - name: Test the guest page of the module
+        run: ./tests/guest-page/run.sh
+
       - name: Test the URL filter stand-in
         run: ./tests/urlfilter/run.sh
 
