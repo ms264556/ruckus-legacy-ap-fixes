@@ -13,7 +13,7 @@ echo mips > "$T/machine"
 printf '#!/bin/sh\nkill $PPID\n' > "$T/bin/sleep"
 chmod 755 "$T/bin/"*
 echo module > "$T/base/m.ko"
-sed -e "s|^BASE=.*|BASE=$T/base|" -e "s|^VERSION=.*|VERSION=$T/version|" -e "s|^BSP=.*|BSP=$T/bsp|" -e "s|^RESTARTS=.*|RESTARTS=$T/restarts|" -e "s|^COUNTED=.*|COUNTED=$T/counted|" "$HERE/../../deploy/hook.sh" > "$T/hook.body"
+sed -e "s|^BASE=.*|BASE=$T/base|" -e "s|^VERSION=.*|VERSION=$T/version|" -e "s|^BSP=.*|BSP=$T/bsp|" -e "s|^RESTARTS=.*|RESTARTS=$T/restarts|" -e "s|^COUNTED=.*|COUNTED=$T/counted|" -e "s|^MODULES=.*|MODULES=$T/modules|" -e "s|^DRIVER=.*|DRIVER=$T/wlan.ko|" "$HERE/../../deploy/hook.sh" > "$T/hook.body"
 # Functions, because busybox ash runs its own applets before anything in PATH.
 { for c in insmod lsmod uname sleep; do echo "$c() { $T/bin/$c \"\$@\"; }"; done; cat "$T/hook.body"; } > "$T/hook.sh"
 mkdir -p "$T/bsp"
@@ -21,7 +21,7 @@ mkdir -p "$T/bsp"
 # run <name> <FIRMWARE line, or -> <text of /etc/version, or -> <loads: yes|no>
 run() {
     { echo "MODULE=m.ko"; echo "EXPECTED_SHA=$(sha256sum "$T/base/m.ko" | cut -d' ' -f1)"
-      echo "EXPECTED_KERNEL=2.6.32.24"; echo "WLAN=0"; [ "$2" = - ] || echo "FIRMWARE=$2"; } > "$T/base/manifest.env"
+      echo "EXPECTED_KERNEL=2.6.32.24"; echo "WLAN=0"; [ "$2" = - ] || echo "FIRMWARE=$2"; echo "${EXTRA:-}"; } > "$T/base/manifest.env"
     rm -f "$T/loaded" "$T/version" "$T/counted" "$T/base/tries"
     [ "$3" = - ] || printf '%s' "$3" > "$T/version"
     ${HOOK_SHELL:-sh} "$T/hook.sh" start 2>/dev/null
@@ -57,6 +57,29 @@ run "a manifest without a version"           -            "9.8.3.0.58
 " no
 run "a manifest with an empty version"       ""           "9.8.3.0.58
 " no
+
+# WPA3: only with the release and the driver of the manifest's SAE line.
+echo "wlan 2670592 8 umac, Live 0x82000000 (P)" > "$T/modules"
+echo driver > "$T/driver"
+KNOWN=9.12.3.0.166:$(sha256sum "$T/driver" | cut -d' ' -f1)
+# sae <name> <SAE line, or -> <version> <sae=1, or nothing>
+sae() {
+    EXTRA="WLAN=1
+$([ "$2" = - ] || echo "SAE=$2")"
+    run "$1: loads" "9.12.3.0.*" "$3" yes
+    params=$(cut -d' ' -f3- "$T/loaded" 2>/dev/null)
+    if [ "$params" = "wlan_base=0x82000000 wlan_size=2670592${4:+ $4}" ]; then echo "ok   $1"; else echo "FAIL $1: insmod with [$params]"; fails=$((fails + 1)); fi
+}
+sae "no WPA3 without a driver to check"       "$KNOWN" 9.12.3.0.166
+echo other > "$T/wlan.ko"
+sae "no WPA3 on another driver of that build" "$KNOWN" 9.12.3.0.166
+cp "$T/driver" "$T/wlan.ko"
+sae "WPA3 on the driver it is known on"       "$KNOWN" 9.12.3.0.166 sae=1
+sae "no WPA3 on another build"                "$KNOWN" 9.12.3.0.170
+sae "no WPA3 where the manifest names none"   "" 9.12.3.0.166
+sae "no WPA3 with an older manifest"          - 9.12.3.0.166
+sae "no WPA3 without a hash"                  9.12.3.0.166 9.12.3.0.166
+EXTRA=
 
 # Restarts. The confirmation needs the module in lsmod, so "sleep" decides whether a start lasts: it ends, or it does not.
 SHA=$(sha256sum "$T/base/m.ko" | cut -d' ' -f1)

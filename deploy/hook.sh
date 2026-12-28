@@ -36,6 +36,8 @@ STATE=$BASE/state
 LOG=$BASE/hook.log
 MANIFEST=$BASE/manifest.env
 VERSION=/etc/version
+MODULES=/proc/modules
+DRIVER=/lib/modules/$(uname -r)/net/wlan.ko
 TRIES=$BASE/tries
 MAX_TRIES=3
 BSP=/proc/v54bsp
@@ -66,6 +68,7 @@ EXPECTED_SHA=
 EXPECTED_KERNEL=
 FIRMWARE=
 WLAN=1
+SAE=
 if [ -f "$MANIFEST" ]; then
     # shellcheck disable=SC1090
     . "$MANIFEST"
@@ -129,7 +132,7 @@ fi
 
 params=
 if [ "$WLAN" = 1 ]; then
-    wlan_line=$(grep '^wlan ' /proc/modules 2>/dev/null)
+    wlan_line=$(grep '^wlan ' "$MODULES" 2>/dev/null)
     if [ -z "$wlan_line" ]; then
         log "=== $(date) wlan not loaded at hook time; leaving stock"
         done_ok
@@ -141,6 +144,14 @@ if [ "$WLAN" = 1 ]; then
         done_ok
     fi
     params="wlan_base=$base wlan_size=$size"
+    # WPA3 only on the very driver it was proved on; any other keeps its own words.
+    if [ -n "$SAE" ] && [ "$running" = "${SAE%%:*}" ]; then
+        if echo "${SAE#*:}  $DRIVER" | sha256sum -c - >/dev/null 2>&1; then
+            params="$params sae=1"
+        else
+            log "=== $(date) $DRIVER is not the driver WPA3 is known on; loading without it"
+        fi
+    fi
 fi
 
 if lsmod 2>/dev/null | grep -q '^wlanpatch '; then
@@ -235,7 +246,7 @@ fi
 
 log "insmod ok; starting confirmation check"
 loaded() {
-    lsmod 2>/dev/null | grep -q '^wlanpatch ' && { [ "$WLAN" != 1 ] || grep -q '^wlan ' /proc/modules 2>/dev/null; }
+    lsmod 2>/dev/null | grep -q '^wlanpatch ' && { [ "$WLAN" != 1 ] || grep -q '^wlan ' "$MODULES" 2>/dev/null; }
 }
 (
     sleep 90
