@@ -62,7 +62,7 @@ run "a manifest with an empty version"       ""           "9.8.3.0.58
 SHA=$(sha256sum "$T/base/m.ko" | cut -d' ' -f1)
 { echo "MODULE=m.ko"; echo "EXPECTED_SHA=$SHA"; echo "EXPECTED_KERNEL=2.6.32.24"; echo "WLAN=0"; echo "FIRMWARE=9.12.3.0.166,9.8.3.0.58"; } > "$T/base/manifest.env"
 echo 9.12.3.0.166 > "$T/version"
-fresh() { rm -f "$T/base/tries" "$T/base/hook.log" "$T/restarts"; }
+fresh() { rm -f "$T/base/tries" "$T/base/stopped" "$T/base/hook.log" "$T/restarts"; }
 CLI="CLI, user requests reboot via CLI command"
 # start <lasts|cut> <reason of this start> <total_boot> [what the firmware noted]: sets got (did it load) and tries (the number left in flash).
 start() {
@@ -125,7 +125,25 @@ for boots in 5 6 7 8 9; do start lasts "application reboot" $boots; done
                                      is "a restart every half hour never adds up"  yes 0
 start cut "application reboot" 10;   is "nor does one more add to those"           yes 1
 sed -i "s/ 9.12.3.0.166/ 9.8.3.0.58/" "$T/base/tries"
-start cut "kernel panic" 5;          is "another firmware starts anew"             yes 1
+start cut "kernel panic" 5;          is "another firmware after a failed start goes on counting" yes 2
+start cut "user reboot" 6 "/usr/sbin/cubic application, cubic, reboot due to firmware change"; is "that is one restart of its own" yes 2
+sed -i "s/ 9.12.3.0.166/ 9.8.3.0.58/" "$T/base/tries"
+start cut "user reboot" 7 "/usr/sbin/cubic application, cubic, reboot due to firmware change"; is "an ordered upgrade starts anew" yes 1
+start cut "kernel panic" 8;          is "a failed start after it counts"           yes 2
+sed -i "s/ 9.12.3.0.166/ 9.8.3.0.58/" "$T/base/tries"
+start cut "unknown" 1;               is "a power cut with a change of slot does not count" yes 2
+fresh
+# The boot loader changes slots after every failed start.
+slot() { [ "$(cat "$T/version")" = 9.12.3.0.166 ] && echo 9.8.3.0.58 > "$T/version" || echo 9.12.3.0.166 > "$T/version"; }
+start cut "user reboot" 5
+slot; start cut "kernel panic" 6;    is "the other slot goes on counting"          yes 2
+slot; start cut "kernel panic" 7;    is "and back"                                 yes 3
+slot; start cut "kernel panic" 8;    is "three over both slots stop it"            no  3
+start cut "kernel panic" 9;          is "it stays stopped on that firmware"        no  3
+slot; start cut "user reboot" 10;    is "the stock driver ran, so another firmware starts anew" yes 1
+start cut "application reboot" 11 "/usr/sbin/apmgr -r start APMgr, Receives Reset command from ZD in Run state by WLAN migration"; is "nor does a restart by ZoneDirector's controller count" yes 1
+echo 9.12.3.0.166 > "$T/version"; fresh
+start cut "user reboot" 5
 sed -i "s/ $SHA / $(echo x | sha256sum | cut -d' ' -f1) /" "$T/base/tries"
 start cut "kernel panic" 6;          is "another module starts anew"               yes 1
 for bad in "" "x" "3" "-1 $SHA 9.12.3.0.166" "2 abc 9.12.3.0.166"; do

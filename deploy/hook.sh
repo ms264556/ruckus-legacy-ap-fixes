@@ -18,7 +18,10 @@
 # before insmod, with the module's hash and the firmware, and goes back to 0
 # when the AP is still up then. After three in a row the stock driver stays,
 # until the module or the firmware changes; an ordered restart gives it one more
-# try, and so it does after a damaged number. A restart that was ordered
+# try, and so it does after a damaged number. Until then the number goes on over
+# a change of firmware that was not ordered: a boot loader takes the other slot
+# after some failed starts (a ZF7962 after five), whose firmware may be named
+# too. A restart that was ordered
 # (console, controller, reset button) and a power cut do not count (on PowerPC a
 # power cut does: what its counters say after a crash is not known); one by an
 # application does, because a hanging radio can be its reason. Ordered is what
@@ -37,6 +40,7 @@ TRIES=$BASE/tries
 MAX_TRIES=3
 BSP=/proc/v54bsp
 RESTARTS=/writable/etc/system/reboot_reason
+STOPPED=$BASE/stopped
 COUNTED=/tmp/ruckus-ap-fixes.counted
 
 mkdir -p "$BASE"
@@ -165,7 +169,9 @@ if [ -e "$TRIES" ]; then
         : > "$COUNTED"
         done_ok
     fi
-    [ "$sha" = "$EXPECTED_SHA" ] && [ "$fw" = "$firmware" ] || tries=0
+    [ "$sha" = "$EXPECTED_SHA" ] || tries=0
+    # Stopped on the other firmware, so the stock driver ran there.
+    [ "$fw" = "$firmware" ] || [ ! -e "$STOPPED" ] || tries=0
 fi
 # Once per start: the last try did not last, and why the AP restarted says whether that counts.
 if [ ! -e "$COUNTED" ] && [ "$tries" -gt 0 ]; then
@@ -184,14 +190,16 @@ if [ ! -e "$COUNTED" ] && [ "$tries" -gt 0 ]; then
     if [ "$restart" != "$seen" ]; then
         reason=$restart
         case "$restart" in
+        # "Reset command from ZD": the controller of ZoneDirector firmware. "firmware change": an upgrade of SmartZone firmware.
         # The controller's gateway watch orders its restart at the CLI and adds a line of its own.
         # A new configuration can restart the AP too ("WLAN migration", R510 on 5.2.2; "country code change", R700 on
         # 3.6.2), and so does setting it back for another controller ("init cubic", on 3.6.2 "init wsgclient").
-        *"user requests reboot"* | *" rmc-gateway AP lost Gateway "* | *"reboot due to WLAN migration"* | *"reboot due to country code change"* | *"user requests init cubic"* | *"user requests init wsgclient"* | *"ser push reset button"* | *"ser push Reset button"*) why="ordered restart" ;;
+        *"user requests reboot"* | *" rmc-gateway AP lost Gateway "* | *"reboot due to WLAN migration"* | *"reboot due to country code change"* | *"reboot due to firmware change"* | *"Receives Reset command from ZD"* | *"user requests init cubic"* | *"user requests init wsgclient"* | *"ser push reset button"* | *"ser push Reset button"*) why="ordered restart" ;;
         esac
     fi
     if [ -n "$why" ]; then
         tries=$((tries - 1))
+        [ "$why" = "power cut" ] || [ "$fw" = "$firmware" ] || tries=0
         set_tries "$tries"
         log "=== $(date) last try cut short by: $why; not counted"
     else
@@ -201,6 +209,7 @@ fi
 : > "$COUNTED"
 if [ "$tries" -ge "$MAX_TRIES" ]; then
     log "=== $(date) stopped after $tries tries that did not last; leaving stock"
+    set_tries "$tries" && : > "$STOPPED"
     done_ok
 fi
 
@@ -209,6 +218,7 @@ if ! set_tries $((tries + 1)); then
     log "=== $(date) $TRIES cannot be written; leaving stock"
     done_ok
 fi
+rm -f "$STOPPED"
 
 log "=== $(date) loading $MODULE $params"
 touch "$SENTINEL"
