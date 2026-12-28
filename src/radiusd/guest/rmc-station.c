@@ -44,13 +44,15 @@
 #define SIGNED_OUT_SECONDS 300
 #define RECORD_MAX         4096    /* more than any release writes (1216) */
 
-/* The guest's access lists, by the firmware's fixed numbers and in its order: ARP, PPPoE, DHCP and DNS, the guest rules of
- * the controller; for IPv6 neighbour discovery, DHCPv6 and DNS first. The network's own list and "allow all" follow. */
-static const uint32_t guest_lists[2][6] = {
-    { 0xc0, 0xca, 0xc1, 0xc2, 0xcd },
-    { 0xc5, 0xc7, 0xc6, 0xc9, 0xc8, 0xd1 },
+/* The guest's access lists, by the firmware's fixed numbers and in its order: ARP, DNS and DHCP; for IPv6 neighbour
+ * discovery, DHCPv6, router solicitations, no router advertisements and no DHCPv6 answers. The network's own list and
+ * "allow all" follow. What stands here wins over the network's own list, so three of the firmware's are left out: PPPoE
+ * (0xca), and TCP 80 and 443 of its controller (0xcd, for IPv6 0xd1), which has no page for guests here. */
+static const uint32_t guest_lists[2][5] = {
+    { 0xc0, 0xc1, 0xc2 },
+    { 0xc5, 0xc7, 0xc6, 0xc9, 0xc8 },
 };
-static const uint32_t guest_list_count[2] = { 5, 6 };
+static const uint32_t guest_list_count[2] = { 3, 5 };
 #define ALLOW_ALL          0xbe
 #define DENY_ALL           0xbf
 
