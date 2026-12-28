@@ -13,7 +13,6 @@ call made on the way, and the "unsupported auth alg" counter.
     python3 test_sae_passthrough.py            run the tests
     python3 test_sae_passthrough.py --table    print each build's exit per alg
 """
-import glob
 import json
 import os
 import struct
@@ -25,6 +24,7 @@ from unicorn import (UC_ARCH_MIPS, UC_HOOK_CODE, UC_HOOK_MEM_UNMAPPED,
 from unicorn import mips_const as M
 
 import rules
+from fixtures_dir import fixture_files
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STACK = 0x7F000000
@@ -76,7 +76,7 @@ def sae_edits(fx, count=None):
 
 def fixtures(handles_sae=None):
     out = []
-    for p in sorted(glob.glob(os.path.join(HERE, "fixtures", "*.json"))):
+    for p in fixture_files():
         with open(p) as fh:
             f = json.load(fh)
         if handles_sae is None or f["handles_sae"] == handles_sae:

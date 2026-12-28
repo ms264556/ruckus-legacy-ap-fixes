@@ -449,7 +449,8 @@ It has no `nf_register_hooks`, which is a weak import, so `mesh-gari` does not s
 match this driver too (file 0x23b50 and 0x23dc4), so loading the module applies that fix with or without `sae=1`;
 that fix has not been looked at on 9.12.3.
 
-**Tests.** `fixtures/zd-9.12.3.0.166-mips-zf7762.json` runs in the three emulation tests. `test_sae_module.py`
+**Tests.** A fixture cut from that driver with `extract.py` runs in the three emulation tests (kept out of the repository: it is
+the vendor's code; without fixtures those tests are skipped). `test_sae_module.py`
 compiles the module's own `sae_apply()` and `sae_revert()` for the host and runs them over made-up images, and over
 the vendor drivers named in `SAE_DRIVERS`: seven words written on 9.12.3 and on the three 10.1.2 builds with the
 driver otherwise unchanged, stock again byte for byte after the revert, nothing written on 10.3.1, 10.5.1 and the

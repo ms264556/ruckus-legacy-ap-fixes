@@ -11,7 +11,6 @@ rodata chunks are exercised (the 10.1.2 MIPS scorpion / wasp / 11ac-wasp, and
     python3 test_sae_rsn.py            run the tests
     python3 test_sae_rsn.py --table    print the AKM selector each build emits
 """
-import glob
 import json
 import os
 import struct
@@ -32,6 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 #   AKM suite 00-0F-AC:06 is repointed to 00-0F-AC:08, so a client's SAE suite
 #   maps to the same internal key-mgmt index (bit 0x100) the controller allows.
 import rules
+from fixtures_dir import fixture_files
 
 # the words and the parse-site signature, as src/mips/wlanpatch.c has them
 (_, _RO_STOCK, _RO_PATCHED), = rules.RODATA.edits
@@ -48,7 +48,7 @@ def parse_rule(fx):
 
 def fixtures():
     out = []
-    for p in sorted(glob.glob(os.path.join(HERE, "fixtures", "*.json"))):
+    for p in fixture_files():
         with open(p) as fh:
             f = json.load(fh)
         if any(c["what"] in ("ieee80211_setup_rsn_ie", "ieee80211_add_wpa") for c in f["chunks"]):

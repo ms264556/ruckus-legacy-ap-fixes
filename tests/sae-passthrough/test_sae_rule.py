@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Models the MIPS module's sae-passthrough rule engine (src/mips/wlanpatch.c:
-sae_apply) over the committed driver-byte fixtures, and checks the two
+sae_apply) over the driver-byte fixtures, and checks the two
 properties that cannot be seen from the per-stage emulation:
 
   * all-or-nothing: on a matching 10.1.2 or 9.12.3 build every one of the seven edits is
@@ -13,7 +13,6 @@ properties that cannot be seen from the per-stage emulation:
 
 The signatures and edits mirror the C exactly.
 """
-import glob
 import json
 import os
 import struct
@@ -21,6 +20,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+from fixtures_dir import fixture_files
 import rules                                              # as src/mips/wlanpatch.c has them
 
 RODATA_SIG = rules.RODATA.sig
@@ -60,7 +60,7 @@ def sae_apply(fx):
 
 def fixtures():
     out = []
-    for p in sorted(glob.glob(os.path.join(HERE, "fixtures", "*.json"))):
+    for p in fixture_files():
         with open(p) as fh:
             out.append(json.load(fh))
     return out

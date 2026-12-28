@@ -6,6 +6,9 @@
 # Usage: tests/sae-passthrough/run.sh [--table]
 # SAE_DRIVERS=a/wlan.ko:b/wlan.ko runs the module's own apply and revert over
 # vendor drivers as well (test_sae_module.py; needs a host C compiler).
+# The vendor code itself is not in the repository: SAE_FIXTURES names the folder
+# with what extract.py cut from the drivers (default: fixtures/ beside this file).
+# Without it the tests that need it are skipped.
 # Needs python3 with the unicorn module (apt: python3-unicorn, or pip: unicorn).
 # Without it a virtual environment is made for this run and unicorn installed in it.
 set -eu
