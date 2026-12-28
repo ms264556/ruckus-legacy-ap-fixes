@@ -151,7 +151,8 @@ other machine code from the same source, so a local build does not count.
 2. Download that run's files, put them on the APs and run the cases there. Read
    the hash on the AP.
 3. Enter each hash in `tested.sha256` with the APs it ran on. A file that ran on
-   no AP gets `not-run` and the reason.
+   no AP gets `not-run` and the reason, or `not-run:<sha256>` when it has not
+   changed since a release.
 4. Write `docs/release-notes.md`, push, and tag when the workflow is green. The
    workflow makes the release only if every hash agrees
    (`scripts/check-tested.sh --release`).

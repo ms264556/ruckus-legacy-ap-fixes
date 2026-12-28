@@ -5,6 +5,7 @@
 # tested.sha256 lists every file of a release that runs on an AP, by the SHA-256
 # of the file GitHub Actions built, with the APs it ran on. A line that starts
 # with "not-run" instead of a hash names a file that ran on no AP, and why.
+# "not-run:<hash>" does so for these bytes only: once the file changes, it fails.
 #
 # A different compiler gives different machine code from the same source, so a
 # local build proves nothing about the released file: download the workflow's
@@ -28,9 +29,9 @@ check() {   # name path
     line=$(grep -E "^[^ #]+ +$1( |\$)" "$LIST" || true)
     want=${line%% *}
     if [ -z "$line" ]; then echo "NOT LISTED  $1  $have"; bad=1
-    elif [ "$want" = not-run ]; then echo "not run     $line" | sed 's/  *not-run  */     /'
+    elif [ "$want" = not-run ] || [ "$want" = "not-run:$have" ]; then echo "not run     ${line#* }"
     elif [ "$want" = "$have" ]; then echo "tested      $1"
-    else echo "NOT TESTED  $1  built $have, tested $want"; bad=1; fi
+    else echo "NOT TESTED  $1  built $have, listed $want"; bad=1; fi
 }
 
 for f in "$DIST"/*/hook.sh; do [ -f "$f" ] && check hook.sh "$f"; done
