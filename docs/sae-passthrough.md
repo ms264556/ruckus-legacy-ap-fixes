@@ -36,7 +36,7 @@ Stages b–e are the rest. "driver" = `wlan.ko`, which `wlanpatch` can edit;
 | **ZD 10.1.2 MIPS scorpion** | dropped [F]; **5 edits** [F][E] | driver builds it; emits `:6` for keymgt bit 0x100; **1 rodata edit** [F] | `parse_rsn` rejects `:8`; **1 edit** [F] | present since 9.9.1; setparam 0xb3 + IGTK setkey work, not AKM-conditional [F] | apmgr does **no** AKM validation (log-only string) [F] | **patchable, 7 small edits** |
 | **ZD 10.1.2 MIPS wasp (11n)** | dropped [F]; **5 edits** [F][E] | as scorpion [I] | as scorpion [I] | as scorpion [I] | as scorpion [F] | **patchable, ~7 edits** |
 | **ZD 10.1.2 MIPS 11ac-wasp (H500)** | dropped [F]; **5 edits** [F][E] | as scorpion [I] | as scorpion [I] | as scorpion [I] | as scorpion [F] | **patchable, ~7 edits** |
-| **ZD 9.12.3 MIPS (zf7762 image)** | dropped [F]; **5 edits** [F][E] | `ieee80211_add_wpa`; **1 rodata edit** [F][E] | `parse_rsn` rejects `:8`; **1 edit** [F][E] | not AKM-conditional [F] | apmgr passes it [F] | **patchable, 7 edits** (section 9); not run on a device |
+| **ZD 9.12.3 MIPS (zf7762 image)** | dropped [F]; **5 edits** [F][E] | `ieee80211_add_wpa`; **1 rodata edit** [F][E] | `parse_rsn` rejects `:8`; **1 edit** [F][E] | not AKM-conditional [F] | apmgr passes it [F] | **patchable, 7 edits** (section 9); runs on a ZF7962 |
 | **ZD 10.1.2 PPC (ZF7782/7982/R700)** | dropped [F]; **3 edits** [F] | no `:8` in `setup_rsn_ie` rodata [F]; rodata edit [I] | no `:8` in `parse_rsn` [F]; edit [I] | present [I] | as scorpion [I] | **patchable, ~5 edits** [O emul] |
 | **ZD 10.1.2 ARM qca (Wave 2, R710/R610)** | dropped [F]; **3 edits** [F] | `setup_rsn_ie`/`parse_rsn` SAE path not located [O] | not located [O] | present [I] | apmgr does no AKM validation [I] | **stage a patchable (3 edits); b/c open** |
 | **ZD 10.1.2 ARM dakota (R510/H510)** | dropped [F]; **3 edits** [F] | not located [O] | not located [O] | present [I] | [I] | **stage a patchable (3 edits); b/c open** |
@@ -406,7 +406,7 @@ register, emulation only).
 
 The module name is `wlanpatch` whichever build it is, so only one can be loaded: unload the one in place first.
 
-## 9. ZoneDirector 9.12.3.0.166 (zf7762 image): emulated, not run on a device
+## 9. ZoneDirector 9.12.3.0.166 (zf7762 image): WPA3 clients join on a ZF7962
 
 The `wlan.ko` and `apmgr` of the 9.12.3 `zf7762` image are the files of its `zf7363` and `zf7343` images
 (SHA-256 `ad4392d0ab5b`; R600's is another file, where nothing is written). That ZoneDirector's firmware list has no
@@ -455,8 +455,27 @@ the vendor drivers named in `SAE_DRIVERS`: seven words written on 9.12.3 and on 
 driver otherwise unchanged, stock again byte for byte after the revert, nothing written on 10.3.1, 10.5.1 and the
 9.12.3 R600.
 
-Not covered: a device run; a `.ko` built with the MIPS compiler; the transmit path of the controller's SAE replies;
-what the driver does with the frame after the hand-up call.
+**Device run, 2026-12-28: ZF7962, 9.12.3.0.166.** The module was built with the MIPS compiler (md5 e47fdc46888d) and
+loaded by hand from tmpfs with `sae=1`, after `rmmod` of the published one. It ran for 2 h 29 min.
+
+| step | result | what was seen |
+|---|---|---|
+| load | pass | `sae matched=3 written=7 already=0 failed=0`, the other rules `matched=2 written=3`; free memory the same before and after |
+| ten minutes with the existing WPA2 and open networks | pass | no oops, networks up |
+| controller adds the WPA3 networks | pass | on the air on both bands |
+| WPA3 client, Windows 11, 5 GHz | pass | joined in 2.7 s, ping 14/14; again later in 4.1 s |
+| the same, 2.4 GHz | pass | joined in 5.5 s, ping 9/12 |
+| WPA3 client, wpa_supplicant 2.10, 5 GHz | pass | SAE group 19, frame protection on, BIP; without a word gone for 30 s, then joined again after a new SAE |
+| WPA2 and open on the patched AP, both bands | pass | joined in 1.5 to 7.8 s |
+| WPA2 client that offers frame protection | pass | the WPA2 network does not offer it; joined without |
+| free memory | pass | 11.4 MB of 61 MB at the lowest reading, with clients |
+| `rmmod` | pass | rc 0, no oops |
+| restart | pass | the published module loads, the controller leaves the WPA3 networks out |
+
+A client that returns with its kept key (no new SAE) failed until the controller named the key in message 1. That was the
+controller's fault, the same on an H510 with 10.5.1, not the module's.
+
+Not looked at: roaming between two patched APs; a run longer than 2.5 hours; other 9.12.3 models.
 
 One thing the stricter tests showed about 10.1.2's write order: with four of its five words in place a dropped
 Authentication frame leaves the `vap+0x1cc` counter at 2 instead of one higher. The frame is still dropped.
