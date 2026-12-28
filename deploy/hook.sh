@@ -86,13 +86,32 @@ if [ -z "$FIRMWARE" ]; then
 fi
 read -r running _ < "$VERSION"
 [ -n "$running" ] || running=unknown
-case ",$FIRMWARE," in
-*",$running,"*) ;;
-*)
+# An entry is one version, or a.b.c.d.* for every build of that release; anything else matches nothing.
+named() (
+    set -f
+    IFS=,
+    for entry in $FIRMWARE; do
+        [ "$entry" = "$running" ] && exit 0
+        release=${entry%.\*}
+        [ "$release" != "$entry" ] || continue
+        case "$release" in
+        *[!0-9.]* | .* | *. | *..* | *.*.*.*.*) continue ;;
+        *.*.*.*) ;;
+        *) continue ;;
+        esac
+        build=${running#"$release".}
+        [ "$build" != "$running" ] || continue
+        case "$build" in
+        "" | *[!0-9]*) ;;
+        *) exit 0 ;;
+        esac
+    done
+    exit 1
+)
+if ! named; then
     log "=== $(date) firmware $running is not one of $FIRMWARE; leaving stock"
     done_ok
-    ;;
-esac
+fi
 
 if [ ! -f "$MODPATH" ]; then
     log "=== $(date) $MODPATH missing; leaving stock"
@@ -166,8 +185,9 @@ if [ ! -e "$COUNTED" ] && [ "$tries" -gt 0 ]; then
         reason=$restart
         case "$restart" in
         # The controller's gateway watch orders its restart at the CLI and adds a line of its own.
-        # A new configuration can restart the AP too ("WLAN migration", R510 on 5.2.2 after its conversion).
-        *"user requests reboot"* | *" rmc-gateway AP lost Gateway "* | *"reboot due to WLAN migration"* | *"ser push reset button"* | *"ser push Reset button"*) why="ordered restart" ;;
+        # A new configuration can restart the AP too ("WLAN migration", R510 on 5.2.2; "country code change", R700 on
+        # 3.6.2), and so does setting it back for another controller ("init cubic", on 3.6.2 "init wsgclient").
+        *"user requests reboot"* | *" rmc-gateway AP lost Gateway "* | *"reboot due to WLAN migration"* | *"reboot due to country code change"* | *"user requests init cubic"* | *"user requests init wsgclient"* | *"ser push reset button"* | *"ser push Reset button"*) why="ordered restart" ;;
         esac
     fi
     if [ -n "$why" ]; then

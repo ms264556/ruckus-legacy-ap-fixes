@@ -39,6 +39,20 @@ run "the second of two versions"             "9.8.3.0.58,9.12.3.0.166" "9.12.3.0
 " yes
 run "neither of two versions"                "9.8.3.0.58,9.12.3.0.166" "10.1.2.0.318 based on" no
 run "no version on the AP"                   9.12.3.0.166 - no
+run "any build of the release"               "5.2.2.0.*" "5.2.2.0.2132 based on" yes
+run "a build of another release"             "5.2.2.0.*" "3.6.2.0.795 based on" no
+run "a release that starts the same"         "5.2.2.0.*" "5.2.2.01.2132" no
+run "a release among versions"               "9.8.3.0.58,5.2.2.0.*,2.6.0.0.388" "5.2.2.0.2122" yes
+run "a version beside a release"             "5.2.2.0.*,2.6.0.0.388" "2.6.0.0.388" yes
+run "a version beside a release, other build" "5.2.2.0.*,2.6.0.0.388" "2.6.0.0.370" no
+run "too short for a release"                "5.2.2.*" "5.2.2.0.2132" no
+run "everything"                             "*" "5.2.2.0.2132" no
+run "five numbers and a star"                "5.2.2.0.2132.*" "5.2.2.0.2132" no
+run "a star without its dot"                 "5.2.2.0*" "5.2.2.0.2132" no
+run "part of a build"                        "5.2.2.0.21*" "5.2.2.0.2132" no
+run "another pattern after the release"      "'5.2.2.0.[0-9]*'" "5.2.2.0.2132" no
+run "a question mark"                        "'5.2.?.0.*'" "5.2.2.0.2132" no
+run "a release, no version on the AP"        "5.2.2.0.*" - no
 run "a manifest without a version"           -            "9.8.3.0.58
 " no
 run "a manifest with an empty version"       ""           "9.8.3.0.58
@@ -89,6 +103,9 @@ start cut "user reboot" 32;          is "the controller's gateway watch does not
 start cut "user reboot" 33;          is "a crash after it does"                    yes 2
 start cut "user reboot" 34 "$CLI";   is "an ordered restart after that does not"   yes 2
 start cut "application reboot" 35 "application, cubic, reboot due to WLAN migration"; is "nor does one for a new configuration" yes 2
+start cut "application reboot" 36 "application, wsgclient, reboot due to country code change"; is "nor one for a new country code" yes 2
+start cut "user reboot" 37 "rkscli -c set scg init user requests init cubic via CLI command"; is "nor the one that sets it back" yes 2
+start cut "user reboot" 38 "user requests init wsgclient via CLI command"; is "nor that of 3.6.2" yes 2
 fresh
 start cut "unknown" 5
 start cut "unknown" 1;               is "a power cut does not count"               yes 1

@@ -93,7 +93,8 @@ order do not count, and neither do power cuts, except on PowerPC.
 `FIRMWARE=` in `manifest.env` limits the module to the firmware versions you
 name there, separated by commas, for example `FIRMWARE=9.12.3.0.166`. On any
 other version the script leaves the stock driver as it is, so a firmware
-upgrade cannot start with a module that was never tried on it. Empty, as in the
+upgrade cannot start with a module that was never tried on it. `5.2.2.0.*`
+names every build of a release and needs all four numbers. Empty, as in the
 release, means none.
 
 To remove the fixes, delete the start script and `/writable/ruckus-ap-fixes`,
