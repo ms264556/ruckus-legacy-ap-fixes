@@ -35,6 +35,7 @@ PATCHABLE = {                     # SHA-256 (12) -> build
     "4c95ef6aa751": "10.1.2 scorpion",
     "d8595bbcaec7": "10.1.2 wasp",
     "f42c30b57683": "10.1.2 11ac-wasp",
+    "e35e8b07085a": "10.1.1 R600",  # the same code as 10.1.2, tried on no AP; the hook sets sae=1 for 9.12.3 only
     "ad4392d0ab5b": "9.12.3 zf7762",
 }
 INERT = {
@@ -49,7 +50,6 @@ INERT = {
     "372379353121": "9.10.2 R600",
     "c993b4e76eb8": "9.13.3 R600",
     "07cfa6138b18": "10.0.1 R600",
-    "e35e8b07085a": "10.1.1 R600",
     "811c446ce257": "10.2.1 R600",
     "26547e455eda": "10.3.0 R600",
     "aaa5abf73a53": "10.4.0 R600",
