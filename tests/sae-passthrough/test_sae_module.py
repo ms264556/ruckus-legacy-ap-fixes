@@ -290,6 +290,20 @@ class SaeModule(unittest.TestCase):
             sites.append(bytes(site))
         return sites, words
 
+    def test_the_record_of_written_words_holds_every_rule_of_a_module(self):
+        """One word more than MP_WRITES would make every load fail."""
+        with open(os.path.join(COMMON, "patch_engine.h")) as fh:
+            room = int(re.search(r"#define MP_WRITES (\d+)", fh.read()).group(1))
+        for arch, rules_of in (("mips", 4), ("ppc", 2), ("arm", 2)):
+            text = re.sub(r"/\*.*?\*/", "", source(arch), flags=re.S)
+            table = re.search(r"static const struct rule rules\[\] = \{(.*?)\n\};", text, re.S).group(1)
+            entries = re.findall(r"(\w+),\s*(\d+)\s*\}", table)
+            self.assertEqual((len(entries), table.count('"') // 2), (rules_of, rules_of), arch)
+            for edit, n in entries:
+                body = re.search(r"static const struct edit %s\[\] = \{(.*?)\n\};" % edit, text, re.S).group(1)
+                self.assertEqual(body.count("{"), int(n), "%s %s" % (arch, edit))
+            self.assertLessEqual(sum(int(n) for _, n in entries), room, arch)
+
     def test_a_load_that_fails_leaves_every_word_as_it_was(self):
         """The kernel calls no cleanup for a module whose init failed."""
         for arch, count in (("mips", 4), ("ppc", 3), ("arm", 1)):
