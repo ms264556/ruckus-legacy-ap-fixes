@@ -15,5 +15,5 @@ afterwards; nothing is installed.
 | `iperf3-arm` | ARMv7 little-endian | R560 (7.2, 32-bit userland); 3.6 to 6.1 ARM APs not yet tried |
 
 The first PowerPC build used `lwsync` and died with "Illegal instruction" on the
-R700's 4xx core; the 440 model alone still emits `isel`, which the core lacks
-too.
+R700's e500v2 core (P1020/P1024), which lacks it. The 440 model alone still emits
+`isel`; the build leaves that out too.
