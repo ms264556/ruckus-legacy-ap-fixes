@@ -18,6 +18,8 @@ if [ $# -eq 0 ]; then
     trap 'rm -rf "$BUILD"' EXIT
     ${CC:-cc} -std=gnu99 -Os -Wall -Wextra -Werror -I"$SRC" -o "$BUILD/rmc-guest-host" \
         "$HERE/main.c" "$HERE/sha256.c" "$SRC/rmc-guest.c" "$SRC/rmc-guestd.c" "$SRC/rmc-portal.c" "$HERE/station.c"
+    ${CC:-cc} -std=gnu99 -Os -Wall -Wextra -Werror -I"$SRC" -o "$BUILD/lists" "$HERE/lists.c" "$SRC/rmc-station.c"
+    "$BUILD/lists"
     RMC_TEST_STATIONS=1; export RMC_TEST_STATIONS
     set -- "$BUILD/rmc-guest-host"
 fi

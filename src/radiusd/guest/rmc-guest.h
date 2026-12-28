@@ -94,12 +94,14 @@ struct gp_station {
     int signed_in;
     int layout;                    /* of its record (rmc-station.c) */
     uint8_t bssid[6];              /* of the network it is on */
-    int ipv6;                      /* the access list for its IPv6 once signed in, 0 for no IPv6; set by the caller */
+    int list;                      /* the network's access list for it once signed in, 0 for no IPv6; set by the caller */
 };
 int gp_station_by_address(struct in_addr address, struct gp_station *st);
 int gp_station_by_mac(const uint8_t mac[6], struct gp_station *st);
 /* Signs a station in or out; 0 once its record says so. */
 int gp_station_sign(struct gp_station *st, int signed_in);
+#define GP_STATION_LISTS 8
+uint32_t gp_station_lists(uint32_t family, int own, uint32_t lists[GP_STATION_LISTS]);
 
 /* Finds a pass by its id; NULL when the list has none. */
 struct gp_pass *gp_find_pass(struct gp_ctx *g, const char *uuid);
