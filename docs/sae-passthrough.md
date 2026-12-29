@@ -400,6 +400,15 @@ tmpfs after `rmmod` of the module the AP loads at boot (an older `wlanpatch`, ma
 | `rmmod` | pass | rc 0, no oops, BSSs up; a WPA3 attempt then fails and the WPA3 VAP counts 10 unsupported-algorithm frames: the stock words are back without a reboot |
 | reboot | pass | the AP loads what it loaded before, joins, the controller reads Stock |
 
+**From the boot hook, 2026-12-29.** With this release and driver in the `SAE` list of `manifest.env`, `hook.sh` loaded the module
+with `sae=1` at the AP's start and the WPA3 WLAN came up on both radios by itself. Clients with an AIC8800D80 (5 GHz) and an
+AIC8800DC (2.4 GHz) joined with SAE and management frame protection; a wrong password was refused.
+
+**WPA2 and WPA3 on one BSS, 2026-12-29.** The driver takes both key management bits at once: a VAP with `keymgtalgs` 260
+(4, PSK, and 0x100, which the patch advertises as SAE) and `rsncaps` 128 advertises `PSK SAE` and `MFP-capable`. `apmgr`
+sets the one or the other, so the controller sets both with `iwpriv` once the VAP is up. SAE, WPA2 and WPA2 with management
+frame protection joined on both bands, an SAE and a WPA2 client at the same time.
+
 Not looked at on the device: the beacon of the WPA3 VAP after `rmmod` (the neighbour AP's scan table was empty at
 that moment); a WPA3 client other than this Windows one; the scorpion and 11ac-wasp builds (same rule, other `ni`
 register, emulation only).
