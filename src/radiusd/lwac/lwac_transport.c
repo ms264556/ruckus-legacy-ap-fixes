@@ -183,7 +183,7 @@ static int open_ppp(struct lwac_ppp_ctx *p, const char *local_ip, const char *pe
     load_ppp_modules();
     memset(p, 0, sizeof(*p));
     p->rx_in = 1; /* Linux ppp_async may omit leading 0x7e on the first frame */
-    p->pty_m = p->pty_s = p->chan_fd = p->unit_fd = -1;
+    p->pty_m = p->pty_s = p->chan_fd = p->unit_fd = p->raw_fd = -1;
     for (i = 0; i < 8; i++) {
         snprintf(pty_path, sizeof(pty_path), "/dev/ptyp%d", i);
         snprintf(tty_path, sizeof(tty_path), "/dev/ttyp%d", i);
@@ -243,12 +243,47 @@ fail:
     return -1;
 }
 
+#if defined(__powerpc__) || defined(__PPC__)
+#define LWAC_DELIVER_RAW 1
+#else
+#define LWAC_DELIVER_RAW 0
+#endif
+
+/*
+ * On the PowerPC APs (R700, 10.3.1.0.45, 2026-12-31) a packet that comes in on ppp0 stops the kernel: rks_acl looks up the MAC address
+ * it came from (rks_acl_filter_in, rudb_find), and it has none. Sent to the AP's own address on a raw socket it comes in on lo, with
+ * a MAC header. What the AP sends still comes over ppp0.
+ */
+static int raw_send_ip(struct lwac_ppp_ctx *p, const uint8_t *ip, size_t iplen)
+{
+    struct sockaddr_in a;
+    int one = 1;
+    if (iplen < 20)
+        return -1;
+    if (p->raw_fd < 0) {
+        p->raw_fd = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
+        if (p->raw_fd < 0 || setsockopt(p->raw_fd, IPPROTO_IP, IP_HDRINCL, &one, sizeof(one)) < 0) {
+            lwac_log(1, "raw socket failed: %s", strerror(errno));
+            if (p->raw_fd >= 0)
+                close(p->raw_fd);
+            p->raw_fd = -1;
+            return -1;
+        }
+    }
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    memcpy(&a.sin_addr, ip + 16, 4);
+    return sendto(p->raw_fd, ip, iplen, 0, (struct sockaddr *)&a, sizeof(a)) == (ssize_t)iplen ? 0 : -1;
+}
+
 static int ppp_send_ip(struct lwac_ppp_ctx *p, const uint8_t *ip, size_t iplen)
 {
     static uint8_t frame[4096], wire[9000];
     size_t i, pos = 0;
     ssize_t off = 0;
     uint16_t fcs;
+    if (LWAC_DELIVER_RAW)
+        return raw_send_ip(p, ip, iplen);
     if (iplen + 4 > sizeof(frame))
         return -1;
     frame[0] = 0x00;
@@ -311,7 +346,7 @@ int lwac_transport_open(struct lwac_transport *t, enum lwac_mode mode,
     memset(t, 0, sizeof(*t));
     t->mode = mode;
     t->fd_ctrl = t->fd_data = -1;
-    t->ppp.pty_m = t->ppp.pty_s = t->ppp.chan_fd = t->ppp.unit_fd = -1;
+    t->ppp.pty_m = t->ppp.pty_s = t->ppp.chan_fd = t->ppp.unit_fd = t->ppp.raw_fd = -1;
     if (inet_pton(AF_INET, local_ip, &t->local_ip_n) != 1 ||
         inet_pton(AF_INET, peer_ip, &t->peer_ip_n) != 1)
         return -1;
@@ -337,6 +372,7 @@ void lwac_transport_close(struct lwac_transport *t)
     if (t->fd_ctrl >= 0) { close(t->fd_ctrl); t->fd_ctrl = -1; }
     if (t->fd_data >= 0) { close(t->fd_data); t->fd_data = -1; }
     if (t->ppp.unit_fd >= 0) { close(t->ppp.unit_fd); t->ppp.unit_fd = -1; }
+    if (t->ppp.raw_fd >= 0) { close(t->ppp.raw_fd); t->ppp.raw_fd = -1; }
     if (t->ppp.chan_fd >= 0) { close(t->ppp.chan_fd); t->ppp.chan_fd = -1; }
     if (t->ppp.pty_s >= 0) { close(t->ppp.pty_s); t->ppp.pty_s = -1; }
     if (t->ppp.pty_m >= 0) { close(t->ppp.pty_m); t->ppp.pty_m = -1; }

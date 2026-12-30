@@ -27,7 +27,7 @@ static void on_hup(int s) { (void)s; g_reload = 1; }
 static void load_auth_and_sync_keys(struct lwac_app *app)
 {
     int i;
-    lwac_auth_load(&app->auth, app->auth_path);
+    lwac_sta_reload_auth(app);
     for (i = 0; i < LWAC_MAX_WLANS; i++) {
         struct lwac_wlan_blob *wb = &app->cache.wlans[i];
         struct lwac_wlan_auth *w;
@@ -139,6 +139,8 @@ int rmc_lwac_main(int argc, char *argv[])
     app.peer_ip = LWAC_DEF_PEER_IP;
     app.cache_path = LWAC_DEF_CACHE_PATH;
     app.auth_path = LWAC_DEF_AUTH_PATH;
+    app.replay_path = LWAC_DEF_REPLAY_PATH;
+    app.script_path = LWAC_DEF_SCRIPT_PATH;
     app.offline_grace_ms = 5000;
     app.log_level = 2;
     app.nb.fd_ctrl = app.nb.fd_data = -1;
@@ -185,8 +187,8 @@ int rmc_lwac_main(int argc, char *argv[])
     write_pidfile(pidfile);
 
     while (!g_stop) {
-        struct pollfd fds[4];
-        int nfds = 0, idx_sb0 = -1, idx_sb1 = -1, idx_nb0 = -1, idx_nb1 = -1, r;
+        struct pollfd fds[5];
+        int nfds = 0, idx_rad = -1, idx_sb0 = -1, idx_sb1 = -1, idx_nb0 = -1, idx_nb1 = -1, r;
         int fd;
         fd = lwac_transport_fd(&app.tr, 0);
         if (fd >= 0) { idx_sb0 = nfds; fds[nfds].fd = fd; fds[nfds].events = POLLIN; nfds++; }
@@ -195,6 +197,8 @@ int rmc_lwac_main(int argc, char *argv[])
         if (app.nb.fd_ctrl >= 0) { idx_nb0 = nfds; fds[nfds].fd = app.nb.fd_ctrl; fds[nfds].events = POLLIN; nfds++; }
         if (app.nb.fd_data >= 0) { idx_nb1 = nfds; fds[nfds].fd = app.nb.fd_data; fds[nfds].events = POLLIN; nfds++; }
 
+        if (app.radius_fd > 0) { idx_rad = nfds; fds[nfds].fd = app.radius_fd; fds[nfds].events = POLLIN; nfds++; }
+
         r = poll(fds, (nfds_t)nfds, 250);
         if (g_reload) {
             g_reload = 0;
@@ -202,6 +206,8 @@ int rmc_lwac_main(int argc, char *argv[])
             lwac_log(2, "reloaded auth config %s", app.auth_path);
         }
         if (r > 0) {
+            if (idx_rad >= 0 && fds[idx_rad].revents)
+                lwac_eap_read(&app);
             if (idx_sb0 >= 0 && (fds[idx_sb0].revents & POLLIN))
                 lwac_transport_read(&app.tr, 0, on_sb_rx, &app);
             if (idx_sb1 >= 0 && (fds[idx_sb1].revents & POLLIN))
@@ -217,7 +223,9 @@ int rmc_lwac_main(int argc, char *argv[])
         }
         {
             int64_t now = lwac_mono_ms();
+            lwac_replay_tick(&app, now);
             lwac_nb_tick(&app, now);
+            lwac_store_tick(&app, now);
             lwac_sta_tick(&app, now);
         }
     }

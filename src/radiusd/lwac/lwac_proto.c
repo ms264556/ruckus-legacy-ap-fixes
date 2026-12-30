@@ -296,6 +296,10 @@ void lwac_sb_replay_offline_config(struct lwac_app *app)
     sb->state = LWAC_ST_RUN;
     sb->out_seq = 0;
     sb->offline_replayed = 1;
+    if (lwac_replay_start(app) == 0) {
+        lwac_log(2, "southbound RUN (offline, with the controller's messages of a join)");
+        return;
+    }
     /* Replay cached 0x25 WLAN Configure Requests (+ Update WLAN for GTK/IGTK on ZD 10.1.2/9.x) */
     for (i = 0; i < LWAC_MAX_WLANS; i++) {
         struct lwac_wlan_blob *wb = &app->cache.wlans[i];
@@ -331,6 +335,10 @@ void lwac_sb_replay_offline_config(struct lwac_app *app)
             }
         }
     }
+    for (i = 0; i < LWAC_MAX_WLANS; i++)
+        if (app->cache.vkeys[i].used)
+            lwac_sb_send_encrypted(app, app->cache.vkeys[i].msg_type, sb->out_seq++,
+                                   app->cache.vkeys[i].data, app->cache.vkeys[i].len);
     lwac_log(2, "southbound RUN (replayed cached 0x0b + WLANs offline)");
 }
 
@@ -363,6 +371,8 @@ static void on_disc_req(struct lwac_app *app, const uint8_t *dg, size_t len, uin
         /* Match RuckusMiniController's default AC MAC so apmgr's last-ZD preference tie-breaks to lwac */
         sb->ac_mac[0] = 0x02; sb->ac_mac[1] = 0x52; sb->ac_mac[2] = 0x4d;
         sb->ac_mac[3] = 0x43; sb->ac_mac[4] = 0x00; sb->ac_mac[5] = 0x01;
+        if (app->auth.has_ac_mac)
+            memcpy(sb->ac_mac, app->auth.ac_mac, 6);
     }
     if (lwac_auto_psk_generate(sb->auto_psk, sb->sec_info) != 0)
         return;
@@ -479,6 +489,7 @@ static void on_join_ack(struct lwac_app *app, const uint8_t *dg, size_t len, uin
     sb->sid_u32 = sid;
     sb->keys = keys;
     sb->keyed = 1;
+    app->pending_cfg_resp = 0;
     sb->state = LWAC_ST_CONFIG;
     sb->offline_replayed = 0;
     sb->applied_cfg_valid = 0;
@@ -547,9 +558,11 @@ void lwac_sb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
                 memcpy(sb->cfg_req, full, full_len);
                 sb->cfg_req_len = full_len;
             }
+            /* The AP repeats it every 4 s: the wait for the controller counts from the first */
+            if (!app->pending_cfg_resp)
+                app->sb_cfg_req_at_ms = lwac_mono_ms();
             app->pending_cfg_resp = 1;
             app->pending_cfg_seq = seq;
-            app->sb_cfg_req_at_ms = lwac_mono_ms();
             if (app->nb.online || (app->nb.keyed && app->nb.state == LWAC_ST_CONFIG)) {
                 lwac_nb_send_encrypted(app, LWAPP_MSG_CFG_REQ, app->nb.seq++, full, full_len);
             } else if (!app->nb.enabled) {
@@ -566,18 +579,20 @@ void lwac_sb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
                 sb->chg_st_req_len = full_len;
             }
             lwac_sb_send_encrypted(app, LWAPP_MSG_CHG_ST_RSP, seq, NULL, 0);
-            if (app->nb.online)
-                lwac_nb_send_encrypted(app, msg_type, app->nb.seq++, full, full_len);
+            lwac_store_change_state(app);
         } else if (msg_type == LWAPP_MSG_WTP_EVT_REQ) {
             /* Real ZD 10.5.1 sends no 0x0f WTP Event Response */
-            if (app->nb.online)
-                lwac_nb_send_encrypted(app, msg_type, app->nb.seq++, full, full_len);
+            lwac_store_report(app, msg_type, full, full_len, lwac_mono_ms());
         } else if (msg_type == LWAPP_MSG_CFG_UPD_RSP ||
                    msg_type == LWAPP_MSG_WLAN_RSP ||
                    msg_type == LWAPP_MSG_MOB_RSP ||
                    msg_type == LWAPP_MSG_CLI_LIM_RSP ||
                    msg_type == LWAPP_MSG_IMG_RSP ||
                    msg_type == LWAPP_MSG_RESET_RSP) {
+            if (lwac_replay_answer(app, msg_type, seq)) {
+                free(full);
+                return;
+            }
             if (msg_type == LWAPP_MSG_WLAN_RSP && sb->pend_wlan_valid && sb->pend_wlan_seq == seq) {
                 size_t rp = 0;
                 uint32_t rc_val = 0;
@@ -598,8 +613,9 @@ void lwac_sb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
             /* Preserve exact seq so upstream LwappAccessController correlates request/response */
             if (app->nb.online)
                 lwac_nb_send_encrypted(app, msg_type, seq, full, full_len);
-        } else if (msg_type == LWAPP_MSG_REMOTE_IPC ||
-                   msg_type == LWAPP_MSG_IMG_REQ) {
+        } else if (msg_type == LWAPP_MSG_REMOTE_IPC) {
+            lwac_store_report(app, msg_type, full, full_len, lwac_mono_ms());
+        } else if (msg_type == LWAPP_MSG_IMG_REQ) {
             if (app->nb.online)
                 lwac_nb_send_encrypted(app, msg_type, app->nb.seq++, full, full_len);
         }

@@ -49,6 +49,7 @@ are made to be copied and started by a controller, and each has its own page:
 | [`rmc-urlfilter-<arch>`](docs/url-filter.md) | answers the firmware's web filter where the category agent is missing |
 | [`rmc-dpi-shim-<arch>.so`](docs/url-filter.md#the-dpi-shim) | lets the 3.6 web filter run on APs with little memory |
 | [`rmc-radiusd-<arch>`](docs/radius-server.md) | checks enterprise Wi-Fi sign-ins on the AP, so they work without the controller |
+| [`rmc-radiusd-<arch>`](docs/offline-sign-in.md), as `lwac` | keeps the Wi-Fi of an AP on ZoneDirector or Unleashed firmware working without the controller |
 | [`rmc-radiusd-<arch>`](docs/guest-passes.md), as `guestd` or `portal` | checks guest passes on the AP while the controller is unreachable |
 
 ## Install the fixes

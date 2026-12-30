@@ -26,6 +26,7 @@ TLS 1.3 and ChaCha20/Poly1305 are left out (PEAP and TTLS run TLS 1.2 with AES),
 flash and unpack it with `gunzip` or zlib's `minigzip`.
 
 The same binary also checks guest passes: see [guest-passes.md](guest-passes.md).
+It also signs clients in while the controller is away: see [offline-sign-in.md](offline-sign-in.md).
 
 ## Source and licence
 

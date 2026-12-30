@@ -205,6 +205,8 @@ static void handle_nb_wlan_req(struct lwac_app *app, uint8_t seq, const uint8_t 
     uint8_t radio = 0;
     uint16_t wid = 0;
     int kind = 0, changed = 1, gtk_only = 0;
+    if (lwac_cache_note_vlan_keys(&app->cache, LWAPP_MSG_WLAN_REQ, full, full_len))
+        lwac_cache_save(&app->cache, app->cache_path);
     if (extract_wlan_id_from_0x25(full, full_len, &radio, &wid, &kind) == 0) {
         if (kind == 1) { /* Delete WLAN */
             lwac_cache_remove_wlan(&app->cache, radio, wid);
@@ -406,6 +408,7 @@ void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
             nb->missed_echo = 0;
             nb->backoff_ms = 2000;
             nb->last_echo_sent_ms = lwac_mono_ms();
+            lwac_store_begin(app);
             lwac_log(2, "northbound RUN (cfg=%zuB changed=%d)", full_len, changed);
 
             if (app->pending_cfg_resp) {
@@ -423,25 +426,29 @@ void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
                 app->sb.applied_cfg_valid = 1;
             } else {
                 lwac_log(2, "upstream cfg unchanged; zero-drop reconnect");
-                if (app->sb.chg_st_req_len > 0) {
-                    lwac_nb_send_encrypted(app, LWAPP_MSG_CHG_ST_REQ, nb->seq++,
-                                           app->sb.chg_st_req, app->sb.chg_st_req_len);
-                }
+                lwac_store_change_state(app);
             }
         } else if (msg_type == LWAPP_MSG_WLAN_REQ) {
             handle_nb_wlan_req(app, seq, full, full_len);
         } else if (msg_type == LWAPP_MSG_CFG_UPD_REQ) {
             enum lwac_profile prof = lwac_profile_from_ver(app->sb.ap_ver);
             lwac_patch_sysinfo_keep_ac(full, full_len, prof);
+            if (lwac_cache_note_vlan_keys(&app->cache, msg_type, full, full_len))
+                lwac_cache_save(&app->cache, app->cache_path);
             if (app->sb.state == LWAC_ST_RUN)
                 lwac_sb_send_encrypted(app, msg_type, seq, full, full_len);
         } else if (msg_type == LWAPP_MSG_ECHO_RSP) {
+            /* Only the answer to the last one is sure to be later than the reports before it */
+            if (nb->missed_echo == 1)
+                lwac_store_confirmed(app, nb->last_echo_sent_ms);
             nb->missed_echo = 0;
         } else if (msg_type == LWAPP_MSG_REMOTE_IPC ||
                    msg_type == LWAPP_MSG_IMG_REQ ||
                    msg_type == LWAPP_MSG_RESET_REQ ||
                    msg_type == LWAPP_MSG_MOB_REQ ||
                    msg_type == LWAPP_MSG_CLI_LIM_REQ) {
+            if (msg_type == LWAPP_MSG_MOB_REQ)
+                lwac_sta_note_mobile(app, full, full_len);
             if (app->sb.state == LWAC_ST_RUN)
                 lwac_sb_send_encrypted(app, msg_type, seq, full, full_len);
         }
@@ -489,7 +496,8 @@ void lwac_nb_tick(struct lwac_app *app, int64_t now_ms)
         return;
     }
 
-    if (now_ms < nb->next_action_ms)
+    /* Not before the AP has its offline configuration whole: its radios are off until the last message of it */
+    if (now_ms < nb->next_action_ms || app->replay)
         return;
 
     /* Start / retry upstream Discovery */

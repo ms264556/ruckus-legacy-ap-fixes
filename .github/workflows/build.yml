@@ -90,10 +90,15 @@ jobs:
           ARCH=arm  ./scripts/build-urlfilter.sh
 
       - name: Build static rmc-radiusd
+        env:
+          KEEP_WORK: 1          # the next step links with its objects
         run: |
           ARCH=mips ./scripts/build-radiusd.sh
           ARCH=ppc  ./scripts/build-radiusd.sh
           ARCH=arm  ./scripts/build-radiusd.sh
+
+      - name: Test the lwac role of rmc-radiusd
+        run: ./tests/lwac/run.sh mips ppc arm
 
       - name: Package
         run: ./scripts/package.sh

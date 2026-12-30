@@ -452,6 +452,63 @@ int lwac_wpa_ptk(enum lwac_akm akm, const uint8_t pmk[32],
     return 0;
 }
 
+/* The 802.11 KDF with HMAC-SHA-256: counter LE16 from 1, label, context, length in bits LE16 */
+static void ft_kdf(const uint8_t key[32], const char *label, const uint8_t *ctx, size_t ctx_len, uint8_t *out, size_t len)
+{
+    uint8_t buf[2 + 8 + 128 + 2], dig[32];
+    size_t llen = strlen(label), off;
+    uint16_t ctr = 1;
+    for (off = 0; off < len; off += 32) {
+        lw_put_le16(buf, ctr++);
+        memcpy(buf + 2, label, llen);
+        memcpy(buf + 2 + llen, ctx, ctx_len);
+        lw_put_le16(buf + 2 + llen + ctx_len, (uint16_t)(len * 8));
+        hmac_sha256(key, 32, buf, 2 + llen + ctx_len + 2, dig);
+        memcpy(out + off, dig, len - off < 32 ? len - off : 32);
+    }
+}
+
+/* 802.11r, FT-PSK and FT-SAE (ZdFtKeys.cs): PMK-R0, PMK-R1 and the PTK of the first association */
+int lwac_ft_ptk(const uint8_t xxkey[32], const uint8_t *ssid, size_t ssid_len, const uint8_t mdid[2],
+                const uint8_t *r0kh, size_t r0kh_len, const uint8_t r1kh[6], const uint8_t bssid[6], const uint8_t sta[6],
+                const uint8_t anonce[32], const uint8_t snonce[32],
+                uint8_t kck[16], uint8_t kek[16], uint8_t tk[16], uint8_t r1_name[16])
+{
+    uint8_t ctx[128], r0[48], r1[32], ptk[48], h[32];
+    size_t n = 0;
+    if (ssid_len == 0 || ssid_len > 32 || r0kh_len == 0 || r0kh_len > 48)
+        return -1;
+    ctx[n++] = (uint8_t)ssid_len;
+    memcpy(ctx + n, ssid, ssid_len); n += ssid_len;
+    memcpy(ctx + n, mdid, 2); n += 2;
+    ctx[n++] = (uint8_t)r0kh_len;
+    memcpy(ctx + n, r0kh, r0kh_len); n += r0kh_len;
+    memcpy(ctx + n, sta, 6); n += 6;
+    ft_kdf(xxkey, "FT-R0", ctx, n, r0, 48);
+    memcpy(ctx, "FT-R0N", 6);
+    memcpy(ctx + 6, r0 + 32, 16);
+    lwac_sha256(ctx, 22, h);                       /* PMKR0Name */
+    memcpy(ctx, "FT-R1N", 6);
+    memcpy(ctx + 6, h, 16);
+    memcpy(ctx + 22, r1kh, 6);
+    memcpy(ctx + 28, sta, 6);
+    lwac_sha256(ctx, 34, h);
+    memcpy(r1_name, h, 16);
+    ft_kdf(r0, "FT-R1", ctx + 22, 12, r1, 32);     /* R1KH-ID, S1KH-ID */
+    memcpy(ctx, snonce, 32);
+    memcpy(ctx + 32, anonce, 32);
+    memcpy(ctx + 64, bssid, 6);
+    memcpy(ctx + 70, sta, 6);
+    ft_kdf(r1, "FT-PTK", ctx, 76, ptk, 48);
+    memcpy(kck, ptk, 16);
+    memcpy(kek, ptk + 16, 16);
+    memcpy(tk, ptk + 32, 16);
+    forced_memzero(r0, sizeof(r0));
+    forced_memzero(r1, sizeof(r1));
+    forced_memzero(ptk, sizeof(ptk));
+    return 0;
+}
+
 int lwac_wpa_eapol_mic(enum lwac_akm akm, const uint8_t kck[16],
                        const uint8_t *eapol, size_t len, uint8_t out[16])
 {
