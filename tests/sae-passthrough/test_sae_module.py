@@ -149,6 +149,9 @@ SAE
 #define printk(...) 0
 static int mg_start(void) { return 1; }
 static void mg_stop(void) { }
+static unsigned long guest_page = 1;
+static int gp_start(void) { return 0; }
+static void gp_stop(void) { }
 """
 
 
