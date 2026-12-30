@@ -5,7 +5,8 @@
 # For each architecture built in out/<arch>/ it makes a dist/<arch>/ bundle
 # (module + hook.sh + a filled manifest.env) and writes a single top-level
 # dist/SHA256SUMS over every file. CI attests dist/* and attaches it to the
-# release.
+# release. The firmware image repair tool (scripts/build-rootfs-repair.sh) goes
+# to dist/rootfs-repair/ with liblzma's licence.
 set -eu
 
 BASE=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -38,6 +39,17 @@ emit mips  2.6.32.24 1
 emit ppc   2.6.32.24 1
 emit arm   3.14.43   1
 emit arm44 4.4.60    0
+
+for f in rootfs-repair-arm rootfs-repair.wasm COPYING.xz LICENSE.wasi-libc; do
+    [ -f "$BASE/out/rootfs-repair/$f" ] || continue
+    mkdir -p "$DIST/rootfs-repair"
+    cp -f "$BASE/out/rootfs-repair/$f" "$DIST/rootfs-repair/$f"
+    echo "packaged $f"
+done
+if [ -f "$DIST/rootfs-repair/rootfs-repair.wasm" ]; then
+    cp -f "$BASE/src/rootfs-repair/rootfs-repair.ts" "$DIST/rootfs-repair/rootfs-repair.ts"
+    echo "packaged rootfs-repair.ts"
+fi
 
 ( cd "$DIST" && find . -type f ! -name SHA256SUMS -print0 \
     | sort -z | xargs -0 sha256sum > SHA256SUMS )

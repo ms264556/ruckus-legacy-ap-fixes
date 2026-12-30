@@ -1,11 +1,14 @@
 # ruckus-legacy-ap-fixes
 
 Fixes and small tools for Ruckus access points whose firmware is no longer
-updated. Nothing here changes the firmware image: the fixes live in RAM, and a
-reboot without the start script brings back the stock behaviour.
+updated. The fixes live in RAM, and a reboot without the start script brings
+back the stock behaviour. One tool is for the bugs that cannot be fixed that way:
+`rootfs-repair` [corrects a file inside a firmware image](docs/rootfs-repair.md)
+you supply, on the AP.
 
 - [Driver and mesh fixes](#driver-and-mesh-fixes): one kernel module per CPU type
 - [Tools that run on the AP](#tools-that-run-on-the-ap): programs the old firmware lacks
+- [Repair a file in a firmware image](docs/rootfs-repair.md): for bugs that occur before a start script can run
 - [Install the fixes](#install-the-fixes)
 - [Verify a download](#verify-a-download)
 - [Build from source](#build-from-source)

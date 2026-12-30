@@ -1,7 +1,8 @@
 name: build
 
 # Builds the runtime wlan.ko patchers for every supported architecture from the
-# pinned sources in this repository. Each run uploads the modules and their
+# pinned sources in this repository, and builds, tests and ships the firmware
+# image repair tool (src/rootfs-repair). Each run uploads the modules and their
 # device-side files with SHA256SUMS as a workflow artifact and records a signed
 # build-provenance attestation for every file. A pushed tag v* also publishes a
 # GitHub release with the same files.
@@ -37,7 +38,8 @@ jobs:
             gcc-powerpc-linux-gnu binutils-powerpc-linux-gnu \
             gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi \
             libc6-dev-mips-cross libc6-dev-powerpc-cross libc6-dev-armel-cross qemu-user \
-            python3 file autoconf automake libtool zopfli
+            python3 file autoconf automake libtool zopfli \
+            squashfs-tools xz-utils kmod
           mips-linux-gnu-gcc --version | head -1
           powerpc-linux-gnu-gcc --version | head -1
           arm-linux-gnueabi-gcc --version | head -1
@@ -51,6 +53,24 @@ jobs:
 
       - name: Test the mesh-gari hooks
         run: ./tests/mesh-gari/run.sh
+
+      - name: Build static rootfs-repair
+        run: |
+          ARCH=arm  ./scripts/build-rootfs-repair.sh
+          ARCH=wasm ./scripts/build-rootfs-repair.sh
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Test rootfs-repair
+        run: |
+          # xz-embedded is the xz decoder of the Linux kernel; the tests run every re-encoded block through it.
+          curl -sSfL -o /tmp/xz-embedded.tar.gz https://tukaani.org/xz/xz-embedded-20210201.tar.gz
+          echo "4f41f5c3e2023db7e428d99dd8fe72f0cf702647fa354aef36f3473989f322bf  /tmp/xz-embedded.tar.gz" | sha256sum -c -
+          mkdir /tmp/xz-embedded && tar -C /tmp/xz-embedded --strip-components=1 -xzf /tmp/xz-embedded.tar.gz
+          XZ_EMBEDDED=/tmp/xz-embedded ./tests/rootfs-repair/run.sh arm
+          XZ_EMBEDDED=/tmp/xz-embedded NODE="$(command -v node)" ./tests/rootfs-repair/run.sh wasm
 
       - name: Build static iperf3
         run: |
@@ -124,6 +144,13 @@ jobs:
           AP itself (src/radiusd, built here). wolfSSL makes it GPL-2.0-or-later as a
           whole: \`rmc-radiusd-src.tar.xz\` is its complete corresponding source, and
           \`COPYING.hostapd\` and \`COPYING.wolfssl\` are its licences.
+          \`rootfs-repair-arm\` runs on the AP: it applies one byte correction to
+          one file in the root filesystem of a stock firmware image you supply, and
+          proves nothing else changed (docs/rootfs-repair.md; src/rootfs-repair,
+          liblzma and musl, built here; \`COPYING.xz\` is liblzma's licence).
+          \`rootfs-repair.wasm\` is the same code for Node or a browser, driven by
+          \`rootfs-repair.ts\`, and writes identical images (\`LICENSE.wasi-libc\` is
+          its C library's licence). No firmware is included.
 
           Verify any asset: \`gh attestation verify <file> --repo ${{ github.repository }}\`
           then check it against \`SHA256SUMS\`.

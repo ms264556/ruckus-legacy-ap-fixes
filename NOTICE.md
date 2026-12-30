@@ -7,7 +7,7 @@ This repository is dual-licensed by directory:
 | Path | Licence | Why |
 |---|---|---|
 | `src/mips`, `src/ppc`, `src/arm`, `src/arm44`, `src/common` (kernel modules) | **GPL-2.0-only** | The modules declare `MODULE_LICENSE("GPL")` and link Linux kernel symbols (some GPL-only), so they are derivative works of the kernel. |
-| everything else (`src/urlfilter`, `src/radiusd`, `scripts/`, `deploy/`, `docs/`, `tests/`, CI) | **MIT** | Userspace tools, scripts and documentation. |
+| everything else (`src/urlfilter`, `src/radiusd`, `src/rootfs-repair`, `scripts/`, `deploy/`, `docs/`, `tests/`, CI) | **MIT** | Userspace tools, scripts and documentation. |
 
 See [`LICENSE`](LICENSE) (MIT) and [`src/LICENSE`](src/LICENSE) (GPL-2.0-only).
 
@@ -27,6 +27,14 @@ repository's guest-pass roles (`src/radiusd/guest`, MIT) linked in, linked again
 musl. wolfSSL's licence makes each binary GPL-2.0-or-later as a whole; its
 complete corresponding source is published beside it as `rmc-radiusd-src.tar.xz`,
 with the licence texts `COPYING.hostapd`, `COPYING.wolfssl` and `COPYRIGHT.musl`.
+
+The `rootfs-repair-arm` release file is linked against liblzma from
+[XZ Utils](https://tukaani.org/xz/) 5.6.4 (0BSD) and musl. Their licence texts
+are published beside it as `COPYING.xz` and `COPYRIGHT.musl`. `rootfs-repair.wasm`
+is the same source linked against liblzma and
+[wasi-libc](https://github.com/WebAssembly/wasi-libc) (Apache-2.0 with LLVM
+exception, MIT and BSD parts), as bundled with Zig 0.14.1; its licence text is
+`LICENSE.wasi-libc`.
 No other third-party code is distributed.
 
 ## No vendor code is redistributed
@@ -41,6 +49,13 @@ repository contains or derives from Ruckus source code.
 The modules patch a few instruction words of the **already-loaded** stock driver
 in RAM at runtime, or add kernel hooks beside it. They do not modify, repackage or redistribute any firmware
 image, and the on-flash driver is left untouched (a reboot restores stock).
+
+`rootfs-repair` (`src/rootfs-repair`) is the one tool here that rebuilds a
+firmware image. It works on a stock image the owner supplies and holds, on the
+owner's own AP; no image, rebuilt or stock, is published by this repository or
+its releases. Its image layout comes from the public description in
+[`ms264556/ruckus_ap_firmware_mod`](https://github.com/ms264556/ruckus_ap_firmware_mod);
+the code is an independent implementation and shares none of that project's source.
 
 ## Affiliation
 
