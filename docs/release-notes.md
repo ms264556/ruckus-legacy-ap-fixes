@@ -1,2 +1,2 @@
-- WPA3 for clients on a ZF7372 with ZoneDirector 10.1.2.0.318, as v0.1.15 gave it to the ZF7962 with 9.12.3. `SAE` in `manifest.env` is now a list of releases, each with the SHA-256 of its driver; on any other release or driver the module loads without it.
-- The modules are those of v0.1.15.
+- Guest networks on ZoneDirector 9.12.3: the MIPS module hands a guest's web request to `rmc-radiusd portal --stations --relay` on the AP, which shows the sign-in page. `GUEST_PAGE` in `manifest.env` says the module has it; after a start that did not last or a kernel fault, `hook.sh` loads the module without it.
+- The PowerPC and ARM modules are those of v0.1.16.

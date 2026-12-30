@@ -17,6 +17,7 @@ reboot without the start script brings back the stock behaviour.
 | A 2.6 AP cannot mesh to a 7.x root. The root refuses it with "Rx MCS set mismatch". | [mcs-htcap](docs/mcs-htcap.md) | 2.6 on MIPS and PowerPC |
 | Frames received over the mesh arrive corrupted. | [mesh-vlan-rx](docs/mesh-vlan-rx.md) | some MIPS and ARM drivers |
 | An AP cabled to a mesh AP on 3.6 drops and re-takes its uplink every 1-2 seconds, in bursts. | [mesh-gari](docs/mesh-gari.md) | 3.6 (load it on the 3.6 AP) |
+| A guest who has not signed in gets no page while the AP has another controller than a ZoneDirector. | [guest page](docs/guest-passes.md) | ZoneDirector 9.12.3 |
 
 All fixes for a CPU and kernel are in one module. It checks what the running firmware
 needs, applies only that, and refuses to load when there is nothing to fix, so it
@@ -26,7 +27,7 @@ Pick the module by CPU and kernel (`uname -m` and `uname -r` on the AP):
 
 | Module | CPU | Kernel | Example APs | Fixes |
 |---|---|---|---|---|
-| `wlanpatch-mips.ko` | MIPS, big-endian | 2.6.32.24 | ZF7372, ZF7962, H500, R500 | mcs-htcap, mesh-vlan-rx, mesh-gari |
+| `wlanpatch-mips.ko` | MIPS, big-endian | 2.6.32.24 | ZF7372, ZF7962, H500, R500 | mcs-htcap, mesh-vlan-rx, mesh-gari, guest page |
 | `wlanpatch-ppc.ko` | PowerPC | 2.6.32.24 | ZF7982, R700 | mcs-htcap, mesh-gari |
 | `wlanpatch-arm.ko` | ARMv7 | 3.14.43 | R510, R610, R710 | mesh-vlan-rx, mesh-gari |
 | `wlanpatch-arm44.ko` | ARMv7 | 4.4.60 | R730 | mesh-gari (loads, but [not proven to help](docs/mesh-gari.md#tested)) |
@@ -34,7 +35,8 @@ Pick the module by CPU and kernel (`uname -m` and `uname -r` on the AP):
 mcs-htcap and mesh-vlan-rx rewrite a few instructions of the loaded `wlan.ko`.
 Each one is found by a byte signature and checked against the expected stock
 instruction before it is changed. mesh-gari changes no driver code; it adds
-bridge hooks.
+bridge hooks. The guest page changes none either: it stands in front of the
+function that sends redirected web requests to the controller.
 
 ## Tools that run on the AP
 
