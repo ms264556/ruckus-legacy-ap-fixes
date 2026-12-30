@@ -19,14 +19,15 @@
  * 0x40 bytes and the context from 0x04 to 0x44 bytes before the end. librsm takes only a reply of exactly the length
  * it expects (rsm_urlfilter_get_category): 3.6.2 sends 0xb8 and wants 0x94; 5.1.1 sends 0xb8 but wants 0xd4 (the
  * host appended, as on 7.x); 6.1.2 and 7.2.0 send 0xc4 and want 0xe0. So the host is appended except to a 0xb8-byte
- * request on 3.x, whose major version comes from /etc/version. 5.x and later leave the context zeroed (see fill).
+ * request on 3.x and on ZoneDirector 10.1 (10.1.2 wants 0x94; 10.3.1, 10.5.1 and Unleashed 200.15 want 0xd4), by the
+ * version in /etc/version. Releases after 3.x leave the context zeroed (see fill).
  * A miss not answered in time gets a zeroed reply, as the stock agent's misses do.
  *
  * With the controller's filter file (rmc-filter.h) the answer comes from the AP itself, at once and with no
  * controller: a second thread fetches GET /rmc-filter?have=<content id> every hour and keeps the file in
  * FILTER_DIR (/writable, so it survives a reboot) or, without the room, in FILTER_DIR_TMP. When the controller has not
  * been reached for AWOL_AFTER and the file is older than REBUILD_EVERY, the thread rebuilds it from the lists named in
- * it, downloaded with curl.
+ * it, downloaded with curl. SIGUSR1 has it load a filter.bin that was put in place of its own, and ask at once.
  *
  * Usage: rmc-urlfilter [-f] [-v] [-s socket] [-p pidfile] [-a host:port] [-d filter dir]
  *        rmc-urlfilter -q host [-x] [-s socket]               one lookup against the running agent (-x: 7.x request)
@@ -214,16 +215,24 @@ static struct entry *cached(const char *host)
     return e->state == 2 && strcmp(e->host, host) == 0 && e->expires >= time(NULL) ? e : NULL;
 }
 
-static int fw_major;              /* the AP firmware's major version (/etc/version), 0 when unknown */
+#ifndef VERSION_FILE
+#define VERSION_FILE "/etc/version"
+#endif
 
-/* The reply to a request of n bytes: the context, then the host except on 3.x (and when the version is unknown). */
-static int reply_len(int n) { return n == REQ_LEN && fw_major <= 3 ? REPLY_LEN : 0x24 + (n - 0x48) + HOST_FIELD; }
+static int fw_major, fw_minor;    /* the AP firmware's version (/etc/version), 0 when unknown */
 
-static void read_fw_major(void)
+/* The reply to a request of n bytes: the context, then the host except on 3.x (and when the version is unknown) and 10.1. */
+static int reply_len(int n)
 {
-    FILE *f = fopen("/etc/version", "r");
+    int without_host = fw_major <= 3 || (fw_major == 10 && fw_minor == 1);
+    return n == REQ_LEN && without_host ? REPLY_LEN : 0x24 + (n - 0x48) + HOST_FIELD;
+}
+
+static void read_fw_version(void)
+{
+    FILE *f = fopen(VERSION_FILE, "r");
     if (!f) return;
-    if (fscanf(f, "%d", &fw_major) != 1) fw_major = 0;
+    if (fscanf(f, "%d.%d", &fw_major, &fw_minor) != 2) fw_major = fw_minor = 0;
     fclose(f);
 }
 
@@ -354,7 +363,7 @@ static void drop_filter(void)
     for (int i = 0; i < 2; i++) { path_in(path, sizeof path, dirs[i], "filter.bin"); unlink(path); }
 }
 
-/* At start-up: the filter kept from before, so lookups work before (or without) the controller. */
+/* At start-up: the filter kept from before, so lookups work before (or without) the controller. On SIGUSR1: one that was put there. */
 static void load_kept_filter(void)
 {
     const char *dirs[] = { filter_dir_override ? filter_dir_override : FILTER_DIR, FILTER_DIR_TMP };
@@ -364,9 +373,12 @@ static void load_kept_filter(void)
         struct rmc_filter f;
         if (rmc_filter_open(&f, path) != 0) continue;
         pthread_mutex_lock(&lock);
-        filter = f;
-        snprintf(filter_home, sizeof filter_home, "%s", dirs[i]);
+        struct rmc_filter old = filter;
+        int same = old.base && old.content_id == f.content_id;
+        if (!same) { filter = f; snprintf(filter_home, sizeof filter_home, "%s", dirs[i]); }
         pthread_mutex_unlock(&lock);
+        rmc_filter_close(same ? &f : &old);
+        if (same) return;
         syslog(LOG_INFO, "filter from %s: %u names, built %lld", path, f.names, (long long)f.built_at);
         return;
     }
@@ -502,10 +514,14 @@ static void filter_round(void)
 static void *filter_worker(void *arg)
 {
     (void)arg;
-    sleep(5);
+    sigset_t told;
+    sigemptyset(&told);
+    sigaddset(&told, SIGUSR1);
+    struct timespec wait = { 5, 0 };
     for (;;) {
+        if (sigtimedwait(&told, NULL, &wait) == SIGUSR1) load_kept_filter();
         filter_round();
-        sleep(FETCH_EVERY);
+        wait.tv_sec = FETCH_EVERY;
     }
     return NULL;
 }
@@ -635,7 +651,12 @@ int main(int argc, char **argv)
             return 2;
         }
     }
-    read_fw_major();
+    /* For filter_worker alone; every thread has it blocked from here on, so that none dies of it. */
+    sigset_t told;
+    sigemptyset(&told);
+    sigaddset(&told, SIGUSR1);
+    pthread_sigmask(SIG_BLOCK, &told, NULL);
+    read_fw_version();
     if (query_host) return query(query_host, query_len);
     if (build_sources) {
         if (!build_out) { fprintf(stderr, "-B needs -o file\n"); return 2; }
@@ -663,7 +684,7 @@ int main(int argc, char **argv)
     pthread_t t, ft;
     if (pthread_create(&t, NULL, worker, NULL) != 0) { syslog(LOG_ERR, "no worker thread"); return 1; }
     if (pthread_create(&ft, NULL, filter_worker, NULL) != 0) { syslog(LOG_ERR, "no filter thread"); return 1; }
-    syslog(LOG_INFO, "listening on %s, asking %s:%d, firmware %d.x", sock_path, api_host, api_port, fw_major);
+    syslog(LOG_INFO, "listening on %s, asking %s:%d, firmware %d.%d", sock_path, api_host, api_port, fw_major, fw_minor);
 
     for (;;) {
         unsigned char req[512], reply[512];

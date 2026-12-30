@@ -6,3 +6,5 @@ release/
 __pycache__/
 *.pyc
 *.zip
+# The vendor's code: never in the repository.
+tests/sae-passthrough/fixtures/

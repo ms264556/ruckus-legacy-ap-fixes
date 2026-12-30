@@ -298,7 +298,7 @@ static void percent_decode(const char *s, char *out, size_t outlen)
     out[n] = 0;
 }
 
-static int has_mac(const struct gp_pass *p, const uint8_t mac[6])
+int gp_has_mac(const struct gp_pass *p, const uint8_t mac[6])
 {
     int i;
 
@@ -310,7 +310,7 @@ static int has_mac(const struct gp_pass *p, const uint8_t mac[6])
 
 static void add_mac(struct gp_pass *p, const uint8_t mac[6])
 {
-    if (!has_mac(p, mac) && p->nmacs < GP_MAX_MACS)
+    if (!gp_has_mac(p, mac) && p->nmacs < GP_MAX_MACS)
         memcpy(p->macs[p->nmacs++], mac, 6);
 }
 
@@ -385,6 +385,11 @@ static void apply_bindings(struct gp_ctx *g)
         add_mac(p, mac);
     }
     free(buf);
+}
+
+struct gp_pass *gp_find_pass(struct gp_ctx *g, const char *uuid)
+{
+    return find_uuid(&g->list, uuid);
 }
 
 void gp_init(struct gp_ctx *g, const char *passes, const char *bindings)
@@ -553,7 +558,7 @@ void gp_check(struct gp_ctx *g, const char *typed, size_t typed_len, const uint8
         d->code = GP_EXPIRED;
         return;
     }
-    known = has_mac(p, mac);
+    known = gp_has_mac(p, mac);
     if (!known && p->max_devices && p->nmacs >= p->max_devices) {
         d->code = GP_DEVICES;
         return;

@@ -54,7 +54,7 @@ mkdir -p "$DL" "$OUT"
 
 # fetch <url> <sha256> <file>: download once, always verify.
 fetch() {
-    [ -f "$DL/$3" ] || curl -sSfL -o "$DL/$3" "$1"
+    [ -f "$DL/$3" ] || curl -sSfL --retry 5 --retry-all-errors -o "$DL/$3" "$1"
     echo "$2  $DL/$3" | sha256sum -c - >/dev/null || { echo "error: $3 does not match its pinned SHA-256" >&2; rm -f "$DL/$3"; exit 1; }
 }
 

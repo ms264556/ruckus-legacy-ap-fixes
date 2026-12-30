@@ -85,3 +85,11 @@ uses the PPC `ori` encoding (`0x60000010` etc.) and a `dcbst`/`icbi` flush.
 
 The newer ARM 3.14.43 driver encodes byte 12 correctly (no `orr #0x10/0x20/0x40`
 into the Tx MCS byte), so there is no MCS rule for ARM.
+
+## Tested on ZoneDirector firmware
+
+| AP | Firmware | Result |
+|---|---|---|
+| ZF7962 | 9.12.3.0.166 | `matched=2 written=3`. With the module, the AP was linked to an R560 on 7.2 within 55 s and again after a restart, and clients of its networks passed traffic. With the stock driver, the R560 did not take it in 5 minutes |
+| ZF7372 | 10.1.2.0.318 | `matched=0`: this driver needs no rule, and the module stays loaded for mesh-gari alone |
+| ZF7962 | 9.8.3.0.58 | refused with "No such device": this driver has none of the sites, and an R560 does not take the AP |

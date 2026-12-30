@@ -20,6 +20,7 @@ you supply, on the AP.
 | A 2.6 AP cannot mesh to a 7.x root. The root refuses it with "Rx MCS set mismatch". | [mcs-htcap](docs/mcs-htcap.md) | 2.6 on MIPS and PowerPC |
 | Frames received over the mesh arrive corrupted. | [mesh-vlan-rx](docs/mesh-vlan-rx.md) | some MIPS and ARM drivers |
 | An AP cabled to a mesh AP on 3.6 drops and re-takes its uplink every 1-2 seconds, in bursts. | [mesh-gari](docs/mesh-gari.md) | 3.6 (load it on the 3.6 AP) |
+| A guest who has not signed in gets no page while the AP has another controller than a ZoneDirector. | [guest page](docs/guest-passes.md) | ZoneDirector 9.12.3 |
 
 All fixes for a CPU and kernel are in one module. It checks what the running firmware
 needs, applies only that, and refuses to load when there is nothing to fix, so it
@@ -29,7 +30,7 @@ Pick the module by CPU and kernel (`uname -m` and `uname -r` on the AP):
 
 | Module | CPU | Kernel | Example APs | Fixes |
 |---|---|---|---|---|
-| `wlanpatch-mips.ko` | MIPS, big-endian | 2.6.32.24 | ZF7372, ZF7962, H500, R500 | mcs-htcap, mesh-vlan-rx, mesh-gari |
+| `wlanpatch-mips.ko` | MIPS, big-endian | 2.6.32.24 | ZF7372, ZF7962, H500, R500 | mcs-htcap, mesh-vlan-rx, mesh-gari, guest page |
 | `wlanpatch-ppc.ko` | PowerPC | 2.6.32.24 | ZF7982, R700 | mcs-htcap, mesh-gari |
 | `wlanpatch-arm.ko` | ARMv7 | 3.14.43 | R510, R610, R710 | mesh-vlan-rx, mesh-gari |
 | `wlanpatch-arm44.ko` | ARMv7 | 4.4.60 | R730 | mesh-gari (loads, but [not proven to help](docs/mesh-gari.md#tested)) |
@@ -37,7 +38,8 @@ Pick the module by CPU and kernel (`uname -m` and `uname -r` on the AP):
 mcs-htcap and mesh-vlan-rx rewrite a few instructions of the loaded `wlan.ko`.
 Each one is found by a byte signature and checked against the expected stock
 instruction before it is changed. mesh-gari changes no driver code; it adds
-bridge hooks.
+bridge hooks. The guest page changes none either: it stands in front of the
+function that sends redirected web requests to the controller.
 
 ## Tools that run on the AP
 
@@ -67,16 +69,44 @@ You need a root shell on the AP and a way to copy files to it.
    ```sh
    cp /writable/ruckus-ap-fixes/hook.sh /writable/data/scripts/start/00-ruckus-ap-fixes
    chmod 755 /writable/data/scripts/start/00-ruckus-ap-fixes
+   sed -i "s/^FIRMWARE=.*/FIRMWARE=$(cut -d' ' -f1 /etc/version)/" /writable/ruckus-ap-fixes/manifest.env
    /writable/data/scripts/start/00-ruckus-ap-fixes start
    ```
 
-4. Check the result with `dmesg | grep -e wlanpatch -e mesh-gari` and
+   The `sed` line names the firmware the AP runs now. Repeat it, and the start
+   script, after a firmware upgrade.
+
+4. SmartZone 5.2.2.0.2132, 6.1.2 and 7.x and Unleashed 200.15 empty that folder at
+   every boot, unless you run this in the AP's CLI. Older firmware does not know
+   the command and keeps the folder.
+
+   ```
+   set debug-scripts-persistent enable
+   ```
+
+5. Check the result with `dmesg | grep -e wlanpatch -e mesh-gari` and
    `cat /writable/ruckus-ap-fixes/hook.log`. "No such device" means this firmware
    needs none of the fixes.
 
 The start script loads the module only if the kernel version and the module's
 SHA-256 match `manifest.env`. If the AP goes down while the module is loading,
-the script does not try again.
+the script does not try again. If it goes down within five minutes after that,
+three starts in a row, the script leaves the stock driver too. `hook.log` says
+so, and `reboot` in the AP's CLI gives the module one more try. Restarts you
+order do not count, and neither do power cuts, except on PowerPC. One case does count: on
+SmartZone 3.6.2, an AP set back to factory settings and set back again within about 90
+seconds of the restart.
+
+The hook knows an ordered restart by the text the firmware notes for it. Some of these
+texts were seen on APs, among them ZoneDirector 9.12.3's `Receives reset command from ZD`;
+the others were read in the firmware and not yet seen on an AP.
+
+`FIRMWARE=` in `manifest.env` limits the module to the firmware versions you
+name there, separated by commas, for example `FIRMWARE=9.12.3.0.166`. On any
+other version the script leaves the stock driver as it is, so a firmware
+upgrade cannot start with a module that was never tried on it. `5.2.2.0.*`
+names every build of a release and needs all four numbers. Empty, as in the
+release, means none.
 
 To remove the fixes, delete the start script and `/writable/ruckus-ap-fixes`,
 then reboot. `rmmod wlanpatch` undoes most of them without a reboot; the
@@ -115,6 +145,22 @@ not. The tools have their own scripts (`scripts/build-iperf3.sh`,
 | `deploy` | the start script and its manifest |
 | `docs` | one page for each fix and tool |
 | `tests` | tests for mesh-gari and the guest-pass roles |
+
+## Release
+
+The file that is released is the one that ran on the APs. Another compiler gives
+other machine code from the same source, so a local build does not count.
+
+1. Push to `main` and wait for the workflow. It lists the files whose hash is not
+   in `tested.sha256`.
+2. Download that run's files, put them on the APs and run the cases there. Read
+   the hash on the AP.
+3. Enter each hash in `tested.sha256` with the APs it ran on. A file that ran on
+   no AP gets `not-run` and the reason, or `not-run:<sha256>` when it has not
+   changed since a release.
+4. Write `docs/release-notes.md`, push, and tag when the workflow is green. The
+   workflow makes the release only if every hash agrees
+   (`scripts/check-tested.sh --release`).
 
 ## Licences
 

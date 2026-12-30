@@ -41,7 +41,7 @@ mkdir -p "$DL" "$OUT"
 
 if [ -z "${ZIG:-}" ]; then
     f=zig-$ZIG_HOST-$ZIG_VERSION.tar.xz
-    [ -f "$DL/$f" ] || curl -sSfL -o "$DL/$f" "$ZIG_URL"
+    [ -f "$DL/$f" ] || curl -sSfL --retry 5 --retry-all-errors -o "$DL/$f" "$ZIG_URL"
     echo "$ZIG_SHA256  $DL/$f" | sha256sum -c - >/dev/null || { echo "error: $f does not match its pinned SHA-256" >&2; exit 1; }
     tar -C "$WORK" -xJf "$DL/$f"
     ZIG=$WORK/zig-$ZIG_HOST-$ZIG_VERSION/zig

@@ -1,0 +1,3 @@
+- Guest networks on ZoneDirector 9.12.3: the MIPS module hands a guest's web request to `rmc-radiusd portal --stations --relay` on the AP, which shows the sign-in page. `GUEST_PAGE` in `manifest.env` says the module has it; after a start that did not last or a kernel fault, `hook.sh` loads the module without it.
+- The PowerPC and ARM modules are those of v0.1.16.
+- v0.1.17 has no files: its build failed on a dropped download. Downloads of the build are tried again now.

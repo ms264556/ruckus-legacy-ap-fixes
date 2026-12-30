@@ -29,6 +29,13 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0        # the next step looks at the whole history
+
+      - name: Refuse a vendor's code
+        run: |
+          ./tests/vendor-code/run.sh
+          ./scripts/check-vendor-code.py
 
       - name: Install cross toolchains
         run: |
@@ -38,7 +45,7 @@ jobs:
             gcc-powerpc-linux-gnu binutils-powerpc-linux-gnu \
             gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi \
             libc6-dev-mips-cross libc6-dev-powerpc-cross libc6-dev-armel-cross qemu-user \
-            python3 file autoconf automake libtool zopfli \
+            python3 python3-venv file autoconf automake libtool zopfli \
             squashfs-tools xz-utils kmod
           mips-linux-gnu-gcc --version | head -1
           powerpc-linux-gnu-gcc --version | head -1
@@ -72,6 +79,24 @@ jobs:
           XZ_EMBEDDED=/tmp/xz-embedded ./tests/rootfs-repair/run.sh arm
           XZ_EMBEDDED=/tmp/xz-embedded NODE="$(command -v node)" ./tests/rootfs-repair/run.sh wasm
 
+      - name: Test the WPA3 rules
+        run: ./tests/sae-passthrough/run.sh
+
+      - name: Test the boot hook
+        run: ./tests/hook/run.sh
+
+      - name: Test the guest page of the module
+        run: ./tests/guest-page/run.sh
+
+      - name: Test the URL filter stand-in
+        run: ./tests/urlfilter/run.sh
+
+      - name: Test the guest pass roles of rmc-radiusd
+        run: ./tests/guest/run.sh
+
+      - name: Test the check of the tested files
+        run: ./tests/tested/run.sh
+
       - name: Build static iperf3
         run: |
           ARCH=mips ./scripts/build-iperf3.sh
@@ -99,6 +124,11 @@ jobs:
           case "$GITHUB_REF" in refs/tags/*) ;; *) ver="$(git rev-parse --short HEAD)" ;; esac
           ./scripts/release.sh "$ver"
 
+      # A tag is only released when these are the files that ran on APs (tested.sha256).
+      - name: Compare with the files tested on APs
+        run: |
+          case "$GITHUB_REF" in refs/tags/*) ./scripts/check-tested.sh --release ;; *) ./scripts/check-tested.sh ;; esac
+
       - name: Show module facts
         run: |
           for ko in dist/*/wlanpatch-*.ko; do
@@ -125,8 +155,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" release/* \
-            --title "$GITHUB_REF_NAME" --notes-file - <<EOF
+          # What this release changes; docs/release-notes.md is written anew for each one.
+          { cat docs/release-notes.md; echo; cat <<EOF
           Runtime wlan.ko bug-fix modules for discontinued Ruckus APs, built by
           GitHub Actions run ${{ github.run_id }} from commit ${{ github.sha }}.
 
@@ -155,3 +185,5 @@ jobs:
           Verify any asset: \`gh attestation verify <file> --repo ${{ github.repository }}\`
           then check it against \`SHA256SUMS\`.
           EOF
+          } | gh release create "$GITHUB_REF_NAME" release/* \
+            --title "$GITHUB_REF_NAME" --notes-file -

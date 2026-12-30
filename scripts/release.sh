@@ -28,6 +28,9 @@ EPOCH=${SOURCE_DATE_EPOCH:-0}
 
 [ -d "$DIST" ] || { echo "error: no dist/; run scripts/package.sh first" >&2; exit 1; }
 
+# Nothing is released from a history that holds a vendor's code.
+(cd "$BASE" && python3 scripts/check-vendor-code.py)
+
 rm -rf "$REL"
 mkdir -p "$REL"
 

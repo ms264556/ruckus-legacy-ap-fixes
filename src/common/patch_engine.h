@@ -68,6 +68,24 @@ static const u8 *mp_find(const struct rule *r, const u8 *base, u32 size)
     return hits == 1 ? hit : 0;
 }
 
+/* What this load wrote, for a load that fails: the kernel then drops the module
+ * without calling its cleanup, and the words would stay with nothing to undo them. */
+#define MP_WRITES 8                     /* at least the words of all rules of a module; a test holds it */
+static volatile u32 *mp_written_at[MP_WRITES];
+static u32 mp_written_was[MP_WRITES];
+static u32 mp_writes;
+
+/* Put back everything mp_apply() wrote, last word first. */
+static void mp_undo(void)
+{
+    while (mp_writes) {
+        volatile u32 *p = mp_written_at[--mp_writes];
+
+        *p = mp_written_was[mp_writes];
+        wlanpatch_flush(p);
+    }
+}
+
 /* Apply every rule that is present; leave absent/ambiguous/unexpected sites. */
 static void mp_apply(const struct rule *rules, u32 n,
                      unsigned long base, unsigned long size,
@@ -88,6 +106,9 @@ static void mp_apply(const struct rule *rules, u32 n,
             volatile u32 *p = (volatile u32 *)(w + e->off);
             if (*p == e->patched) { t->already++; continue; }
             if (*p != e->stock)   { continue; }
+            if (mp_writes == MP_WRITES) { t->failed++; continue; }
+            mp_written_at[mp_writes] = p;
+            mp_written_was[mp_writes++] = *p;
             *p = e->patched;
             wlanpatch_flush(p);
             if (*p == e->patched) t->written++; else t->failed++;

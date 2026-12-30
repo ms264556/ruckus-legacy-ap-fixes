@@ -11,7 +11,9 @@ The byte order of the messages follows the ELF file named last on the command li
 """
 import array
 import hashlib
+import html
 import os
+import re
 import secrets
 import signal
 import socket
@@ -403,12 +405,14 @@ def test_local(layout, status_kind):
             check(r["maxdev"] == 2, "Max-Devices 2")
         data, _, _ = g.idm.recv(0.2)
         check(data is None, "idm is not asked while disconnected")
+        wait_for(g.bindings_lines)
         b = g.bindings_lines()
         check(len(b) == 1 and b[0][1:] == [good, m1, "first"], "bindings line 'first' (%r)" % b)
         expiry = r["expiry"] if r else 0
 
         r, _ = g.ask(2, m2, "1234567890")
         check_ok_reply(r, m2, good, 2, "1234567890", layout, macs=[m2, m1], name="Room 12 été", expiry=expiry)
+        wait_for(lambda: len(g.bindings_lines()) == 2)     # written once the answer is out
         b = g.bindings_lines()
         check(len(b) == 2 and b[1][1:] == [good, m2, "device"], "bindings line 'device' (%r)" % b)
 
@@ -581,6 +585,7 @@ def test_restart_reload_shutdown():
         # the controller collects the bindings by renaming the file away; the next line starts a new file
         os.rename(g.bindings, g.bindings + ".taken")
         r, _ = g.ask(5, "02:00:00:00:05:05", "9090912121")
+        wait_for(lambda: g.bindings_lines())       # it answers first, then writes
         lines = g.bindings_lines()
         check(len(lines) == 1 and lines[0][1:] == [later, "02:00:00:00:05:05", "device"],
               "after the file is renamed away the next line goes to a new file (%r)" % lines)
@@ -610,7 +615,8 @@ def test_restart_reload_shutdown():
 
 def test_args():
     print("guestd/portal: argument errors")
-    for args in [["guestd"], ["guestd", "--layout", "middle"], ["portal", "--address", "x"], ["portal", "--passes"]]:
+    for args in [["guestd"], ["guestd", "--layout", "middle"], ["portal", "--address", "x"], ["portal", "--passes"],
+                 ["portal", "--terms", "--address", "127.0.0.1", "--stations"]]:
         rc = subprocess.run(CMD + args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
         check(rc == 2, "%r exits 2 (got %d)" % (args, rc))
 
@@ -808,6 +814,358 @@ def test_portal(terms=False):
             check(False, "portal stops on SIGTERM")
 
 
+class Stations:
+    """The stand-in station table: address, MAC and signed in or not, one per line (station.c)."""
+
+    def __init__(self, d):
+        self.path = os.path.join(d, "stations")
+        os.environ["RMC_STATIONS"] = self.path
+        self.rows = {}
+
+    def put(self, address, mac, signed_in=0):
+        self.rows = {a: r for a, r in self.read().items() if r[0] != mac}
+        self.rows[address] = (mac, signed_in)
+        self.write()
+
+    def remove(self, mac):
+        self.rows = {a: r for a, r in self.read().items() if r[0] != mac}
+        self.write()
+
+    def write(self):
+        with open(self.path + ".new", "w") as f:
+            for a, (mac, signed_in) in self.rows.items():
+                f.write("%s %s %d\n" % (a, mac, signed_in))
+        os.rename(self.path + ".new", self.path)
+
+    def read(self):
+        try:
+            with open(self.path) as f:
+                return {l.split()[0]: (l.split()[1], int(l.split()[2])) for l in f}
+        except FileNotFoundError:
+            return {}
+
+    def signed_in(self, mac):
+        return any(r == (mac, 1) for r in self.read().values())
+
+
+def page_file(d, title="-", url="-", terms=""):
+    path = os.path.join(d, "portal.page")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("%s\n%s\n%s" % (urllib.parse.quote(title) if title != "-" else "-", url, terms))
+    return path
+
+
+class StationPortal:
+    def __init__(self, d, passes, session=60, grace=30, extra=()):
+        self.d, self.port = d, free_port()
+        self.sessions = os.path.join(d, "guest-sessions")
+        self.bindings = os.path.join(d, "guest-bindings")
+        self.args = ["portal", "--passes", passes.path, "--bindings", self.bindings, "--address", "127.0.0.1",
+                     "--stations", "--sessions", self.sessions, "--session", str(session), "--grace", str(grace),
+                     "--log", os.path.join(d, "portal.log")] + list(extra)
+        self.start()
+
+    def start(self):
+        self.proc = subprocess.Popen(CMD + self.args, env=dict(os.environ, RMC_PORTAL_PORTS="%d,1" % self.port))
+
+        def up():
+            try:
+                socket.create_connection(("127.0.0.1", self.port), 0.2).close()
+                return True
+            except OSError:
+                return False
+        check(wait_for(up, 5), "the portal listens")
+
+    def stop(self):
+        self.proc.send_signal(signal.SIGTERM)
+        self.proc.wait(5 * SLOW)
+
+    def get(self, src, host="probe.example", path="/generate_204"):
+        try:
+            return http(self.port, ("GET %s HTTP/1.1\r\nHost: %s\r\n\r\n" % (path, host)).encode(), src)
+        except OSError:
+            return "", {}, ""
+
+    def form(self, src, **kw):
+        """Follows the redirect; the form's hidden fields and the page."""
+        st, h, _ = self.get(src, **kw)
+        loc = h.get("location", "")
+        check(st.startswith("HTTP/1.1 302") and loc.startswith("/login?t="),
+              "a guest is sent to the form on the host it asked for (%s %s)" % (st, loc))
+        u = urllib.parse.urlparse(loc)
+        st, h, body = self.get(src, **dict(kw, path=u.path + "?" + u.query))
+        fields = dict(re.findall(r'type="hidden" name="(\w)" value="([^"]*)"', body))
+        return {k: html.unescape(v) for k, v in fields.items()}, body
+
+    def post(self, src, fields):
+        body = urllib.parse.urlencode(fields)
+        return http(self.port, ("POST /login HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s"
+                                % (len(body), body)).encode(), src)
+
+    def lines(self):
+        try:
+            with open(self.sessions) as f:
+                return [l.split() for l in f if len(l.split()) == 4]
+        except FileNotFoundError:
+            return []
+
+
+def test_stations_pass():
+    print("portal: guest passes on the station table")
+    d = fresh_dir()
+    table = Stations(d)
+    a, b = "02:00:00:00:0a:01", "02:00:00:00:0a:02"
+    table.put("127.0.0.2", a)
+    table.put("127.0.0.3", b)
+    passes = Passes(os.path.join(d, "guests"))
+    good = passes.add("1357924680", max_devices=1, duration=7200)
+    passes.write()
+    p = StationPortal(d, passes, session=60, grace=30)
+    try:
+        st, h, body = p.get("127.0.0.9")
+        check(st == "" and body == "", "an address without a station gets no answer (%r)" % st)
+        fields, body = p.form("127.0.0.2", path="/a?b=1&c=%22x")
+        check(fields.get("u") == "http://probe.example/a?b=1&c=%22x", "the form keeps the page asked for (%r)" % fields)
+        st, h, body = p.post("127.0.0.2", dict(fields, code="1111111111"))
+        check("not valid" in body and not table.signed_in(a) and not p.lines(), "a bad pass signs nobody in")
+        st, h, body = p.post("127.0.0.3", dict(fields, code="1357924680"))
+        check("expired" in body and not table.signed_in(b), "another station's ticket is refused")
+        now = time.time()
+        st, h, body = p.post("127.0.0.2", dict(fields, code="13579-24680"))
+        check(st.startswith("HTTP/1.1 302") and h.get("location") == fields["u"], "a good pass leads on (%s)" % st)
+        check(table.signed_in(a) and not table.signed_in(b), "and signs in that station alone")
+        l = p.lines()
+        check(len(l) == 1 and l[0][1] == a and l[0][3] == good and 3595 <= int(l[0][2]) - now <= 3605,
+              "the session ends after the session length (%r)" % l)
+        with open(p.bindings) as f:
+            check(f.read().split()[1:] == [good, a, "first"], "the pass is bound as elsewhere")
+        fields, body = p.form("127.0.0.3")
+        st, h, body = p.post("127.0.0.3", dict(fields, code="1357924680"))
+        check("as many devices" in body and not table.signed_in(b), "the device limit holds")
+
+        # a new association restricts the guest again
+        table.put("127.0.0.2", a, 0)
+        st, h, body = p.get("127.0.0.2")
+        check(h.get("location") == "http://probe.example/generate_204" and table.signed_in(a), "a guest coming back is let in without the form")
+
+        # the program restarts: the session holds
+        p.stop()
+        table.put("127.0.0.2", a, 0)
+        p.start()
+        st, h, body = p.get("127.0.0.2")
+        check(table.signed_in(a), "the session survives a restart")
+
+        # the AP restricts a signed-in guest (it renews the network, or the guest comes back): no page needs opening
+        table.put("127.0.0.2", a, 0)
+        check(wait_for(lambda: table.signed_in(a), 5), "a guest the AP restricts again is let through by itself")
+
+        # the pass is withdrawn
+        passes = Passes(passes.path)
+        passes.add("2468013579", duration=7200)
+        passes.write()
+        check(wait_for(lambda: not table.signed_in(a), 12), "a withdrawn pass signs its guest out")
+        check(p.lines() == [], "and ends the session (%r)" % p.lines())
+        fields, body = p.form("127.0.0.2")
+        check("<form" in body, "who then sees the form")
+        check(p.proc.poll() is None, "still running")
+    finally:
+        p.stop()
+
+
+def test_stations_end():
+    print("portal: sessions end on the station table")
+    d = fresh_dir()
+    table = Stations(d)
+    a, b, c = "02:00:00:00:0b:01", "02:00:00:00:0b:02", "02:00:00:00:0b:03"
+    table.put("127.0.0.2", a, 1)
+    table.put("127.0.0.3", b, 1)
+    passes = Passes(os.path.join(d, "guests"))
+    short = passes.add("1357924680", duration=3, max_devices=5)
+    passes.write()
+    now = int(time.time())
+    with open(os.path.join(d, "guest-sessions"), "w") as f:
+        f.write("%d %s %d -\n%d %s %d -\nrubbish\n%d %s %d -\n"
+                % (now - 60, a, now + 4, now - 60, b, now + 3600, now - 60, c, now + 3600))
+    p = StationPortal(d, passes, session=60, grace=0)
+    try:
+        check(wait_for(lambda: [l[1] for l in p.lines()] in ([b], [b, a], [a, b]), 12), "grace 0: a guest who is not there has no session (%r)" % p.lines())
+        check(wait_for(lambda: not table.signed_in(a), 14), "a session that is over signs the guest out")
+        check(table.signed_in(b), "and leaves the others")
+        table.put("127.0.0.4", c)
+        fields, body = p.form("127.0.0.4")
+        st, h, body = p.post("127.0.0.4", dict(fields, code="1357924680"))
+        check(table.signed_in(c), "a pass with seconds left signs in")
+        check(wait_for(lambda: not table.signed_in(c), 14), "and its end signs the guest out")
+        fields, body = p.form("127.0.0.4")
+        st, h, body = p.post("127.0.0.4", dict(fields, code="1357924680"))
+        check("has expired" in body, "the pass is spent")
+    finally:
+        p.stop()
+
+
+def test_stations_ipv6():
+    print("portal: the IPv6 access list of a guest's network")
+    d = fresh_dir()
+    table = Stations(d)
+    a = "02:00:00:00:0d:01"
+    table.put("127.0.0.2", a)
+    passes = Passes(os.path.join(d, "guests"))
+    passes.add("1357924680", duration=3600)
+    passes.write()
+    lasting, now = os.path.join(d, "ipv6-open"), os.path.join(d, "ipv6-now")
+    p = StationPortal(d, passes, extra=["--ipv6", lasting, "--ipv6", now])
+
+    def given():
+        try:
+            with open(table.path + ".ipv6") as f:
+                return [int(l.split()[1]) for l in f]
+        except FileNotFoundError:
+            return []
+
+    def name(path, *lines):
+        with open(path + ".new", "w") as f:
+            f.write("".join(l + "\n" for l in lines))
+        os.rename(path + ".new", path)
+    try:
+        fields, _ = p.form("127.0.0.2")
+        p.post("127.0.0.2", dict(fields, code="1357924680"))
+        check(table.signed_in(a) and given() == [0], "without a list the guest gets no IPv6 (%r)" % given())
+        name(now, "02:00:00:00:00:ab 57", "rubbish", "02:00:00:00:00:aa 56")
+        check(wait_for(lambda: given() == [0, 56], 5), "the network's list reaches a guest who is signed in (%r)" % given())
+        name(now, "02:00:00:00:00:aa 58")
+        check(wait_for(lambda: given() == [0, 56, 58], 5), "and so does another one (%r)" % given())
+        os.remove(now)
+        check(wait_for(lambda: given() == [0, 56, 58, 0], 5), "without its list the guest has no IPv6 again (%r)" % given())
+        name(lasting, "02:00:00:00:00:aa 190")
+        check(wait_for(lambda: given()[-1] == 190, 5), "an open network's guest has all of it (%r)" % given())
+        n = len(given())
+        time.sleep(2.5)
+        check(len(given()) == n and table.signed_in(a), "and nothing is set again while nothing changes")
+        p.stop()
+        p.start()
+        check(wait_for(lambda: given()[n:] == [190], 5), "a restarted portal gives the list once more (%r)" % given())
+    finally:
+        p.stop()
+
+
+def children(pid):
+    with open("/proc/%d/task/%d/children" % (pid, pid)) as f:
+        return [int(x) for x in f.read().split()]
+
+
+def test_stations_killed():
+    print("portal: killed, with guests signed in on the station table")
+    d = fresh_dir()
+    table = Stations(d)
+    a, b, c = "02:00:00:00:0c:01", "02:00:00:00:0c:02", "02:00:00:00:0c:03"
+    table.put("127.0.0.2", a, 1)
+    table.put("127.0.0.3", b, 1)
+    table.put("127.0.0.4", c)
+    passes = Passes(os.path.join(d, "guests"))
+    passes.add("1357924680", duration=3600, max_devices=5)
+    passes.write()
+    now = int(time.time())
+    with open(os.path.join(d, "guest-sessions"), "w") as f:
+        f.write("%d %s %d -\n%d %s %d -\n" % (now - 60, a, now + int(6 * SLOW), now - 60, b, now + 3600))
+    p = StationPortal(d, passes, session=60, grace=30)
+    try:
+        # the portal alone is killed: its keeper starts it again, which ends the session that ran out
+        first = children(p.proc.pid)
+        os.kill(first[0], signal.SIGKILL)
+        check(wait_for(lambda: children(p.proc.pid) not in ([], first), 6), "a killed portal is started again")
+        check(table.signed_in(b), "whose guests stay signed in")
+        check(wait_for(lambda: not table.signed_in(a), 14), "and are signed out when their session is over")
+        check(table.signed_in(b), "each at their own time")
+
+        # the keeper is killed: the portal goes with it, and the next pair takes over
+        child = children(p.proc.pid)[0]
+        p.proc.kill()
+        p.proc.wait()
+        check(wait_for(lambda: not os.path.exists("/proc/%d" % child), 6), "without its keeper the portal ends")
+        with open(p.sessions, "w") as f:
+            f.write("%d %s %d -\n" % (now - 60, b, int(time.time()) - 1))
+        p.start()
+        check(wait_for(lambda: not table.signed_in(b), 6), "a session that ran out meanwhile ends at the start")
+
+        # a session that cannot be put on file signs nobody in
+        wait_for(lambda: p.lines() == [], 5)
+        fields, body = p.form("127.0.0.4")
+        os.path.exists(p.sessions) and os.remove(p.sessions)
+        os.mkdir(p.sessions)
+        p.post("127.0.0.4", dict(fields, code="1357924680"))
+        time.sleep(1.5)
+        check(not table.signed_in(c), "without a session on file nobody is signed in")
+        os.rmdir(p.sessions)
+        fields, body = p.form("127.0.0.4")
+        p.post("127.0.0.4", dict(fields, code="1357924680"))
+        check(table.signed_in(c) and len(p.lines()) == 1, "and with one the guest is (%r)" % p.lines())
+        child = children(p.proc.pid)[0]
+        p.stop()
+        check(not os.path.exists("/proc/%d" % child) and table.signed_in(c), "told to end, both do, and leave the guests")
+    finally:
+        if p.proc.poll() is None:
+            p.stop()
+
+
+def test_stations_terms():
+    print("portal: terms, title and redirect on the station table")
+    d = fresh_dir()
+    table = Stations(d)
+    a = "02:00:00:00:0c:01"
+    table.put("127.0.0.2", a)
+    passes = Passes(os.path.join(d, "guests"))
+    passes.write()
+    terms = "Be nice <b>&\nR\u00e8gles " + "x" * 31000
+    page = page_file(d, "Caf\u00e9 <1>", "https://example.com/hi?a=1&b=2", terms)
+    p = StationPortal(d, passes, extra=["--terms", "--page", page])
+    try:
+        fields, body = p.form("127.0.0.2")
+        check("<title>Caf\u00e9 &lt;1&gt;</title>" in body and "Guest access" not in body, "the title is the portal's, escaped")
+        check(html.escape(terms) in body and body.endswith("</html>"), "the terms are shown whole (%d bytes)" % len(body))
+        st, h, body = p.post("127.0.0.2", dict(fields, accept="1"))
+        check(h.get("location") == "https://example.com/hi?a=1&b=2", "accepting leads to the portal's page (%r)" % h)
+        check(table.signed_in(a) and p.lines()[0][3] == "-", "and signs in without a pass")
+    finally:
+        p.stop()
+
+
+HOLDER = """
+import socket, sys, time
+open("/proc/self/comm", "w").write(sys.argv[2])
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", int(sys.argv[1]))); s.listen(5); print("up", flush=True); time.sleep(60)
+"""
+
+
+def test_stations_port():
+    print("portal: the port the firmware's own program has")
+    d = fresh_dir()
+    Stations(d).put("127.0.0.2", "02:00:00:00:0d:01")
+    passes = Passes(os.path.join(d, "guests"))
+    passes.write()
+    pid = os.environ["RMC_PORTAL_CPD_PID"] = os.path.join(d, "cpd.pid")
+    p = StationPortal(d, passes)
+    try:
+        for name in "other", "cpd":
+            p.stop()
+            holder = subprocess.Popen([sys.executable, "-c", HOLDER, str(p.port), name], stdout=subprocess.PIPE)
+            holder.stdout.readline()
+            with open(pid, "w") as f:
+                f.write("%d\n" % holder.pid)
+            p.start()
+            if name == "other":
+                time.sleep(1.5 * SLOW)
+                check(holder.poll() is None and p.proc.poll() is None, "another program keeps the port, and the portal waits")
+                holder.kill()
+                holder.wait()
+            else:
+                check(wait_for(lambda: holder.poll() is not None, 5), "the firmware's own program is ended")
+            check(wait_for(lambda: p.get("127.0.0.2")[0].startswith("HTTP/1.1 302"), 5), "the portal has the port then")
+    finally:
+        p.stop()
+        del os.environ["RMC_PORTAL_CPD_PID"]
+
+
 def main():
     print("running", " ".join(CMD), "(byte order %s)" % {"<": "little", ">": "big", "=": "native"}[E])
     test_args()
@@ -819,6 +1177,13 @@ def main():
     test_restart_reload_shutdown()
     test_portal()
     test_portal(terms=True)
+    if os.environ.get("RMC_TEST_STATIONS"):
+        test_stations_pass()
+        test_stations_end()
+        test_stations_killed()
+        test_stations_ipv6()
+        test_stations_terms()
+        test_stations_port()
     print("%d checks passed, %d failed" % (passed, failures))
     sys.exit(1 if failures else 0)
 
