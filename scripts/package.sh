@@ -38,8 +38,8 @@ emit() {
     echo "packaged $arch (sha $sha)"
 }
 
-# WPA3 on the ZF7962 with ZoneDirector 9.12.3: docs/sae-passthrough.md, section 9.
-emit mips  2.6.32.24 1 9.12.3.0.166:ad4392d0ab5b67605fcd7b9ceaba30b5f80be6df0f6ffa0bb942a90923b64a25 1
+# WPA3 on the ZF7962 with ZoneDirector 9.12.3 and the ZF7372 with 10.1.2: docs/sae-passthrough.md, sections 9 and 7.
+emit mips  2.6.32.24 1 9.12.3.0.166:ad4392d0ab5b67605fcd7b9ceaba30b5f80be6df0f6ffa0bb942a90923b64a25,10.1.2.0.318:d8595bbcaec78798053367a7866d795d8e456df63de7e3bbae72bb1affbab8ff 1
 emit ppc   2.6.32.24 1
 emit arm   3.14.43   1
 emit arm44 4.4.60    0

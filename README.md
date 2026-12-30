@@ -141,6 +141,22 @@ not. The tools have their own scripts (`scripts/build-iperf3.sh`,
 | `docs` | one page for each fix and tool |
 | `tests` | tests for mesh-gari and the guest-pass roles |
 
+## Release
+
+The file that is released is the one that ran on the APs. Another compiler gives
+other machine code from the same source, so a local build does not count.
+
+1. Push to `main` and wait for the workflow. It lists the files whose hash is not
+   in `tested.sha256`.
+2. Download that run's files, put them on the APs and run the cases there. Read
+   the hash on the AP.
+3. Enter each hash in `tested.sha256` with the APs it ran on. A file that ran on
+   no AP gets `not-run` and the reason, or `not-run:<sha256>` when it has not
+   changed since a release.
+4. Write `docs/release-notes.md`, push, and tag when the workflow is green. The
+   workflow makes the release only if every hash agrees
+   (`scripts/check-tested.sh --release`).
+
 ## Licences
 
 The kernel modules are GPL-2.0-only. The tools' sources, scripts and docs are

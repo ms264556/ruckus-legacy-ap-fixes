@@ -400,6 +400,15 @@ tmpfs after `rmmod` of the module the AP loads at boot (an older `wlanpatch`, ma
 | `rmmod` | pass | rc 0, no oops, BSSs up; a WPA3 attempt then fails and the WPA3 VAP counts 10 unsupported-algorithm frames: the stock words are back without a reboot |
 | reboot | pass | the AP loads what it loaded before, joins, the controller reads Stock |
 
+**From the boot hook, 2026-12-29.** With this release and driver in the `SAE` list of `manifest.env`, `hook.sh` loaded the module
+with `sae=1` at the AP's start and the WPA3 WLAN came up on both radios by itself. Clients with an AIC8800D80 (5 GHz) and an
+AIC8800DC (2.4 GHz) joined with SAE and management frame protection; a wrong password was refused.
+
+**WPA2 and WPA3 on one BSS, 2026-12-29.** The driver takes both key management bits at once: a VAP with `keymgtalgs` 260
+(4, PSK, and 0x100, which the patch advertises as SAE) and `rsncaps` 128 advertises `PSK SAE` and `MFP-capable`. `apmgr`
+sets the one or the other, so the controller sets both with `iwpriv` once the VAP is up. SAE, WPA2 and WPA2 with management
+frame protection joined on both bands, an SAE and a WPA2 client at the same time.
+
 Not looked at on the device: the beacon of the WPA3 VAP after `rmmod` (the neighbour AP's scan table was empty at
 that moment); a WPA3 client other than this Windows one; the scorpion and 11ac-wasp builds (same rule, other `ni`
 register, emulation only).
@@ -466,7 +475,7 @@ loaded by hand from tmpfs with `sae=1`, after `rmmod` of the published one. It r
 | controller adds the WPA3 networks | pass | on the air on both bands |
 | WPA3 client, Windows 11, 5 GHz | pass | joined in 2.7 s, ping 14/14; again later in 4.1 s |
 | the same, 2.4 GHz | pass | joined in 5.5 s, ping 9/12 |
-| WPA3 client, wpa_supplicant 2.10, 5 GHz | pass | SAE group 19, frame protection on, BIP; without a word gone for 30 s, then joined again after a new SAE |
+| WPA3 client, wpa_supplicant 2.10, 5 GHz | pass | SAE group 19, frame protection on, BIP; off the air for 30 s, then joined again after a new SAE |
 | WPA2 and open on the patched AP, both bands | pass | joined in 1.5 to 7.8 s |
 | WPA2 client that offers frame protection | pass | the WPA2 network does not offer it; joined without |
 | free memory | pass | 11.4 MB of 61 MB at the lowest reading, with clients |
@@ -476,7 +485,25 @@ loaded by hand from tmpfs with `sae=1`, after `rmmod` of the published one. It r
 A client that returns with its kept key (no new SAE) failed until the controller named the key in message 1. That was the
 controller's fault, the same on an H510 with 10.5.1, not the module's.
 
-Not looked at: roaming between two patched APs; a run longer than 2.5 hours; other 9.12.3 models.
+**The packaged files, 2026-12-28, same AP.** Module sha256 62e966d7cc2e..., installed by the controller and loaded by the
+boot hook, which passed `sae=1` by itself.
+
+| step | result | what was seen |
+|---|---|---|
+| start, twice | pass | `sae matched=3 written=7 failed=0` and `matched=2 written=3`; confirmed after 90 s; no oops; about 17 MB of 61 MB free after the start |
+| the controller forgets the AP and adopts it again | pass | module loaded with `sae=1`, networks on the air 38 s after the AP was online |
+| Windows 11, 2.4 GHz | pass | joined in 1.5 s, ping 14/14; loss on one spot 0 of 80 with WPA3, 1 of 80 with WPA2 |
+| Windows 11, 5 GHz, channel 149 | pass | joined in 7.1 s, ping 14/14 |
+| Windows 11 after a restart of the AP, 2.4 GHz | pass | joined in 1.6 s, ping 14/14 |
+| the same, 5 GHz, now on channel 60 | pass at the second run | first run: Windows did not find the network ("The specific network is not available"), nothing reached the AP; clients may only listen on a radar channel. Second run: joined in 6.5 s, ping 6/6 |
+| wpa_supplicant, 5 GHz | pass | off the air for 53 s, back with a new SAE; sent away by the controller, back in 6 s with its kept key; key forgotten while the AP still listed it, back in 1 s |
+| SmartZone 2.6.0.0.388 on the same AP | pass | the hook loads the module without `sae=1`, 3 words written, confirmed; two restarts of 2.6 itself are not counted as tries |
+
+A client that asks for a new association with its kept key while the AP still lists it needs a second try after 11 s. It is
+the client (the radio of an R560): it does the same with WPA2, and against an R510 on SmartZone 5.2.2.
+
+Not looked at: roaming between two patched APs; a run longer than 2.5 hours; other 9.12.3 models; a client that vanishes
+without signing off (both clients sign off when their interface goes down).
 
 One thing the stricter tests showed about 10.1.2's write order: with four of its five words in place a dropped
 Authentication frame leaves the `vap+0x1cc` counter at 2 instead of one higher. The frame is still dropped.

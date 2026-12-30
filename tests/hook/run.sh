@@ -89,17 +89,23 @@ sae "no WPA3 on 10.1.2, whose words the module has too" "$KNOWN" 10.1.2.0.318
 sae "no WPA3 where the manifest names none"   "" 9.12.3.0.166
 sae "no WPA3 with an older manifest"          - 9.12.3.0.166
 sae "no WPA3 without a hash"                  9.12.3.0.166 9.12.3.0.166
+LIST="10.1.2.0.318:0000,$KNOWN,10.1.2.0.318:${KNOWN#*:}"
+sae "WPA3 on the second of a list"            "$LIST" 9.12.3.0.166 sae=1
+sae "WPA3 on a release's second driver"       "$LIST" 10.1.2.0.318 sae=1
+sae "no WPA3 on a build not in the list"      "$LIST" 9.12.3.0.170
 # The release's own SAE line against the five drivers that hold the words the module looks for.
-SHIPPED=$(sed -n 's/^emit mips .* \(9[^ ]*:[0-9a-f]*\) 1$/\1/p' "$HERE/../../scripts/package.sh")
+SHIPPED=$(sed -n 's/^emit mips .* \(9[^ ]*:[0-9a-f.,:]*\) 1$/\1/p' "$HERE/../../scripts/package.sh")
 echo ad4392d0ab5b67605fcd7b9ceaba30b5f80be6df0f6ffa0bb942a90923b64a25 > "$T/driver.sha"
 sae "shipped line: WPA3 on the ZF7962's 9.12.3 driver" "$SHIPPED" 9.12.3.0.166 sae=1
+echo d8595bbcaec78798053367a7866d795d8e456df63de7e3bbae72bb1affbab8ff > "$T/driver.sha"
+sae "shipped line: WPA3 on the ZF7372's 10.1.2 driver" "$SHIPPED" 10.1.2.0.318 sae=1
+sae "shipped line: no WPA3 on that driver, had it another release" "$SHIPPED" 9.12.3.0.166
 while read -r version sha name; do
     echo "$sha" > "$T/driver.sha"
     sae "shipped line: no WPA3 on $name" "$SHIPPED" "$version"
     sae "shipped line: no WPA3 on the driver of $name, whatever the release says" "$SHIPPED" 9.12.3.0.166
 done <<'EOF'
 10.1.2.0.318 4c95ef6aa7514f9817f9dfa7a537b96e8a65f28611809e812c2026109e547492 10.1.2 scorpion
-10.1.2.0.318 d8595bbcaec78798053367a7866d795d8e456df63de7e3bbae72bb1affbab8ff 10.1.2 wasp
 10.1.2.0.318 f42c30b576832ae2aeb7c066e96c7191c474c32936cd122c0d8eb268899195ad 10.1.2 11ac-wasp
 10.1.1.0.79 e35e8b07085ab6f82890be0d1f5fcb0386f36db8ee083cc86c91dec149d3c805 10.1.1 R600
 EOF
