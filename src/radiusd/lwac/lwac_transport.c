@@ -1,0 +1,643 @@
+// SPDX-License-Identifier: MIT
+/*
+ * lwac_transport.c - Southbound IP/UDP transport for lwac:
+ *   - ppp mode (ZoneDirector 9.12.3/10.1.2/10.3.1/10.5.1): creates pppN over BSD pty (/dev/ptyp0..7)
+ *     using stock slhc/ppp_generic/ppp_async modules, carries IPv4 UDP 12222/12223 + ICMP Echo.
+ *   - udp mode (Unleashed 200.x): binds 127.0.0.2:12223 and 127.0.0.2:12222 with SO_NO_CHECK=1.
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <termios.h>
+#include <unistd.h>
+
+#include "lwac.h"
+
+#ifndef N_PPP
+#define N_PPP 3
+#endif
+#ifndef SO_NO_CHECK
+#define SO_NO_CHECK 11
+#endif
+struct rmc_npioctl { int protocol; int mode; };
+#ifndef PPPIOCGCHAN
+#define PPPIOCGCHAN      _IOR('t', 55, int)
+#define PPPIOCATTCHAN    _IOW('t', 56, int)
+#define PPPIOCCONNECT    _IOW('t', 58, int)
+#define PPPIOCNEWUNIT    _IOWR('t', 62, int)
+#define PPPIOCSNPMODE    _IOW('t', 75, struct rmc_npioctl)
+#define PPPIOCSASYNCMAP  _IOW('t', 87, int)
+#define PPPIOCSXASYNCMAP _IOW('t', 79, uint32_t[8])
+#define PPPIOCGFLAGS     _IOR('t', 90, int)
+#define PPPIOCSFLAGS     _IOW('t', 89, int)
+#endif
+#define RMC_PPP_IP      0x0021
+#define RMC_NPMODE_PASS 0
+
+static uint16_t ppp_fcs16(const uint8_t *buf, size_t len)
+{
+    uint16_t fcs = 0xffff;
+    size_t i;
+    int b;
+    for (i = 0; i < len; i++) {
+        fcs ^= buf[i];
+        for (b = 0; b < 8; b++)
+            fcs = (fcs & 1) ? (uint16_t)((fcs >> 1) ^ 0x8408) : (uint16_t)(fcs >> 1);
+    }
+    return fcs;
+}
+
+static uint16_t ip_csum(const uint8_t *hdr, size_t len)
+{
+    uint32_t sum = 0;
+    size_t i;
+    for (i = 0; i + 1 < len; i += 2)
+        sum += ((uint32_t)hdr[i] << 8) | hdr[i + 1];
+    if (len & 1)
+        sum += (uint32_t)hdr[len - 1] << 8;
+    while (sum >> 16)
+        sum = (sum & 0xffff) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+static uint16_t l4_csum(uint32_t saddr, uint32_t daddr, uint8_t proto,
+                        const uint8_t *buf, size_t len)
+{
+    uint32_t sum = 0;
+    const uint8_t *sa = (const uint8_t *)&saddr;
+    const uint8_t *da = (const uint8_t *)&daddr;
+    size_t i;
+    sum += ((uint32_t)sa[0] << 8) | sa[1];
+    sum += ((uint32_t)sa[2] << 8) | sa[3];
+    sum += ((uint32_t)da[0] << 8) | da[1];
+    sum += ((uint32_t)da[2] << 8) | da[3];
+    sum += (uint32_t)proto;
+    sum += (uint32_t)len;
+    for (i = 0; i + 1 < len; i += 2)
+        sum += ((uint32_t)buf[i] << 8) | buf[i + 1];
+    if (len & 1)
+        sum += (uint32_t)buf[len - 1] << 8;
+    while (sum >> 16)
+        sum = (sum & 0xffff) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+static void try_insmod(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    off_t sz;
+    uint8_t *img;
+    ssize_t got = 0;
+    if (fd < 0)
+        return;
+    sz = lseek(fd, 0, SEEK_END);
+    if (sz <= 0 || sz > 512 * 1024 || lseek(fd, 0, SEEK_SET) < 0) {
+        close(fd);
+        return;
+    }
+    img = malloc((size_t)sz);
+    if (!img) {
+        close(fd);
+        return;
+    }
+    while (got < sz) {
+        ssize_t n = read(fd, img + got, (size_t)(sz - got));
+        if (n <= 0)
+            break;
+        got += n;
+    }
+    close(fd);
+    if (got == sz) {
+        long rc = syscall(SYS_init_module, img, (unsigned long)sz, "");
+        if (rc != 0 && errno != EEXIST)
+            lwac_log(2, "insmod %s failed: %s", path, strerror(errno));
+    }
+    free(img);
+}
+
+static void load_ppp_modules(void)
+{
+    static const char *const mods[] = {
+        "/lib/modules/3.14.43/kernel/lib/crc-ccitt.ko",
+        "/lib/modules/3.14.43/kernel/drivers/net/slip/slhc.ko",
+        "/lib/modules/3.14.43/kernel/drivers/net/ppp/ppp_generic.ko",
+        "/lib/modules/3.14.43/kernel/drivers/net/ppp/ppp_async.ko",
+        "/lib/modules/2.6.32.24/kernel/drivers/net/slhc.ko",
+        "/lib/modules/2.6.32.24/kernel/drivers/net/ppp_generic.ko",
+        "/lib/modules/2.6.32.24/kernel/drivers/net/ppp_async.ko",
+        NULL
+    };
+    int i;
+    for (i = 0; mods[i]; i++)
+        try_insmod(mods[i]);
+}
+
+static int cfg_p2p_if(const char *ifname, const char *local_ip, const char *peer_ip)
+{
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct ifreq ifr;
+    struct sockaddr_in *a;
+    if (s < 0)
+        return -1;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, IFNAMSIZ, "%s", ifname);
+    a = (struct sockaddr_in *)&ifr.ifr_addr;
+    a->sin_family = AF_INET;
+    if (inet_pton(AF_INET, local_ip, &a->sin_addr) != 1 || ioctl(s, SIOCSIFADDR, &ifr) < 0)
+        goto fail;
+    if (inet_pton(AF_INET, peer_ip, &a->sin_addr) != 1 || ioctl(s, SIOCSIFDSTADDR, &ifr) < 0)
+        goto fail;
+    ifr.ifr_mtu = 1500;
+    if (ioctl(s, SIOCSIFMTU, &ifr) < 0)
+        goto fail;
+    if (ioctl(s, SIOCGIFFLAGS, &ifr) < 0)
+        goto fail;
+    ifr.ifr_flags |= IFF_UP | IFF_RUNNING | IFF_POINTOPOINT | IFF_NOARP;
+    if (ioctl(s, SIOCSIFFLAGS, &ifr) < 0)
+        goto fail;
+    close(s);
+    return 0;
+fail:
+    lwac_log(1, "cfg %s failed: %s", ifname, strerror(errno));
+    close(s);
+    return -1;
+}
+
+static int open_ppp(struct lwac_ppp_ctx *p, const char *local_ip, const char *peer_ip)
+{
+    char pty_path[32], tty_path[32];
+    struct termios t;
+    struct rmc_npioctl npi;
+    int i, ldisc = N_PPP, chan = -1, unit = -1, flags = 0;
+    uint32_t accm = 0, xaccm[8] = {0};
+
+    load_ppp_modules();
+    memset(p, 0, sizeof(*p));
+    p->rx_in = 1; /* Linux ppp_async may omit leading 0x7e on the first frame */
+    p->pty_m = p->pty_s = p->chan_fd = p->unit_fd = -1;
+    for (i = 0; i < 8; i++) {
+        snprintf(pty_path, sizeof(pty_path), "/dev/ptyp%d", i);
+        snprintf(tty_path, sizeof(tty_path), "/dev/ttyp%d", i);
+        p->pty_m = open(pty_path, O_RDWR | O_NOCTTY | O_NONBLOCK);
+        if (p->pty_m >= 0)
+            break;
+    }
+    if (p->pty_m < 0) {
+        lwac_log(1, "open /dev/ptyp* failed: %s", strerror(errno));
+        return -1;
+    }
+    p->pty_s = open(tty_path, O_RDWR | O_NOCTTY);
+    if (p->pty_s < 0)
+        goto fail;
+    if (tcgetattr(p->pty_s, &t) < 0)
+        goto fail;
+    cfmakeraw(&t);
+    t.c_cflag |= CLOCAL | CREAD;
+    cfsetispeed(&t, B115200);
+    cfsetospeed(&t, B115200);
+    if (tcsetattr(p->pty_s, TCSANOW, &t) < 0)
+        goto fail;
+    if (ioctl(p->pty_s, TIOCSETD, &ldisc) < 0)
+        goto fail;
+    if (ioctl(p->pty_s, PPPIOCGCHAN, &chan) < 0)
+        goto fail;
+    p->chan_fd = open("/dev/ppp", O_RDWR);
+    if (p->chan_fd < 0 || ioctl(p->chan_fd, PPPIOCATTCHAN, &chan) < 0)
+        goto fail;
+    ioctl(p->chan_fd, PPPIOCSASYNCMAP, &accm);
+    ioctl(p->chan_fd, PPPIOCSXASYNCMAP, xaccm);
+    if (ioctl(p->chan_fd, PPPIOCGFLAGS, &flags) == 0) {
+        flags &= ~(0x00000001 | 0x00000002);
+        ioctl(p->chan_fd, PPPIOCSFLAGS, &flags);
+    }
+    p->unit_fd = open("/dev/ppp", O_RDWR);
+    if (p->unit_fd < 0 || ioctl(p->unit_fd, PPPIOCNEWUNIT, &unit) < 0)
+        goto fail;
+    if (ioctl(p->chan_fd, PPPIOCCONNECT, &unit) < 0)
+        goto fail;
+    npi.protocol = RMC_PPP_IP;
+    npi.mode = RMC_NPMODE_PASS;
+    if (ioctl(p->unit_fd, PPPIOCSNPMODE, &npi) < 0)
+        goto fail;
+    snprintf(p->ifname, IFNAMSIZ, "ppp%d", unit);
+    if (cfg_p2p_if(p->ifname, local_ip, peer_ip) < 0)
+        goto fail;
+    lwac_log(2, "transport ppp ready: %s (%s <-> %s)", p->ifname, local_ip, peer_ip);
+    return 0;
+fail:
+    lwac_log(1, "open_ppp failed: %s", strerror(errno));
+    if (p->unit_fd >= 0) close(p->unit_fd);
+    if (p->chan_fd >= 0) close(p->chan_fd);
+    if (p->pty_s >= 0) close(p->pty_s);
+    if (p->pty_m >= 0) close(p->pty_m);
+    p->pty_m = p->pty_s = p->chan_fd = p->unit_fd = -1;
+    return -1;
+}
+
+static int ppp_send_ip(struct lwac_ppp_ctx *p, const uint8_t *ip, size_t iplen)
+{
+    static uint8_t frame[4096], wire[9000];
+    size_t i, pos = 0;
+    ssize_t off = 0;
+    uint16_t fcs;
+    if (iplen + 4 > sizeof(frame))
+        return -1;
+    frame[0] = 0x00;
+    frame[1] = 0x21;
+    memcpy(frame + 2, ip, iplen);
+    fcs = (uint16_t)~ppp_fcs16(frame, iplen + 2);
+    frame[iplen + 2] = (uint8_t)(fcs & 0xff);
+    frame[iplen + 3] = (uint8_t)(fcs >> 8);
+    wire[pos++] = 0x7e;
+    for (i = 0; i < iplen + 4; i++) {
+        uint8_t b = frame[i];
+        if (b == 0x7e || b == 0x7d || b < 0x20) {
+            wire[pos++] = 0x7d;
+            wire[pos++] = (uint8_t)(b ^ 0x20);
+        } else {
+            wire[pos++] = b;
+        }
+    }
+    wire[pos++] = 0x7e;
+    while ((size_t)off < pos) {
+        ssize_t w = write(p->pty_m, wire + off, pos - off);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            if (errno == EAGAIN) {
+                usleep(200);
+                continue;
+            }
+            return -1;
+        }
+        off += w;
+    }
+    return 0;
+}
+
+static int open_udp_sock(const char *ip, uint16_t port)
+{
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    int one = 1;
+    struct sockaddr_in a;
+    if (s < 0)
+        return -1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    /* Work around Linux 3.14 afmod.ko kudp_recvfrom rejecting CHECKSUM_PARTIAL on lo */
+    setsockopt(s, SOL_SOCKET, SO_NO_CHECK, &one, sizeof(one));
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    if (inet_pton(AF_INET, ip, &a.sin_addr) != 1 || bind(s, (struct sockaddr *)&a, sizeof(a)) < 0) {
+        lwac_log(1, "bind %s:%u failed: %s", ip, (unsigned)port, strerror(errno));
+        close(s);
+        return -1;
+    }
+    return s;
+}
+
+int lwac_transport_open(struct lwac_transport *t, enum lwac_mode mode,
+                        const char *local_ip, const char *peer_ip)
+{
+    memset(t, 0, sizeof(*t));
+    t->mode = mode;
+    t->fd_ctrl = t->fd_data = -1;
+    t->ppp.pty_m = t->ppp.pty_s = t->ppp.chan_fd = t->ppp.unit_fd = -1;
+    if (inet_pton(AF_INET, local_ip, &t->local_ip_n) != 1 ||
+        inet_pton(AF_INET, peer_ip, &t->peer_ip_n) != 1)
+        return -1;
+    t->last_ap_ip_n = t->local_ip_n;
+    t->last_ap_cport = LWAC_CTRL_PORT;
+    t->last_ap_dport = LWAC_DATA_PORT;
+
+    if (mode == LWAC_MODE_UDP) {
+        t->fd_ctrl = open_udp_sock(peer_ip, LWAC_CTRL_PORT);
+        t->fd_data = open_udp_sock(peer_ip, LWAC_DATA_PORT);
+        if (t->fd_ctrl < 0 || t->fd_data < 0) {
+            lwac_transport_close(t);
+            return -1;
+        }
+        lwac_log(2, "transport udp ready: %s:%u/%u (SO_NO_CHECK)", peer_ip, LWAC_CTRL_PORT, LWAC_DATA_PORT);
+        return 0;
+    }
+    return open_ppp(&t->ppp, local_ip, peer_ip);
+}
+
+void lwac_transport_close(struct lwac_transport *t)
+{
+    if (t->fd_ctrl >= 0) { close(t->fd_ctrl); t->fd_ctrl = -1; }
+    if (t->fd_data >= 0) { close(t->fd_data); t->fd_data = -1; }
+    if (t->ppp.unit_fd >= 0) { close(t->ppp.unit_fd); t->ppp.unit_fd = -1; }
+    if (t->ppp.chan_fd >= 0) { close(t->ppp.chan_fd); t->ppp.chan_fd = -1; }
+    if (t->ppp.pty_s >= 0) { close(t->ppp.pty_s); t->ppp.pty_s = -1; }
+    if (t->ppp.pty_m >= 0) { close(t->ppp.pty_m); t->ppp.pty_m = -1; }
+}
+
+int lwac_transport_fd(const struct lwac_transport *t, int which)
+{
+    if (t->mode == LWAC_MODE_UDP)
+        return which == 0 ? t->fd_ctrl : t->fd_data;
+    return which == 0 ? t->ppp.pty_m : -1;
+}
+
+static size_t build_udp_ip(uint8_t *out, uint32_t saddr, uint32_t daddr,
+                           uint16_t sport, uint16_t dport,
+                           const uint8_t *pay, size_t plen)
+{
+    static uint16_t ipid = 1;
+    size_t ulen = 8 + plen;
+    size_t tlen = 20 + ulen;
+    uint16_t csum, ucsum;
+    out[0] = 0x45; out[1] = 0x00;
+    lw_put_be16(out + 2, (uint16_t)tlen);
+    lw_put_be16(out + 4, ipid++);
+    out[6] = 0; out[7] = 0;
+    out[8] = 64; out[9] = 17;
+    out[10] = 0; out[11] = 0;
+    memcpy(out + 12, &saddr, 4);
+    memcpy(out + 16, &daddr, 4);
+    csum = ip_csum(out, 20);
+    lw_put_be16(out + 10, csum);
+    lw_put_be16(out + 20, sport);
+    lw_put_be16(out + 22, dport);
+    lw_put_be16(out + 24, (uint16_t)ulen);
+    out[26] = 0; out[27] = 0;
+    memcpy(out + 28, pay, plen);
+    ucsum = l4_csum(saddr, daddr, 17, out + 20, ulen);
+    if (ucsum == 0)
+        ucsum = 0xffff;
+    lw_put_be16(out + 26, ucsum);
+    return tlen;
+}
+
+int lwac_transport_send(struct lwac_transport *t, int is_data, const uint8_t *buf, size_t len)
+{
+    if (t->mode == LWAC_MODE_UDP) {
+        int fd = is_data ? t->fd_data : t->fd_ctrl;
+        struct sockaddr_in *dst = is_data ? &t->ap_data_addr : &t->ap_ctrl_addr;
+        int have = is_data ? t->have_ap_data : t->have_ap_ctrl;
+        if (!have || fd < 0)
+            return -1;
+        if (sendto(fd, buf, len, 0, (struct sockaddr *)dst, sizeof(*dst)) != (ssize_t)len) {
+            t->tx_err++;
+            return -1;
+        }
+        return 0;
+    } else {
+        static uint8_t pkt[4096];
+        uint16_t sport = is_data ? LWAC_DATA_PORT : LWAC_CTRL_PORT;
+        uint16_t dport = is_data ? t->last_ap_dport : t->last_ap_cport;
+        size_t tlen;
+        if (len + 28 > sizeof(pkt)) {
+            t->tx_err++;
+            return -1;
+        }
+        tlen = build_udp_ip(pkt, t->peer_ip_n, t->last_ap_ip_n, sport, dport, buf, len);
+        {
+            static int tx_ctrl_log = 0;
+            if (!is_data && (tx_ctrl_log < 10 || len <= 256)) {
+                char sbuf[16], dbuf[16];
+                inet_ntop(AF_INET, &t->peer_ip_n, sbuf, sizeof(sbuf));
+                inet_ntop(AF_INET, &t->last_ap_ip_n, dbuf, sizeof(dbuf));
+                lwac_log(3, "ppp tx udp %s:%u -> %s:%u len=%zu", sbuf, (unsigned)sport, dbuf, (unsigned)dport, len);
+                tx_ctrl_log++;
+            }
+        }
+        if (ppp_send_ip(&t->ppp, pkt, tlen) != 0) {
+            t->tx_err++;
+            return -1;
+        }
+        return 0;
+    }
+}
+
+static void ppp_send_tcp_rst(struct lwac_ppp_ctx *p, uint32_t saddr, uint32_t daddr,
+                             const uint8_t *pkt, size_t len, size_t ihl)
+{
+    static uint16_t rst_ipid = 1;
+    uint16_t sport = lw_be16(pkt + ihl);
+    uint16_t dport = lw_be16(pkt + ihl + 2);
+    uint32_t seq = lw_be32(pkt + ihl + 4);
+    uint32_t ack = lw_be32(pkt + ihl + 8);
+    size_t doff = (size_t)(pkt[ihl + 12] >> 4) * 4;
+    uint8_t flags = pkt[ihl + 13];
+    uint32_t out_seq, out_ack;
+    uint8_t out_flags;
+    uint8_t rst[40];
+    uint16_t csum;
+
+    if (flags & 0x04)
+        return; /* never RST a RST */
+    if (doff < 20)
+        doff = 20;
+    if (flags & 0x10) {
+        out_seq = ack;
+        out_ack = 0;
+        out_flags = 0x04; /* RST */
+    } else {
+        uint32_t seg_len = (len > ihl + doff ? (uint32_t)(len - ihl - doff) : 0u) +
+                           ((flags & 0x02) ? 1u : 0u) + ((flags & 0x01) ? 1u : 0u);
+        out_seq = 0;
+        out_ack = seq + seg_len;
+        out_flags = 0x14; /* RST|ACK */
+    }
+    memset(rst, 0, sizeof(rst));
+    rst[0] = 0x45; rst[1] = 0x00;
+    lw_put_be16(rst + 2, 40);
+    lw_put_be16(rst + 4, rst_ipid++);
+    rst[8] = 64; rst[9] = 6;
+    memcpy(rst + 12, &daddr, 4);
+    memcpy(rst + 16, &saddr, 4);
+    csum = ip_csum(rst, 20);
+    lw_put_be16(rst + 10, csum);
+    lw_put_be16(rst + 20, dport);
+    lw_put_be16(rst + 22, sport);
+    lw_put_be32(rst + 24, out_seq);
+    lw_put_be32(rst + 28, out_ack);
+    rst[32] = 0x50;
+    rst[33] = out_flags;
+    csum = l4_csum(daddr, saddr, 6, rst + 20, 20);
+    lw_put_be16(rst + 36, csum);
+    ppp_send_ip(p, rst, sizeof(rst));
+    lwac_log(2, "ppp rx tcp -> :%u (sent RST)", (unsigned)dport);
+}
+
+static void ppp_send_icmp_port_unreach(struct lwac_ppp_ctx *p, uint32_t saddr, uint32_t daddr,
+                                       const uint8_t *pkt, size_t len, size_t ihl, uint16_t dport)
+{
+    static uint16_t icmp_ipid = 1;
+    uint8_t icmp[128];
+    size_t qlen = len < ihl + 8 ? len : ihl + 8;
+    size_t tlen;
+    uint16_t csum;
+
+    if (qlen > sizeof(icmp) - 28)
+        qlen = sizeof(icmp) - 28;
+    tlen = 20 + 8 + qlen;
+    memset(icmp, 0, tlen);
+    icmp[0] = 0x45; icmp[1] = 0x00;
+    lw_put_be16(icmp + 2, (uint16_t)tlen);
+    lw_put_be16(icmp + 4, icmp_ipid++);
+    icmp[8] = 64; icmp[9] = 1;
+    memcpy(icmp + 12, &daddr, 4);
+    memcpy(icmp + 16, &saddr, 4);
+    csum = ip_csum(icmp, 20);
+    lw_put_be16(icmp + 10, csum);
+    icmp[20] = 3; /* Destination Unreachable */
+    icmp[21] = 3; /* Port Unreachable */
+    memcpy(icmp + 28, pkt, qlen);
+    csum = ip_csum(icmp + 20, 8 + qlen);
+    lw_put_be16(icmp + 22, csum);
+    ppp_send_ip(p, icmp, tlen);
+    lwac_log(2, "ppp rx udp -> :%u (sent ICMP port-unreach)", (unsigned)dport);
+}
+
+static void handle_ip_pkt(struct lwac_transport *t, const uint8_t *pkt, size_t len,
+                          lwac_rx_cb cb, void *ctx)
+{
+    size_t ihl;
+    uint32_t saddr, daddr;
+    uint16_t sport, dport, ulen;
+    if (len < 28 || (pkt[0] >> 4) != 4) {
+        t->drop_ip++;
+        return;
+    }
+    ihl = (size_t)(pkt[0] & 0x0f) * 4;
+    if (ihl < 20 || ihl > len) {
+        t->drop_ip++;
+        return;
+    }
+    memcpy(&saddr, pkt + 12, 4);
+    memcpy(&daddr, pkt + 16, 4);
+    if (daddr != t->peer_ip_n)
+        return;
+    if (pkt[9] == 1 && ihl + 8 <= len && pkt[ihl] == 8) {
+        static uint8_t echo[2048];
+        if (len <= sizeof(echo)) {
+            uint16_t ic, ec;
+            memcpy(echo, pkt, len);
+            memcpy(echo + 12, &daddr, 4);
+            memcpy(echo + 16, &saddr, 4);
+            echo[10] = echo[11] = 0;
+            ic = ip_csum(echo, ihl);
+            lw_put_be16(echo + 10, ic);
+            echo[ihl] = 0;
+            echo[ihl + 2] = echo[ihl + 3] = 0;
+            ec = ip_csum(echo + ihl, len - ihl);
+            lw_put_be16(echo + ihl + 2, ec);
+            if (ppp_send_ip(&t->ppp, echo, len) == 0)
+                t->icmp_echo++;
+        }
+        return;
+    }
+    if (pkt[9] == 6 && ihl + 20 <= len) {
+        ppp_send_tcp_rst(&t->ppp, saddr, daddr, pkt, len, ihl);
+        return;
+    }
+    if (pkt[9] != 17 || ihl + 8 > len)
+        return;
+    sport = lw_be16(pkt + ihl);
+    dport = lw_be16(pkt + ihl + 2);
+    ulen = lw_be16(pkt + ihl + 4);
+    if (ulen < 8 || ihl + ulen > len) {
+        t->drop_ip++;
+        return;
+    }
+    if (dport == LWAC_CTRL_PORT) {
+        static int rx_ctrl_log = 0;
+        size_t plen = (size_t)(ulen - 8);
+        if (rx_ctrl_log < 10 || plen <= 256) {
+            char sbuf[16], dbuf[16];
+            inet_ntop(AF_INET, &saddr, sbuf, sizeof(sbuf));
+            inet_ntop(AF_INET, &daddr, dbuf, sizeof(dbuf));
+            lwac_log(3, "ppp rx udp %s:%u -> %s:%u len=%zu", sbuf, (unsigned)sport, dbuf, (unsigned)dport, plen);
+            rx_ctrl_log++;
+        }
+        t->last_ap_ip_n = saddr;
+        t->last_ap_cport = sport;
+        cb(ctx, 0, pkt + ihl + 8, plen);
+    } else if (dport == LWAC_DATA_PORT) {
+        t->last_ap_ip_n = saddr;
+        t->last_ap_dport = sport;
+        cb(ctx, 1, pkt + ihl + 8, (size_t)(ulen - 8));
+    } else {
+        ppp_send_icmp_port_unreach(&t->ppp, saddr, daddr, pkt, len, ihl, dport);
+    }
+}
+
+void lwac_transport_read(struct lwac_transport *t, int which, lwac_rx_cb cb, void *ctx)
+{
+    static uint8_t buf[4096];
+    if (t->mode == LWAC_MODE_UDP) {
+        int fd = which == 0 ? t->fd_ctrl : t->fd_data;
+        struct sockaddr_in src;
+        socklen_t sl = sizeof(src);
+        ssize_t n = recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&src, &sl);
+        if (n <= 0)
+            return;
+        if (which == 0) {
+            t->ap_ctrl_addr = src;
+            t->have_ap_ctrl = 1;
+        } else {
+            t->ap_data_addr = src;
+            t->have_ap_data = 1;
+        }
+        cb(ctx, which, buf, (size_t)n);
+    } else {
+        struct lwac_ppp_ctx *p = &t->ppp;
+        ssize_t n = read(p->pty_m, buf, sizeof(buf));
+        ssize_t i;
+        if (n <= 0)
+            return;
+        for (i = 0; i < n; i++) {
+            uint8_t b = buf[i];
+            if (b == 0x7e) {
+                if (p->rx_in && p->rx_len >= 4) {
+                    if (ppp_fcs16(p->rx, p->rx_len) != 0xf0b8) {
+                        t->drop_fcs++;
+                    } else {
+                        const uint8_t *f = p->rx;
+                        size_t fl = p->rx_len - 2;
+                        if (fl >= 2 && f[0] == 0xff && f[1] == 0x03) {
+                            f += 2;
+                            fl -= 2;
+                        }
+                        if (fl >= 1 && f[0] == 0x21)
+                            handle_ip_pkt(t, f + 1, fl - 1, cb, ctx);
+                        else if (fl >= 2 && f[0] == 0x00 && f[1] == 0x21)
+                            handle_ip_pkt(t, f + 2, fl - 2, cb, ctx);
+                    }
+                }
+                p->rx_len = 0;
+                p->rx_esc = 0;
+                p->rx_in = 1;
+                continue;
+            }
+            if (!p->rx_in)
+                continue;
+            if (b == 0x7d) {
+                p->rx_esc = 1;
+                continue;
+            }
+            if (p->rx_esc) {
+                b ^= 0x20;
+                p->rx_esc = 0;
+            }
+            if (p->rx_len < sizeof(p->rx))
+                p->rx[p->rx_len++] = b;
+            else {
+                p->rx_in = 0;
+                p->rx_len = 0;
+            }
+        }
+    }
+}

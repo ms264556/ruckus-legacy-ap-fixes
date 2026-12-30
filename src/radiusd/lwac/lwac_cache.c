@@ -1,0 +1,726 @@
+// SPDX-License-Identifier: MIT
+/*
+ * lwac_cache.c - Atomic binary cache for 0x0b Configure Response and 0x25 WLAN Configure Request blobs,
+ * plus parser for lwac-auth.conf (local WPA2/WPA3/DPSK authenticator config) and SysInfo 0x550/0x551 patching.
+ */
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "lwac.h"
+
+#define CACHE_MAGIC   0x4c574143u /* "LWAC" */
+#define CACHE_VERSION 1u
+
+struct cache_hdr {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t crc32;
+    uint32_t cfg_resp_len;
+    uint8_t ap_mac[6];
+    uint8_t ap_ver[8];
+    uint8_t profile;
+    uint8_t wlan_count;
+};
+
+/* ---- Profile & SysInfo keep-AC patching ---- */
+
+enum lwac_profile lwac_profile_from_str(const char *s)
+{
+    if (!s) return LWAC_PROF_ZD1051;
+    if (strcmp(s, "ul20015") == 0) return LWAC_PROF_UL20015;
+    if (strcmp(s, "zd1012") == 0) return LWAC_PROF_ZD1012;
+    if (strcmp(s, "zd1031") == 0) return LWAC_PROF_ZD1031;
+    if (strcmp(s, "zd9123") == 0) return LWAC_PROF_ZD9123;
+    if (strcmp(s, "zd983") == 0) return LWAC_PROF_ZD983;
+    if (strcmp(s, "zd983early") == 0) return LWAC_PROF_ZD983_EARLY;
+    return LWAC_PROF_ZD1051;
+}
+
+enum lwac_profile lwac_profile_from_ver(const uint8_t ver[8])
+{
+    if (ver[0] == 200 && ver[1] == 15) return LWAC_PROF_UL20015;
+    if (ver[0] == 10 && ver[1] == 1)   return LWAC_PROF_ZD1012;
+    if (ver[0] == 10 && ver[1] == 3)   return LWAC_PROF_ZD1031;
+    if (ver[0] == 9 && ver[1] == 12)   return LWAC_PROF_ZD9123;
+    if (ver[0] == 9 && ver[1] == 8)    return LWAC_PROF_ZD983;
+    return LWAC_PROF_ZD1051;
+}
+
+const char *lwac_profile_name(enum lwac_profile p)
+{
+    switch (p) {
+    case LWAC_PROF_UL20015:     return "ul20015";
+    case LWAC_PROF_ZD1012:      return "zd1012";
+    case LWAC_PROF_ZD1031:      return "zd1031";
+    case LWAC_PROF_ZD9123:      return "zd9123";
+    case LWAC_PROF_ZD983:       return "zd983";
+    case LWAC_PROF_ZD983_EARLY: return "zd983early";
+    default:                    return "zd1051";
+    }
+}
+
+/*
+ * SysInfo offsets of allow_all_ac (0x550 in 10.5.1) and keep_ac (0x551 in 10.5.1):
+ *   - 10.5.1 / 200.15: 0x550, 0x551 (gaps in 200.15 start at 0x571)
+ *   - 10.3.1: -64 bytes (Cut 0x164, 64) -> 0x510, 0x511
+ *   - 10.1.2: -65 bytes (Cut 0x29, 2; Cut 0x164, 64; Add 0x319, 1) -> 0x50f, 0x510
+ */
+int lwac_sysinfo_keep_ac_offset(enum lwac_profile p, int *off_550, int *off_551)
+{
+    switch (p) {
+    case LWAC_PROF_ZD1051:
+    case LWAC_PROF_UL20015:
+        *off_550 = 0x550; *off_551 = 0x551; return 0;
+    case LWAC_PROF_ZD1031:
+        *off_550 = 0x510; *off_551 = 0x511; return 0;
+    case LWAC_PROF_ZD1012:
+        *off_550 = 0x50f; *off_551 = 0x510; return 0;
+    case LWAC_PROF_ZD9123:
+        *off_550 = 0x4e3; *off_551 = 0x4e4; return 0;
+    case LWAC_PROF_ZD983:
+    case LWAC_PROF_ZD983_EARLY:
+        *off_550 = 0x4c6; *off_551 = 0x4c7; return 0;
+    default:
+        return -1;
+    }
+}
+
+/*
+ * Patch Vendor Specific (104) sub-element 0x000a (SysInfo) inside a reassembled 0x0b/0x0c payload
+ * so allow_all_ac=0 and keep_ac=1 — preventing apmgr from wiping primary/secondary controller IPs.
+ */
+int lwac_patch_sysinfo_keep_ac(uint8_t *elems, size_t len, enum lwac_profile p)
+{
+    int off0, off1, patched = 0;
+    size_t pos = 0;
+    if (lwac_sysinfo_keep_ac_offset(p, &off0, &off1) != 0)
+        return 0;
+    while (pos + 3 <= len) {
+        uint8_t etype = elems[pos];
+        uint16_t elen = lw_be16(elems + pos + 1);
+        if (pos + 3 + elen > len)
+            break;
+        if (etype == LWAPP_EL_VENDOR && elen >= 8) {
+            uint8_t *v = elems + pos + 3;
+            /* Vendor ID 00 16 81 68 followed by sub-elements [u16 id][u16 len][...] */
+            if (v[0] == 0x00 && v[1] == 0x16 && v[2] == 0x81 && v[3] == 0x68) {
+                size_t sp = 4;
+                while (sp + 4 <= elen) {
+                    uint16_t sid = lw_be16(v + sp);
+                    uint16_t slen = lw_be16(v + sp + 2);
+                    if (sp + 4 + slen > elen)
+                        break;
+                    /* SysInfo sub-element 0x000a: offsets in ZdWireProfile are measured from sub-element header (sp).
+                     * Bound against elen because ZD 10.1.2 writes 3240 into the u16 length field while SysInfo is 3151 B. */
+                    if (sid == 0x000a && sp + (size_t)off1 < elen) {
+                        v[sp + off0] = 0;
+                        v[sp + off1] = 1;
+                        patched = 1;
+                        break;
+                    }
+                    sp += 4 + slen;
+                }
+            }
+        }
+        pos += 3 + elen;
+    }
+    return patched;
+}
+
+void lwac_hash_cfg_resp(const uint8_t *elems, size_t len, uint8_t out_hash[32])
+{
+    uint8_t *tmp = malloc(len ? len : 1);
+    size_t pos = 0;
+    if (!tmp) {
+        lwac_sha256(elems, len, out_hash);
+        return;
+    }
+    if (len)
+        memcpy(tmp, elems, len);
+    while (pos + 3 <= len) {
+        uint8_t etype = tmp[pos];
+        uint16_t elen = lw_be16(tmp + pos + 1);
+        if (pos + 3 + elen > len)
+            break;
+        if (etype == LWAPP_EL_VENDOR && elen >= 8) {
+            uint8_t *v = tmp + pos + 3;
+            if (v[0] == 0x00 && v[1] == 0x16 && v[2] == 0x81 && v[3] == 0x68) {
+                size_t sp = 4;
+                while (sp + 4 <= elen) {
+                    uint16_t sid = lw_be16(v + sp);
+                    uint16_t slen = lw_be16(v + sp + 2);
+                    if (sid == 0x000a && sp + 0x10 <= elen) {
+                        memset(v + sp + 0x0c, 0, 4); /* ignore SysInfo.Time on reconnect */
+                        break;
+                    }
+                    if (sp + 4 + slen > elen)
+                        break;
+                    sp += 4 + slen;
+                }
+            }
+        }
+        pos += 3 + elen;
+    }
+    lwac_sha256(tmp, len, out_hash);
+    free(tmp);
+}
+
+/* ---- Cache binary persistence ---- */
+
+static void extract_wb_keys(const uint8_t *payload, size_t len, struct lwac_wlan_blob *wb);
+
+int lwac_cache_load(struct lwac_cache *c, const char *path)
+{
+    FILE *fp;
+    struct cache_hdr h;
+    uint8_t *body = NULL;
+    size_t body_len, off = 0;
+    uint8_t i;
+
+    memset(c, 0, sizeof(*c));
+    if (!path || !*path)
+        return -1;
+    fp = fopen(path, "rb");
+    if (!fp)
+        return -1;
+    if (fread(&h, sizeof(h), 1, fp) != 1 ||
+        h.magic != CACHE_MAGIC || h.version != CACHE_VERSION ||
+        h.cfg_resp_len > LWAC_MAX_CFG_RESP || h.wlan_count > LWAC_MAX_WLANS) {
+        fclose(fp);
+        return -1;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    long fsz = ftell(fp);
+    if (fsz < (long)sizeof(h)) {
+        fclose(fp);
+        return -1;
+    }
+    body_len = (size_t)fsz - sizeof(h);
+    if (fseek(fp, (long)sizeof(h), SEEK_SET) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    body = malloc(body_len ? body_len : 1);
+    if (!body) {
+        fclose(fp);
+        return -1;
+    }
+    if (body_len && fread(body, 1, body_len, fp) != body_len) {
+        free(body);
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+    if (lwac_crc32(body, body_len) != h.crc32) {
+        lwac_log(1, "cache %s CRC mismatch; ignoring", path);
+        free(body);
+        return -1;
+    }
+    if (h.cfg_resp_len > body_len) {
+        free(body);
+        return -1;
+    }
+    memcpy(c->ap_mac, h.ap_mac, 6);
+    memcpy(c->ap_ver, h.ap_ver, 8);
+    c->profile = (enum lwac_profile)h.profile;
+    c->cfg_resp_len = h.cfg_resp_len;
+    memcpy(c->cfg_resp, body, h.cfg_resp_len);
+    lwac_hash_cfg_resp(c->cfg_resp, c->cfg_resp_len, c->cfg_resp_hash);
+    off = h.cfg_resp_len;
+    for (i = 0; i < h.wlan_count; i++) {
+        uint8_t radio;
+        uint16_t wid, dlen;
+        if (off + 5 > body_len) {
+            free(body);
+            memset(c, 0, sizeof(*c));
+            return -1;
+        }
+        radio = body[off];
+        wid = lw_be16(body + off + 1);
+        dlen = lw_be16(body + off + 3);
+        off += 5;
+        if (dlen > LWAC_MAX_WLAN_BLOB || off + dlen > body_len) {
+            free(body);
+            memset(c, 0, sizeof(*c));
+            return -1;
+        }
+        c->wlans[i].used = 1;
+        c->wlans[i].radio = radio;
+        c->wlans[i].wlan_id = wid;
+        c->wlans[i].len = dlen;
+        memcpy(c->wlans[i].data, body + off, dlen);
+        lwac_sha256(c->wlans[i].data, dlen, c->wlans[i].hash);
+        extract_wb_keys(c->wlans[i].data, dlen, &c->wlans[i]);
+        off += dlen;
+    }
+    free(body);
+    c->valid = (c->cfg_resp_len > 0);
+    lwac_log(2, "loaded cache %s: cfg=%uB wlans=%u profile=%s",
+             path, (unsigned)c->cfg_resp_len, (unsigned)h.wlan_count, lwac_profile_name(c->profile));
+    return c->valid ? 0 : -1;
+}
+
+int lwac_cache_save(const struct lwac_cache *c, const char *path)
+{
+    char tmp[256];
+    struct cache_hdr h;
+    uint8_t *body;
+    size_t body_len = c->cfg_resp_len, off = 0;
+    int i, fd;
+    uint8_t wcnt = 0;
+    if (!path || !*path)
+        return -1;
+    if (snprintf(tmp, sizeof(tmp), "%s.tmp", path) >= (int)sizeof(tmp))
+        return -1;
+    for (i = 0; i < LWAC_MAX_WLANS; i++) {
+        if (c->wlans[i].used) {
+            wcnt++;
+            body_len += 5 + c->wlans[i].len;
+        }
+    }
+    body = malloc(body_len ? body_len : 1);
+    if (!body)
+        return -1;
+    memcpy(body, c->cfg_resp, c->cfg_resp_len);
+    off = c->cfg_resp_len;
+    for (i = 0; i < LWAC_MAX_WLANS; i++) {
+        if (!c->wlans[i].used)
+            continue;
+        body[off] = c->wlans[i].radio;
+        lw_put_be16(body + off + 1, c->wlans[i].wlan_id);
+        lw_put_be16(body + off + 3, c->wlans[i].len);
+        memcpy(body + off + 5, c->wlans[i].data, c->wlans[i].len);
+        off += 5 + c->wlans[i].len;
+    }
+    memset(&h, 0, sizeof(h));
+    h.magic = CACHE_MAGIC;
+    h.version = CACHE_VERSION;
+    h.crc32 = lwac_crc32(body, body_len);
+    h.cfg_resp_len = c->cfg_resp_len;
+    memcpy(h.ap_mac, c->ap_mac, 6);
+    memcpy(h.ap_ver, c->ap_ver, 8);
+    h.profile = (uint8_t)c->profile;
+    h.wlan_count = wcnt;
+
+    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        free(body);
+        return -1;
+    }
+    if (write(fd, &h, sizeof(h)) != (ssize_t)sizeof(h) ||
+        (body_len && write(fd, body, body_len) != (ssize_t)body_len) ||
+        fsync(fd) != 0) {
+        close(fd);
+        unlink(tmp);
+        free(body);
+        return -1;
+    }
+    close(fd);
+    free(body);
+    if (rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+int lwac_cache_set_cfg_resp(struct lwac_cache *c, const uint8_t *payload, size_t len)
+{
+    uint8_t hash[32];
+    if (len == 0 || len > LWAC_MAX_CFG_RESP)
+        return -1;
+    lwac_hash_cfg_resp(payload, len, hash);
+    if (c->cfg_resp_len == len && memcmp(c->cfg_resp_hash, hash, 32) == 0)
+        return 0; /* unchanged */
+    memcpy(c->cfg_resp, payload, len);
+    c->cfg_resp_len = (uint32_t)len;
+    memcpy(c->cfg_resp_hash, hash, 32);
+    c->valid = 1;
+    return 1; /* changed */
+}
+
+static void extract_wlan_keys(const uint8_t *payload, size_t len,
+                              uint8_t *have_gtk, uint8_t *gtk_id, uint8_t gtk[16],
+                              uint8_t *have_igtk, uint8_t *igtk_id, uint8_t igtk[16])
+{
+    size_t p = 0;
+    *have_gtk = 0;
+    *have_igtk = 0;
+    while (p + 3 <= len) {
+        uint8_t t = payload[p];
+        uint16_t el = lw_be16(payload + p + 1);
+        if (p + 3 + el > len)
+            break;
+        if (t == LWAPP_EL_ADD_WLAN && el >= 42) {
+            const uint8_t *v = payload + p + 3;
+            if (lw_be32(v + 5) == 4) { /* CCMP GTK */
+                memcpy(gtk, v + 9, 16);
+                *gtk_id = v[41];
+                *have_gtk = 1;
+            }
+            if (el >= 91 && lw_be32(v + 54) == 8) { /* BIP IGTK */
+                memcpy(igtk, v + 58, 16);
+                *igtk_id = v[90];
+                *have_igtk = 1;
+            }
+        } else if (t == LWAPP_EL_UPD_WLAN && el >= 40) {
+            const uint8_t *v = payload + p + 3;
+            uint32_t cipher = lw_be32(v + 3);
+            if (cipher == 4) { /* CCMP GTK */
+                memcpy(gtk, v + 7, 16);
+                *gtk_id = v[39];
+                *have_gtk = 1;
+            } else if (cipher == 8) { /* BIP IGTK */
+                memcpy(igtk, v + 7, 16);
+                *igtk_id = v[39];
+                *have_igtk = 1;
+            }
+        }
+        p += 3 + el;
+    }
+}
+
+static void extract_wb_keys(const uint8_t *payload, size_t len, struct lwac_wlan_blob *wb)
+{
+    uint8_t hg = 0, gid = 0, g[16], hi = 0, iid = 0, ig[16];
+    extract_wlan_keys(payload, len, &hg, &gid, g, &hi, &iid, ig);
+    if (hg) { wb->gtk_id = gid; memcpy(wb->gtk, g, 16); wb->have_gtk = 1; }
+    if (hi) { wb->igtk_id = iid; memcpy(wb->igtk, ig, 16); wb->have_igtk = 1; }
+}
+
+int lwac_cache_upsert_wlan(struct lwac_cache *c, uint8_t radio, uint16_t wlan_id,
+                           const uint8_t *payload, size_t len, int *out_changed, int *out_gtk_only)
+{
+    int i, slot = -1;
+    uint8_t hash[32];
+    if (out_changed) *out_changed = 1;
+    if (out_gtk_only) *out_gtk_only = 0;
+    if (len == 0 || len > LWAC_MAX_WLAN_BLOB)
+        return -1;
+    lwac_sha256(payload, len, hash);
+    for (i = 0; i < LWAC_MAX_WLANS; i++) {
+        if (c->wlans[i].used && c->wlans[i].radio == radio && c->wlans[i].wlan_id == wlan_id) {
+            slot = i;
+            break;
+        }
+        if (!c->wlans[i].used && slot < 0)
+            slot = i;
+    }
+    if (slot < 0)
+        return -1;
+    if (c->wlans[slot].used) {
+        if (c->wlans[slot].len == len && memcmp(c->wlans[slot].hash, hash, 32) == 0) {
+            if (out_changed) *out_changed = 0;
+            return 0;
+        }
+        /* Detect GTK-only change when payload length matches and only key bytes changed */
+        if (c->wlans[slot].len == len && out_gtk_only) {
+            size_t j, diff_cnt = 0, first_diff = 0, last_diff = 0;
+            for (j = 0; j < len; j++) {
+                if (c->wlans[slot].data[j] != payload[j]) {
+                    if (!diff_cnt) first_diff = j;
+                    last_diff = j;
+                    diff_cnt++;
+                }
+            }
+            if (diff_cnt > 0 && first_diff >= 3 && (last_diff - first_diff) <= 56)
+                *out_gtk_only = 1;
+        }
+    }
+    c->wlans[slot].used = 1;
+    c->wlans[slot].radio = radio;
+    c->wlans[slot].wlan_id = wlan_id;
+    c->wlans[slot].len = (uint16_t)len;
+    memcpy(c->wlans[slot].data, payload, len);
+    memcpy(c->wlans[slot].hash, hash, 32);
+    extract_wb_keys(payload, len, &c->wlans[slot]);
+    return 0;
+}
+
+int lwac_cache_update_wlan_key(struct lwac_cache *c, uint8_t radio, uint16_t wlan_id,
+                               const uint8_t *payload, size_t len, int *out_changed)
+{
+    int i;
+    uint8_t hg = 0, gid = 0, g[16], hi = 0, iid = 0, ig[16];
+    if (out_changed) *out_changed = 0;
+    extract_wlan_keys(payload, len, &hg, &gid, g, &hi, &iid, ig);
+    if (!hg && !hi)
+        return 0;
+    for (i = 0; i < LWAC_MAX_WLANS; i++) {
+        struct lwac_wlan_blob *wb = &c->wlans[i];
+        if (!wb->used || wb->radio != radio || wb->wlan_id != wlan_id)
+            continue;
+        if (hg && (!wb->have_gtk || wb->gtk_id != gid || memcmp(wb->gtk, g, 16) != 0)) {
+            wb->have_gtk = 1; wb->gtk_id = gid; memcpy(wb->gtk, g, 16);
+            if (out_changed) *out_changed = 1;
+        }
+        if (hi && (!wb->have_igtk || wb->igtk_id != iid || memcmp(wb->igtk, ig, 16) != 0)) {
+            wb->have_igtk = 1; wb->igtk_id = iid; memcpy(wb->igtk, ig, 16);
+            if (out_changed) *out_changed = 1;
+        }
+        return 0;
+    }
+    return -1;
+}
+
+void lwac_sync_wlan_keys(struct lwac_app *app, uint8_t radio, uint16_t wlan_id,
+                         const uint8_t *payload, size_t len)
+{
+    uint8_t hg = 0, gid = 0, g[16], hi = 0, iid = 0, ig[16];
+    struct lwac_wlan_auth *w = lwac_auth_find_id(&app->auth, radio, wlan_id);
+    if (!w)
+        return;
+    extract_wlan_keys(payload, len, &hg, &gid, g, &hi, &iid, ig);
+    if (hg) {
+        w->has_gtk = 1;
+        w->gtk_id = gid;
+        memcpy(w->gtk, g, 16);
+    }
+    if (hi) {
+        w->has_igtk = 1;
+        w->igtk_id = iid;
+        memcpy(w->igtk, ig, 16);
+    }
+}
+
+int lwac_cache_remove_wlan(struct lwac_cache *c, uint8_t radio, uint16_t wlan_id)
+{
+    int i;
+    for (i = 0; i < LWAC_MAX_WLANS; i++) {
+        if (c->wlans[i].used && c->wlans[i].radio == radio && c->wlans[i].wlan_id == wlan_id) {
+            memset(&c->wlans[i], 0, sizeof(c->wlans[i]));
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ---- lwac-auth.conf parser ---- */
+
+static int hex_val(char ch)
+{
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+static int parse_hex(const char *s, uint8_t *out, size_t max_len, size_t *out_len)
+{
+    size_t n = 0;
+    while (s[0] && s[1]) {
+        int hi = hex_val(s[0]), lo = hex_val(s[1]);
+        if (hi < 0 || lo < 0 || n >= max_len)
+            return -1;
+        out[n++] = (uint8_t)((hi << 4) | lo);
+        s += 2;
+    }
+    if (s[0]) return -1;
+    if (out_len) *out_len = n;
+    return 0;
+}
+
+static int parse_mac_str(const char *s, uint8_t mac[6])
+{
+    unsigned int b[6];
+    int i;
+    if (sscanf(s, "%02x:%02x:%02x:%02x:%02x:%02x",
+               &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) != 6)
+        return -1;
+    for (i = 0; i < 6; i++)
+        mac[i] = (uint8_t)b[i];
+    return 0;
+}
+
+static char *trim(char *s)
+{
+    size_t n;
+    while (*s && isspace((unsigned char)*s)) s++;
+    n = strlen(s);
+    while (n > 0 && isspace((unsigned char)s[n - 1])) s[--n] = '\0';
+    return s;
+}
+
+int lwac_auth_load(struct lwac_auth_db *db, const char *path)
+{
+    FILE *fp;
+    char line[512];
+    struct lwac_wlan_auth *cur = NULL;
+    int idx = -1;
+
+    memset(db, 0, sizeof(*db));
+    if (!path || !*path)
+        return -1;
+    fp = fopen(path, "r");
+    if (!fp)
+        return -1;
+
+    while (fgets(line, sizeof(line), fp)) {
+        char *eq, *k, *v, *p = trim(line);
+        if (!*p || *p == '#')
+            continue;
+        if (strcmp(p, "[wlan]") == 0) {
+            if (++idx >= LWAC_MAX_WLANS)
+                break;
+            cur = &db->wlans[idx];
+            memset(cur, 0, sizeof(*cur));
+            cur->used = 1;
+            cur->gtk_id = 1;
+            cur->igtk_id = 4;
+            continue;
+        }
+        eq = strchr(p, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        k = trim(p);
+        v = trim(eq + 1);
+        if (!cur) {
+            if (strcmp(k, "sta_profile") == 0) {
+                db->profile = lwac_profile_from_str(v);
+                db->has_profile = 1;
+            }
+            continue;
+        }
+        if (strcmp(k, "radio") == 0) cur->radio = (uint8_t)atoi(v);
+        else if (strcmp(k, "wlan_id") == 0) cur->wlan_id = (uint16_t)atoi(v);
+        else if (strcmp(k, "vlan") == 0) cur->vlan = (uint16_t)atoi(v);
+        else if (strcmp(k, "idle_timeout") == 0) cur->idle_timeout = (uint16_t)atoi(v);
+        else if (strcmp(k, "bssid") == 0) parse_mac_str(v, cur->bssid);
+        else if (strcmp(k, "ssid") == 0) {
+            snprintf(cur->ssid, sizeof(cur->ssid), "%s", v);
+            cur->ssid_len = (uint8_t)strlen(cur->ssid);
+        } else if (strcmp(k, "akm") == 0) {
+            if (strcmp(v, "open") == 0) cur->sec = LWAC_SEC_OPEN;
+            else if (strcmp(v, "psk") == 0) cur->sec = LWAC_SEC_PSK;
+            else if (strcmp(v, "sae") == 0) cur->sec = LWAC_SEC_SAE;
+            else if (strcmp(v, "psk_sae") == 0) cur->sec = LWAC_SEC_PSK_SAE;
+            else if (strcmp(v, "dpsk") == 0) cur->sec = LWAC_SEC_DPSK;
+        } else if (strcmp(k, "pmf") == 0) cur->pmf = (uint8_t)atoi(v);
+        else if (strcmp(k, "pmk") == 0) {
+            size_t n = 0;
+            if (parse_hex(v, cur->pmk, 32, &n) == 0 && n == 32)
+                cur->has_pmk = 1;
+        } else if (strcmp(k, "passphrase") == 0) {
+            snprintf(cur->pass, sizeof(cur->pass), "%s", v);
+            cur->pass_len = (uint8_t)strlen(cur->pass);
+        } else if (strcmp(k, "pt") == 0) {
+            size_t n = 0;
+            if (parse_hex(v, cur->pt, 64, &n) == 0 && n == 64)
+                cur->has_pt = 1;
+        } else if (strcmp(k, "gtk_id") == 0) cur->gtk_id = (uint8_t)atoi(v);
+        else if (strcmp(k, "gtk") == 0) {
+            size_t n = 0;
+            if (parse_hex(v, cur->gtk, 16, &n) == 0 && n == 16)
+                cur->has_gtk = 1;
+        } else if (strcmp(k, "igtk_id") == 0) cur->igtk_id = (uint8_t)atoi(v);
+        else if (strcmp(k, "igtk") == 0) {
+            size_t n = 0;
+            if (parse_hex(v, cur->igtk, 16, &n) == 0 && n == 16)
+                cur->has_igtk = 1;
+        } else if (strcmp(k, "rsn") == 0) {
+            size_t n = 0;
+            if (parse_hex(v, cur->rsn, sizeof(cur->rsn), &n) == 0)
+                cur->rsn_len = (uint8_t)n;
+        } else if (strcmp(k, "dpsk") == 0 && cur->dpsk_count < LWAC_MAX_DPSK) {
+            /* Format: <mac|*>:<vlan>:<pmk_hex> */
+            char *c1 = strchr(v, ':'), *c2;
+            if (c1) {
+                struct lwac_dpsk_entry *de = &cur->dpsk[cur->dpsk_count];
+                size_t n = 0;
+                *c1++ = '\0';
+                c2 = strchr(c1, ':');
+                if (c2) {
+                    *c2++ = '\0';
+                    if (strcmp(v, "*") != 0 && parse_mac_str(v, de->mac) == 0)
+                        de->has_mac = 1;
+                    de->vlan = (uint16_t)atoi(c1);
+                    if (parse_hex(c2, de->pmk, 32, &n) == 0 && n == 32)
+                        cur->dpsk_count++;
+                }
+            }
+        }
+    }
+    fclose(fp);
+    /* Precompute PMK if passphrase given and PMK absent */
+    for (idx = 0; idx < LWAC_MAX_WLANS; idx++) {
+        struct lwac_wlan_auth *w = &db->wlans[idx];
+        if (!w->used) continue;
+        if (!w->has_pmk && w->pass_len > 0 && w->ssid_len > 0 &&
+            (w->sec == LWAC_SEC_PSK || w->sec == LWAC_SEC_PSK_SAE)) {
+            if (lwac_wpa_pmk(w->pass, (const uint8_t *)w->ssid, w->ssid_len, w->pmk) == 0)
+                w->has_pmk = 1;
+        }
+        if (!w->has_pt && w->pass_len > 0 && w->ssid_len > 0 &&
+            (w->sec == LWAC_SEC_SAE || w->sec == LWAC_SEC_PSK_SAE)) {
+            if (lwac_sae_derive_pt((const uint8_t *)w->ssid, w->ssid_len,
+                                   (const uint8_t *)w->pass, w->pass_len, NULL, 0, w->pt) == 0)
+                w->has_pt = 1;
+        }
+        if (w->rsn_len == 0) {
+            static const uint8_t rsn_psk[22] = {
+                48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4,
+                1, 0, 0x00, 0x0f, 0xac, 2, 0x00, 0x00
+            };
+            static const uint8_t rsn_psk_pmf[28] = {
+                48, 26, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4,
+                1, 0, 0x00, 0x0f, 0xac, 2, 0x80, 0x00,
+                0x00, 0x00, 0x00, 0x0f, 0xac, 6
+            };
+            static const uint8_t rsn_sae[28] = {
+                48, 26, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4,
+                1, 0, 0x00, 0x0f, 0xac, 8, 0xc0, 0x00,
+                0x00, 0x00, 0x00, 0x0f, 0xac, 6
+            };
+            static const uint8_t rsn_mixed[32] = {
+                48, 30, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4,
+                2, 0, 0x00, 0x0f, 0xac, 2, 0x00, 0x0f, 0xac, 8, 0x80, 0x00,
+                0x00, 0x00, 0x00, 0x0f, 0xac, 6
+            };
+            if (w->sec == LWAC_SEC_PSK || w->sec == LWAC_SEC_DPSK) {
+                if (w->pmf != 0) {
+                    memcpy(w->rsn, rsn_psk_pmf, sizeof(rsn_psk_pmf));
+                    w->rsn[20] = (w->pmf == 2) ? 0xc0 : 0x80;
+                    w->rsn_len = sizeof(rsn_psk_pmf);
+                } else {
+                    memcpy(w->rsn, rsn_psk, sizeof(rsn_psk));
+                    w->rsn_len = sizeof(rsn_psk);
+                }
+            } else if (w->sec == LWAC_SEC_SAE) {
+                memcpy(w->rsn, rsn_sae, sizeof(rsn_sae));
+                w->rsn_len = sizeof(rsn_sae);
+            } else if (w->sec == LWAC_SEC_PSK_SAE) {
+                memcpy(w->rsn, rsn_mixed, sizeof(rsn_mixed));
+                w->rsn_len = sizeof(rsn_mixed);
+            }
+        }
+    }
+    return 0;
+}
+
+struct lwac_wlan_auth *lwac_auth_find_bssid(struct lwac_auth_db *db, const uint8_t bssid[6])
+{
+    int i;
+    for (i = 0; i < LWAC_MAX_WLANS; i++) {
+        if (db->wlans[i].used && memcmp(db->wlans[i].bssid, bssid, 6) == 0)
+            return &db->wlans[i];
+    }
+    return NULL;
+}
+
+struct lwac_wlan_auth *lwac_auth_find_id(struct lwac_auth_db *db, uint8_t radio, uint16_t wlan_id)
+{
+    int i;
+    for (i = 0; i < LWAC_MAX_WLANS; i++) {
+        if (db->wlans[i].used && db->wlans[i].radio == radio && db->wlans[i].wlan_id == wlan_id)
+            return &db->wlans[i];
+    }
+    return NULL;
+}

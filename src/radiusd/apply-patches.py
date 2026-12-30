@@ -221,17 +221,25 @@ GUEST_SOURCES = ["rmc-guest.h", "rmc-guest.c", "rmc-guestd.c", "rmc-portal.c", "
 for name in GUEST_SOURCES:
     shutil.copyfile(here / "guest" / name, root / "hostapd" / name)
 
+LWAC_SOURCES = ["lwac.h", "lwac_transport.c", "lwac_crypto.c", "lwac_cache.c",
+                "lwac_proto.c", "lwac_sta.c", "lwac_proxy.c", "lwac_main.c"]
+for name in LWAC_SOURCES:
+    shutil.copyfile(here / "lwac" / name, root / "hostapd" / name)
+
 replace("hostapd/Makefile",
 """OBJS += main.o
 """,
 """OBJS += main.o
 OBJS += rmc-guest.o rmc-guestd.o rmc-portal.o rmc-station.o rmc-relay.o rmc-nat.o rmc-guest-crypto.o
+OBJS += lwac_transport.o lwac_crypto.o lwac_cache.o lwac_proto.o lwac_sta.o lwac_proxy.o lwac_main.o
+CFLAGS += -DCONFIG_ECC
 """)
 
 replace("hostapd/main.c",
 """int main(int argc, char *argv[])
 {""",
 """int rmc_guest_main(int argc, char *argv[]);
+int rmc_lwac_main(int argc, char *argv[]);
 
 int main(int argc, char *argv[])
 {""")
@@ -241,7 +249,10 @@ replace("hostapd/main.c",
 		return -1;
 
 	os_memset(&interfaces, 0, sizeof(interfaces));""",
-"""	ret = rmc_guest_main(argc, argv);
+"""	ret = rmc_lwac_main(argc, argv);
+	if (ret != -1)
+		return ret;
+	ret = rmc_guest_main(argc, argv);
 	if (ret != -1)
 		return ret;
 	ret = 1;
