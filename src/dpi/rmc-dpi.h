@@ -18,6 +18,7 @@
 #define DPI_BLOCK     1           /* names are asked for before the frame goes on, and HTTP/3 is dropped */
 #define DPI_COUNT     2           /* traffic is counted, names are told */
 #define DPI_PRIO      4           /* flows of a class are marked, names are told */
+#define DPI_GUARD     8           /* a client's router advertisements and DHCP answers are dropped */
 
 #define DPI_ASK       1           /* the frame is held until DPI_VERDICT or DPI_HOLD_MS */
 #define DPI_TELL      2

@@ -23,12 +23,16 @@ and refuses another kernel.
 - **Marking.** The flows the program classes get their DSCP bits set on the way to the client and back: 0xC0 calls, 0xA0
   games over UDP. The radio driver queues by them. Calls get 0xA0 where a network has a speed limit.
 
+- **Guard.** From a client of a network with `guard`, router advertisements, DHCPv6 answers (UDP 546) and DHCP answers (UDP 68) are dropped.
+  This too ends 10 s after the program does.
+
 The program hears of frames on `lo` (EtherType 0x88B6) and answers through `/proc/rmc_dpi`; both are in `rmc-dpi.h`.
 
 ## The program
 
 `rmc-dpi -c <config> [-r <report> -x <program> -i <seconds>]`. The configuration is the `[policy]` blocks of `avpd`'s
-`web_filter_config.txt`, then `<BSSID> <policy id, 0 for none> [count] [prio|prio-video]` for each network. SIGHUP reads it again; a network that is gone
+`web_filter_config.txt`, then `<BSSID> <policy id, 0 for none> [count] [prio|prio-video]` for each network,
+and `guard <BSSID>` for each whose clients may not act as a router or DHCP server (earlier versions pass over such a line). SIGHUP reads it again; a network that is gone
 from it is turned off in the module.
 
 - A blocked name gets "no such name" for DNS, a reset for TLS and HTTP, over IPv4 and IPv6.

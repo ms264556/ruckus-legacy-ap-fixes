@@ -276,6 +276,32 @@ int main(void)
     /* cut short, broken */
     for (i = 14; i < 74; i++) { s = in(dev_w32, f, i); CHECK(s != 0); kfree_skb(s); }
 
+    /* what a router or a DHCP server sends, from a client: dropped where the network says so, to everyone too, the rest passes */
+    {
+        static const u8 all[6] = { 0x33, 0x33, 0, 0, 0, 1 };
+        u8 ra[86] = { 0 }, d6[70] = { 0 };
+
+        cmd(DPI_NET, 32, 0, 0); cmd(DPI_NET, 33, DPI_GUARD, 0);
+        memcpy(ra, all, 6); memcpy(ra + 6, STA, 6); ra[12] = 0x86; ra[13] = 0xdd; ra[14] = 0x60;
+        memcpy(d6, ra, 15);
+        ra[19] = 32; ra[20] = 58; ra[54] = 134;
+        d6[19] = 16; d6[20] = 17; d6[54] = 2; d6[55] = 0x23; d6[56] = 2; d6[57] = 0x22;      /* 547 to 546 */
+        i = alive;
+        CHECK(!in(dev_w33, ra, 86) && !in(dev_w33, d6, 70) && alive == i);
+        s = in(dev_w32, ra, 86); CHECK(s != 0); kfree_skb(s);
+        s = in(dev_eth, ra, 86); CHECK(s != 0); kfree_skb(s);
+        s = in(dev_eth, d6, 70); CHECK(s != 0); kfree_skb(s);
+        ra[54] = 133; s = in(dev_w33, ra, 86); CHECK(s != 0); kfree_skb(s);                  /* a solicitation */
+        ra[20] = 0; ra[54] = 58; ra[62] = 134; CHECK(!in(dev_w33, ra, 86));                  /* behind an extension header */
+        d6[55] = 0x22; d6[57] = 0x23; s = in(dev_w33, d6, 70); CHECK(s != 0); kfree_skb(s);  /* its own question */
+        for (i = 14; i < 58; i++) { s = in(dev_w33, ra, i); CHECK(s != 0); kfree_skb(s); }
+        n = ip4(f, all, STA, 17, 0x0a000009, 0xffffffff, 67, 68, "x", 1, 0); CHECK(!in(dev_w33, f, n));
+        n = ip4(f, all, STA, 17, 0x0a000009, 0xffffffff, 67, 68, "x", 1, 5); CHECK(!in(dev_w33, f, n));
+        n = ip4(f, all, STA, 17, 0, 0xffffffff, 68, 67, "x", 1, 0); s = in(dev_w33, f, n); CHECK(s != 0); kfree_skb(s);
+        flows_now(fl); CHECK(!flows_now(fl) && !queued);
+        cmd(DPI_NET, 33, 0, 0);
+    }
+
     /* the program died: after DPI_GONE HTTP/3 and questions pass, and are dropped and asked about again once it is back */
     cmd(DPI_NET, 32, DPI_BLOCK, 0);
     n = ip4(f, GW, STA, 17, 0x0a000009, 0x08080808, 5000, 443, hello, 600, 0);
