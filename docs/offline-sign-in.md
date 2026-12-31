@@ -44,6 +44,9 @@ that restarts has no networks. `rmc-radiusd lwac` runs on the AP between its LWA
 - **Radar channels in a mesh:** the driver of 9.12.3 sends on a radar channel without listening first, from some 24 s after each start. Without
   the controller the AP starts on the settings in `radar=ELEMENT OFFSET HEX` of its file, which have no radar channel. From 40 s after its start the
   program reads and sets the driver's count, and gives the AP its own channels once it listens. The hand-over says so (element 0xf8).
+  Limits of v0.1.22, read from the code: an AP that no channel without radar is left for (a ZF7782 outdoors in Turkey) starts on its radar
+  channel and stays there without listening until the controller is back, as with v0.1.21; and one whose settings changed right before the
+  controller went, or that was joining then, may stay off its radar channels until the controller is back.
 - **Hours:** pauses, bedtimes, used-up daily limits, network schedules and "off at" go on for 14 days from the controller's last file
   ([below](#hours)).
 - **Another configuration than the AP runs, or other firmware on offer:** the program leaves the AP's session unanswered. The AP joins
@@ -223,7 +226,9 @@ ZF7372 10.1.2, the released program: a client signed in while cut off, and staye
 R650 200.19, the program of v0.1.22: WPA2, WPA3 and WPA2/WPA3 clients signed in without the controller on both bands, moved with 802.11r, and stayed on at
 two returns. With the released program also 802.1X and private passwords, 10 of 10 pings each. A client whose private password has a VLAN of its own
 signed in, but its answer to a new group key was not taken: with nobody else on the network the old key stays, else the client is sent away once
-per renewal. The cause is not known.
+per renewal. That was with the network in VLAN 1 and the password in VLAN 96. The other way round the client could not sign in without the
+controller, 2 of 2: the program did not act on message 2 of the handshake. In both cases the client's answer was right and reached the AP's loopback
+interface. The cause is not known.
 
 **Not tried on an AP:** more than 256 private passwords, keys per VLAN on 10.1.2, and clients staying on at the controller's
 return on 200.15.
