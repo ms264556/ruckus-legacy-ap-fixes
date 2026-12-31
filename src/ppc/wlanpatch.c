@@ -63,6 +63,72 @@ static const struct mg_layout mg_layouts[] = {
 
 #include "../common/mesh_gari.h"
 
+/* ---- listed-wifi: kernel offsets ----------------------------------------- */
+
+#include "../common/listed_wifi_layout.h"
+
+static const struct lw_layout lw_layouts[] = {
+    {   /* 2.6.32.24: 9.12.3 */
+        .len = 0x54, .data_len = 0x58, .data = 0xa4, .mac_header = 0x94,
+        .dev = 0x18, .vlan = 0x70, .dev_port = 0x204, .mode = 0x2b0, .mode_word = 1,
+        .fdb_mac = 24, .fdb_local = 30, .fdb_vlan = 32, .fdb_vlan_word = 1, .hash = 12,
+        .lookup = "__br_fdb_get",
+        .proof = {
+            { 0x80de0054u, LW_COPY    },   /* len */
+            { 0x801e0058u, LW_COPY    },   /* data_len */
+            { 0x839e00a4u, LW_COPY    },   /* data */
+            { 0x83830094u, LW_FINISH  },   /* mac_header */
+            { 0x81230018u, LW_FINISH  },   /* dev */
+            { 0xa09e0070u, LW_FINISH  },   /* vlan */
+            { 0x5484053eu, LW_FINISH  },   /* its low 12 bits */
+            { 0x83e90204u, LW_FINISH  },   /* dev_port */
+            { 0x881f0011u, LW_FINISH  },   /* port state */
+            { 0x83bf0000u, LW_FINISH  },   /* port bridge */
+            { 0x807c0008u, LW_FINISH  },   /* fdb port */
+            { 0x881c001eu, LW_FINISH  },   /* fdb local */
+            { 0x800902b0u, LW_DELIVER },   /* port mode */
+            { 0x817f0004u, LW_DELIVER },   /* port dev */
+            { 0x39260018u, LW_LOOKUP  },   /* fdb address */
+            { 0x8009000cu, LW_LOOKUP  },   /* hash */
+        },
+    },
+    {   /* 2.6.32.24: 10.x */
+        .len = 0xa4, .data_len = 0xa8, .data = 0x108, .mac_header = 0xec,
+        .dev = 0x18, .vlan = 0xc8, .dev_port = 0x204, .mode = 0x4b4,
+        .fdb_mac = 24, .fdb_local = 30, .fdb_vlan = 32, .fdb_vlan_word = 1, .hash = 12,
+        .lookup = "__br_fdb_get",
+        .proof = {
+            { 0x80de00a4u, LW_COPY    },   /* len */
+            { 0x801e00a8u, LW_COPY    },   /* data_len */
+            { 0x839e0108u, LW_COPY    },   /* data */
+            { 0x83e300ecu, LW_FINISH  },   /* mac_header */
+            { 0x81230018u, LW_FINISH  },   /* dev */
+            { 0xa0de00c8u, LW_FINISH  },   /* vlan */
+            { 0x54c6053eu, LW_FINISH  },   /* its low 12 bits */
+            { 0x83690204u, LW_FINISH  },   /* dev_port */
+            { 0x881b0011u, LW_FINISH  },   /* port state */
+            { 0x83bb0000u, LW_FINISH  },   /* port bridge */
+            { 0x807c0008u, LW_FINISH  },   /* fdb port */
+            { 0x881c001eu, LW_FINISH  },   /* fdb local */
+            { 0x880a04b4u, LW_DELIVER },   /* port mode */
+            { 0x81230004u, LW_DELIVER },   /* port dev */
+            { 0x39260018u, LW_LOOKUP  },   /* fdb address */
+            { 0x80c9000cu, LW_LOOKUP  },   /* hash */
+        },
+    },
+};
+
+#include "../common/listed_wifi.h"
+
+/* The devices of the listed-wifi rule; the controller writes it while the module runs. */
+static int lw_param_set(const char *val, struct kernel_param *kp) { (void)kp; return lw_set_devices(val); }
+static int lw_param_get(char *buffer, struct kernel_param *kp) { (void)kp; return lw_get_devices(buffer); }
+static const char param_name_listed_wifi[] = "listed_wifi";
+static struct kernel_param __param_listed_wifi
+    __attribute__((used, section("__param"), aligned(sizeof(void *)))) = {
+    param_name_listed_wifi, 0600, 0, lw_param_set, lw_param_get, { 0 }
+};
+
 unsigned long wlan_base;
 unsigned long wlan_size;
 
@@ -223,13 +289,14 @@ int init_module(void)
         mp_undo();
         return -5;
     }
-    if (!mg_start() && !t.matched && !ft.matched)
+    if (!(mg_start() | lw_start()) && !t.matched && !ft.matched)
         return -19;
     return 0;
 }
 
 void cleanup_module(void)
 {
+    lw_stop();
     mg_stop();
     if (ft_present())
         mp_revert(ft_rules, N_FT_RULES, wlan_base, wlan_size);

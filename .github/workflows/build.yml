@@ -63,6 +63,9 @@ jobs:
       - name: Test the mesh-gari hooks
         run: ./tests/mesh-gari/run.sh
 
+      - name: Test the listed-wifi hooks
+        run: sh ./tests/listed-wifi/run.sh
+
       - name: Test the WPA3 rules
         run: ./tests/sae-passthrough/run.sh
 

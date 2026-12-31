@@ -73,6 +73,119 @@ static const struct mg_layout mg_layouts[] = {
 };
 
 #include "../common/mesh_gari.h"
+/* ---- listed-wifi: kernel offsets ----------------------------------------- */
+
+#include "../common/listed_wifi_layout.h"
+
+static const struct lw_layout lw_layouts[] = {
+    {   /* 2.6.32.24: 9.12.3 */
+        .len = 0x54, .data_len = 0x58, .data = 0xa0, .mac_header = 0x90,
+        .dev = 0x18, .vlan = 0x70, .dev_port = 0x204, .mode = 0x2b0, .mode_word = 1,
+        .fdb_mac = 24, .fdb_local = 30, .fdb_vlan = 32, .fdb_vlan_word = 1, .hash = 12,
+        .lookup = "__br_fdb_get",
+        .proof = {
+            { 0x8e450054u, LW_COPY    },   /* len */
+            { 0x8e420058u, LW_COPY    },   /* data_len */
+            { 0x8e5300a0u, LW_COPY    },   /* data */
+            { 0x8c930090u, LW_FINISH  },   /* mac_header */
+            { 0x8c820018u, LW_FINISH  },   /* dev */
+            { 0x8e250070u, LW_FINISH  },   /* vlan */
+            { 0x7ca55c00u, LW_FINISH  },   /* its low 12 bits */
+            { 0x8c500204u, LW_FINISH  },   /* dev_port */
+            { 0x92020011u, LW_FINISH  },   /* port state */
+            { 0x8e120000u, LW_FINISH  },   /* port bridge */
+            { 0x8e640008u, LW_FINISH  },   /* fdb port */
+            { 0x9042001eu, LW_FINISH  },   /* fdb local */
+            { 0x8c4302b0u, LW_DELIVER },   /* port mode */
+            { 0x8c820004u, LW_DELIVER },   /* port dev */
+            { 0x25030018u, LW_LOOKUP  },   /* fdb address */
+            { 0x8c430004u, LW_LOOKUP  },   /* hash: 12 + 4 * index */
+        },
+    },
+    {   /* 2.6.32.24: 9.12.3 on T300 and ZF7321 */
+        .len = 0x54, .data_len = 0x58, .data = 0xa0, .mac_header = 0x90,
+        .dev = 0x18, .vlan = 0x70, .dev_port = 0x204, .mode = 0x2b0, .mode_word = 1,
+        .fdb_mac = 24, .fdb_local = 30, .fdb_vlan = 32, .fdb_vlan_word = 1, .hash = 12,
+        .lookup = "__br_fdb_get",
+        .proof = {
+            { 0x8e450054u, LW_COPY    },   /* len */
+            { 0x8e420058u, LW_COPY    },   /* data_len */
+            { 0x8e5300a0u, LW_COPY    },   /* data */
+            { 0x8c930090u, LW_FINISH  },   /* mac_header */
+            { 0x8c820018u, LW_FINISH  },   /* dev */
+            { 0x8e250070u, LW_FINISH  },   /* vlan */
+            { 0x7ca55c00u, LW_FINISH  },   /* its low 12 bits */
+            { 0x8c500204u, LW_FINISH  },   /* dev_port */
+            { 0x92020011u, LW_FINISH  },   /* port state */
+            { 0x8e120000u, LW_FINISH  },   /* port bridge */
+            { 0x8e640008u, LW_FINISH  },   /* fdb port */
+            { 0x9042001eu, LW_FINISH  },   /* fdb local */
+            { 0x8c4302b0u, LW_DELIVER },   /* port mode */
+            { 0x8c820004u, LW_DELIVER },   /* port dev */
+            { 0x25030018u, LW_LOOKUP  },   /* fdb address */
+            { 0x8c480004u, LW_LOOKUP  },   /* hash: 12 + 4 * index */
+        },
+    },
+    {   /* 2.6.32.24: 9.12.3 on H500 */
+        .len = 0x54, .data_len = 0x58, .data = 0xa8, .mac_header = 0x98,
+        .dev = 0x18, .vlan = 0x78, .dev_port = 0x204, .mode = 0x2b0, .mode_word = 1,
+        .fdb_mac = 24, .fdb_local = 30, .fdb_vlan = 32, .fdb_vlan_word = 1, .hash = 12,
+        .lookup = "__br_fdb_get",
+        .proof = {
+            { 0x8e450054u, LW_COPY    },   /* len */
+            { 0x8e420058u, LW_COPY    },   /* data_len */
+            { 0x8e5300a8u, LW_COPY    },   /* data */
+            { 0x8c930098u, LW_FINISH  },   /* mac_header */
+            { 0x8c820018u, LW_FINISH  },   /* dev */
+            { 0x8e250078u, LW_FINISH  },   /* vlan */
+            { 0x7ca55c00u, LW_FINISH  },   /* its low 12 bits */
+            { 0x8c500204u, LW_FINISH  },   /* dev_port */
+            { 0x92020011u, LW_FINISH  },   /* port state */
+            { 0x8e120000u, LW_FINISH  },   /* port bridge */
+            { 0x8e640008u, LW_FINISH  },   /* fdb port */
+            { 0x9042001eu, LW_FINISH  },   /* fdb local */
+            { 0x8c4302b0u, LW_DELIVER },   /* port mode */
+            { 0x8c820004u, LW_DELIVER },   /* port dev */
+            { 0x25030018u, LW_LOOKUP  },   /* fdb address */
+            { 0x8c480004u, LW_LOOKUP  },   /* hash: 12 + 4 * index */
+        },
+    },
+    {   /* 2.6.32.24: 10.x */
+        .len = 0xa4, .data_len = 0xa8, .data = 0x108, .mac_header = 0xec,
+        .dev = 0x18, .vlan = 0xc8, .dev_port = 0x204, .mode = 0x4b4,
+        .fdb_mac = 24, .fdb_local = 30, .fdb_vlan = 32, .fdb_vlan_word = 1, .hash = 12,
+        .lookup = "__br_fdb_get_no_check_dst_brport",
+        .proof = {
+            { 0x8e4500a4u, LW_COPY    },   /* len */
+            { 0x8e4200a8u, LW_COPY    },   /* data_len */
+            { 0x8e530108u, LW_COPY    },   /* data */
+            { 0x8c9100ecu, LW_FINISH  },   /* mac_header */
+            { 0x8c820018u, LW_FINISH  },   /* dev */
+            { 0x8e0700c8u, LW_FINISH  },   /* vlan */
+            { 0x7ce75c00u, LW_FINISH  },   /* its low 12 bits */
+            { 0x8c550204u, LW_FINISH  },   /* dev_port */
+            { 0x92a20011u, LW_FINISH  },   /* port state */
+            { 0x8eb20000u, LW_FINISH  },   /* port bridge */
+            { 0x8e640008u, LW_FINISH  },   /* fdb port */
+            { 0x9042001eu, LW_FINISH  },   /* fdb local */
+            { 0x922204b4u, LW_DELIVER },   /* port mode */
+            { 0x8e220004u, LW_DELIVER },   /* port dev */
+            { 0x25030018u, LW_LOOKUP  },   /* fdb address */
+            { 0x8c480004u, LW_LOOKUP  },   /* hash: 12 + 4 * index */
+        },
+    },
+};
+
+#include "../common/listed_wifi.h"
+
+/* The devices of the listed-wifi rule; the controller writes it while the module runs. */
+static int lw_param_set(const char *val, struct kernel_param *kp) { (void)kp; return lw_set_devices(val); }
+static int lw_param_get(char *buffer, struct kernel_param *kp) { (void)kp; return lw_get_devices(buffer); }
+static const char param_name_listed_wifi[] = "listed_wifi";
+static struct kernel_param __param_listed_wifi
+    __attribute__((used, section("__param"), aligned(sizeof(void *)))) = {
+    param_name_listed_wifi, 0600, 0, lw_param_set, lw_param_get, { 0 }
+};
 #include "../common/guest_page.h"
 
 unsigned long wlan_base;
@@ -873,7 +986,7 @@ int init_module(void)
         }
     }
 
-    if (!(mg_start() | (guest_page ? gp_start() : 0)) && !t.matched && sae_rc <= 0)
+    if (!(mg_start() | lw_start() | (guest_page ? gp_start() : 0)) && !t.matched && sae_rc <= 0)
         return -19;                 /* -ENODEV: nothing to fix on this firmware */
     return 0;
 }
@@ -881,6 +994,7 @@ int init_module(void)
 void cleanup_module(void)
 {
     gp_stop();
+    lw_stop();
     mg_stop();
     ft_sae_revert();
     sae_revert();
