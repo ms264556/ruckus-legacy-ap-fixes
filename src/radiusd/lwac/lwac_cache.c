@@ -697,6 +697,21 @@ void lwac_sync_wlan_keys(struct lwac_app *app, uint8_t radio, uint16_t wlan_id,
     }
 }
 
+/* The network with this id is another one now: nothing of the keys that the one before it had */
+void lwac_forget_wlan_keys(struct lwac_app *app, uint8_t radio, uint16_t wlan_id)
+{
+    int i;
+    struct lwac_wlan_auth *w = lwac_auth_find_id(&app->auth, radio, wlan_id);
+    if (w)
+        w->has_gtk = w->has_igtk = 0;
+    for (i = 0; i < LWAC_MAX_WLANS; i++) {
+        struct lwac_wlan_blob *wb = &app->cache.wlans[i];
+        if (wb->used && wb->radio == radio && wb->wlan_id == wlan_id)
+            wb->have_gtk = wb->have_igtk = 0;
+    }
+    forget_vlan_keys(&app->cache, radio, wlan_id);
+}
+
 int lwac_cache_remove_wlan(struct lwac_cache *c, uint8_t radio, uint16_t wlan_id)
 {
     int i;

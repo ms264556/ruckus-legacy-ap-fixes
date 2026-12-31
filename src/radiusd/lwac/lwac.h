@@ -543,6 +543,7 @@ int lwac_cache_update_wlan_key(struct lwac_cache *c, uint8_t radio, uint16_t wla
 void lwac_hash_wlan(const uint8_t *payload, size_t len, uint8_t hash[32], uint8_t plain[32]);
 int lwac_cache_note_vlan_keys(struct lwac_cache *c, uint8_t msg_type, const uint8_t *payload, size_t len);
 struct lwac_app;
+void lwac_forget_wlan_keys(struct lwac_app *app, uint8_t radio, uint16_t wlan_id);
 int lwac_cache_remove_wlan(struct lwac_cache *c, uint8_t radio, uint16_t wlan_id);
 void lwac_sync_wlan_keys(struct lwac_app *app, uint8_t radio, uint16_t wlan_id,
                          const uint8_t *payload, size_t len);

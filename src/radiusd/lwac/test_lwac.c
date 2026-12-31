@@ -3033,6 +3033,9 @@ static void test_times(void)
     g_none();
     lwac_times_tick(&g, t + 59000, T0 + 1859);
     assert(g_nctl == 0);
+    /* keys of an earlier network with the id of the third are left */
+    g.cache.vkeys[0].used = g.cache.vkeys[1].used = 1; g.cache.vkeys[0].radio = g.cache.vkeys[1].radio = 1;
+    g.cache.vkeys[0].wlan_id = 5; g.cache.vkeys[1].wlan_id = 6; db->wlans[2].has_igtk = 1;
     lwac_times_tick(&g, t + 1800000, T0 + 3600);
     /* three goes, the second network goes with four on it, the third comes */
     assert(!lwac_auth_blocked(db, two) && lwac_auth_blocked(db, three) && lwac_auth_blocked(db, one));
@@ -3040,6 +3043,8 @@ static void test_times(void)
     assert(g_ctl[0].m[0] == LWAPP_EL_DEL_MOBILE && g_ctl[1].m[0] == LWAPP_EL_DEL_MOBILE);
     assert(memcmp(g_ctl[2].m, del, sizeof(del)) == 0);
     assert(g.replay && t_answers() == 3 && !lwac_replay_has_network(&g.sb, 1, 4) && lwac_replay_has_network(&g.sb, 1, 5) && lwac_replay_has_network(&g.sb, 0, 3));
+    assert(!g.cache.vkeys[0].used && g.cache.vkeys[1].used && !db->wlans[2].has_igtk);
+    memset(g.cache.vkeys, 0, 2 * sizeof(g.cache.vkeys[0]));
     assert(g.script_runs == 3);
     /* It is so now: nothing more to do. The refused client is told so */
     g_none();

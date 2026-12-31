@@ -498,6 +498,7 @@ int lwac_replay_answer(struct lwac_app *app, uint8_t msg_type, uint8_t seq, cons
             uint8_t h[32], plain[32];
             lwac_hash_wlan(m + 3, len, h, plain);
             lwac_sb_commit_applied_wlan(&app->sb, radio, lw_be16(m + 9), h, plain);
+            lwac_forget_wlan_keys(app, radio, lw_be16(m + 9));
             lwac_sync_wlan_keys(app, radio, lw_be16(m + 9), m + 3, len);
             lwac_cache_update_wlan_key(&app->cache, radio, lw_be16(m + 9), m + 3, len, NULL);
         } else if (m[3] == LWAPP_EL_UPD_WLAN) {
