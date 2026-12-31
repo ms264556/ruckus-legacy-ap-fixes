@@ -187,5 +187,15 @@ controller takes was not tried.
 
 H510, another configuration at the controller's return: the AP joined through the program again 100 s later, and its networks were set up anew.
 
-**Not tried on an AP:** hours, more than 256 private passwords, Unleashed 200.19, keys per VLAN on 10.1.2, and clients staying on at the controller's
-return on 9.12.3, 10.1.2 and 200.15.
+Hours, H510 10.5.1 and ZF7962 9.12.3, mesh on, the controller cut off:
+
+- On the minute one network went off and another came on, on both radios, both with keys per VLAN. The clients of a third network stayed on.
+- On the ZF7962 a client signed in to the network that had come on, on 5 GHz channel 100: address 3.4 s after its start, then 4 of 4 pings.
+- A bedtime sent its device away on the minute and refused it until the end; then it signed in again. Other clients stayed on.
+- The controller back: all networks and clients stayed on, on both.
+- Restarted while cut off: only the networks of that hour came up, and clients signed in. At the controller's return the networks stayed. On the
+  ZF7962 (mesh, radar channel 100) the controller then moved the 5 GHz radio to channel 36 and back until it listened for radar again: its
+  client was off for 25 s. The client on the H510 (2.4 GHz) stayed on.
+
+**Not tried on an AP:** more than 256 private passwords, Unleashed 200.19, keys per VLAN on 10.1.2, and clients staying on at the controller's
+return on 10.1.2 and 200.15.
