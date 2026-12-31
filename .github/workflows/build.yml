@@ -11,7 +11,7 @@ name: build
 
 on:
   push:
-    branches: [main]
+    branches: [main, gateway-9123]
     tags: ['v*']
   pull_request:
   workflow_dispatch:
