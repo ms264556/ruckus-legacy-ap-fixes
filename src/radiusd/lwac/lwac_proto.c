@@ -383,7 +383,10 @@ void lwac_sb_replay_offline_config(struct lwac_app *app)
         if (!cfg) return;
         memcpy(cfg, app->cache.cfg_resp, app->cache.cfg_resp_len);
         lwac_patch_sysinfo_keep_ac(cfg, app->cache.cfg_resp_len, app->cache.profile);
-        lwac_set_sysinfo_time(cfg, app->cache.cfg_resp_len, app->cache.profile, (uint32_t)time(NULL));
+        uint32_t now = (uint32_t)time(NULL);
+        /* The controller wrote the hours later than its last answer */
+        lwac_set_sysinfo_time(cfg, app->cache.cfg_resp_len, app->cache.profile, now > app->auth.made ? now : app->auth.made);
+        lwac_channel_keep(app, cfg, app->cache.cfg_resp_len);
         lwac_sb_send_encrypted(app, LWAPP_MSG_CFG_RESP, app->pending_cfg_seq, cfg, app->cache.cfg_resp_len);
         lwac_hash_cfg_resp(cfg, app->cache.cfg_resp_len, app->cache.profile, sb->applied_cfg_hash);
         sb->applied_cfg_valid = 1;
@@ -668,6 +671,7 @@ void lwac_sb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
             lwac_store_change_state(app);
         } else if (msg_type == LWAPP_MSG_WTP_EVT_REQ) {
             /* Real ZD 10.5.1 sends no 0x0f WTP Event Response */
+            lwac_channel_note(app, full, full_len, lwac_mono_ms());
             lwac_store_report(app, msg_type, full, full_len, lwac_mono_ms());
         } else if (msg_type == LWAPP_MSG_CFG_UPD_RSP ||
                    msg_type == LWAPP_MSG_WLAN_RSP ||

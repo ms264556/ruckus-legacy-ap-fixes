@@ -479,6 +479,8 @@ static void t_frame(struct lwac_app *app, uint8_t fc, const uint8_t *body, size_
     lwac_sb_handle_data(app, dg, 30 + len);
 }
 
+static struct lwac_vlan_gtk t_vg[2];
+
 static void t_assoc(struct lwac_app *app, const uint8_t *rsn, size_t len)
 {
     uint8_t b[128] = { 0x31, 4, 10, 0, 1, 2, 0x82, 0x84 };
@@ -578,18 +580,18 @@ static void test_admission(void)
 
     /* 802.1X: identity, a challenge, then the server's key and VLAN start the handshake */
     w->sec = LWAC_SEC_DOT1X; w->pmf = 0; w->before_key_vlan = 4094;
-    w->vgtk_count = 1; w->vgtk[0].vlan = 30;
+    w->vgtk = t_vg; w->vgtk_count = 1; w->vgtk[0].vlan = 30;
     sc.sb_data_cnt = sc.sb_ctrl_cnt = 0;
     t_assoc(&app, rsn1, 22);
     assert(sc.sb_ctrl_cnt == 1 && sc.sb_data_cnt == 1 && f[33] == 0 && f[36] == 1 && f[40] == 1);
     id = f[37];
     {
         uint8_t r[12] = { 2, 0, 0, 8, 2, id, 0, 8, 1, 'b', 'o', 'b' };
-        uint8_t ch[6] = { 1, 77, 0, 6, 25, 0x20 }, r2[10] = { 2, 0, 0, 6, 2, 77, 0, 6, 25, 0 }, ok[4] = { 3, 77, 0, 4 };
+        uint8_t other = id ^ 1, ch[6] = { 1, other, 0, 6, 25, 0x20 }, r2[10] = { 2, 0, 0, 6, 2, other, 0, 6, 25, 0 }, ok[4] = { 3, other, 0, 4 };
         t_eapol(&app, r, sizeof(r));
         assert(t_rq_len > 20 && t_rq[0] == RADIUS_CODE_ACCESS_REQUEST);
         t_answer(&app, RADIUS_CODE_ACCESS_CHALLENGE, ch, sizeof(ch), NULL, 0);
-        assert(sc.sb_data_cnt == 2 && f[36] == 1 && f[37] == 77 && f[40] == 25);
+        assert(sc.sb_data_cnt == 2 && f[36] == 1 && f[37] == other && f[40] == 25);
         t_rq_len = 0;
         t_eapol(&app, r, sizeof(r)); /* the old answer again: not for the server */
         assert(t_rq_len == 0);
@@ -601,6 +603,22 @@ static void test_admission(void)
     assert(sc.sb_data_cnt == 4 && f[33] == 3); /* EAP-Success, then message 1 */
     assert(app.stas[0].state == LWAC_STA_M1_SENT && app.stas[0].vlan == 30 && !app.stas[0].eap && memcmp(app.stas[0].pmk, msk, 32) == 0);
     lwac_sta_clear(&app);
+
+    /* The server refuses the password: the client is sent away and the controller hears of it. No answer at all is no refusal */
+    for (i = 0; i < 2; i++) {
+        uint8_t r[12] = { 2, 0, 0, 8, 2, 0, 0, 8, 1, 'b', 'o', 'b' }, no[4] = { 4, 0, 0, 4 };
+        t_assoc(&app, rsn1, 22);
+        r[5] = f[37];
+        t_eapol(&app, r, sizeof(r));
+        app.store.count = app.store.used = app.store.head = 0;
+        memset(app.refused, 0, sizeof(app.refused));
+        if (i == 0) t_answer(&app, RADIUS_CODE_ACCESS_REJECT, no, sizeof(no), NULL, 0);
+        else for (id = 0; id < 20 && app.stas[0].state != LWAC_STA_FREE; id++) lwac_sta_tick(&app, lwac_mono_ms() + 60000 * (id + 1));
+        assert(app.stas[0].state == LWAC_STA_FREE && app.store.count == (i == 0));
+        if (i == 0) assert(app.store.buf[(app.store.head + 12) % app.store.size] == 0xf1 && app.store.buf[(app.store.head + 13 + 16) % app.store.size] == LWAC_REFUSED_PASSWORD);
+        lwac_sta_clear(&app);
+    }
+    app.store.count = app.store.used = app.store.head = 0;
 
     /* The same with 802.11r: its keys start from the second half of the server's key */
     {
@@ -1601,6 +1619,87 @@ static const uint8_t *u_el(const uint8_t *dg, uint8_t type)
     return NULL;
 }
 
+/* Another network in the place of one with management frame protection and keys per VLAN has none of its keys */
+static void test_replaced_network(void)
+{
+    static struct lwac_cache c;
+    uint8_t add[3 + 100] = { LWAPP_EL_ADD_WLAN, 0, 100, 0, 0, 1 }, vk[3 + 113] = { LWAPP_EL_VENDOR, 0, 113, 0, 0x16, 0x81, 0x68, 0, 0x17, 0, 0, 1 };
+    int changed, gtk_only;
+
+    lw_put_be32(add + 3 + 5, 4);
+    add[3 + 41] = 1;
+    lw_put_be32(add + 3 + 54, 8);
+    add[3 + 90] = 4;
+    assert(lwac_cache_upsert_wlan(&c, 0, 1, add, sizeof(add), &changed, &gtk_only) == 0 && c.wlans[0].have_gtk && c.wlans[0].have_igtk);
+    assert(lwac_cache_note_vlan_keys(&c, LWAPP_MSG_WLAN_REQ, vk, sizeof(vk)) == 1);
+    /* The same again: they stay */
+    lwac_cache_upsert_wlan(&c, 0, 1, add, sizeof(add), &changed, &gtk_only);
+    assert(!changed && c.wlans[0].have_igtk && c.vkeys[0].used);
+    lw_put_be32(add + 3 + 54, 0);
+    lwac_cache_upsert_wlan(&c, 0, 1, add, sizeof(add), &changed, &gtk_only);
+    assert(changed && c.wlans[0].have_gtk && !c.wlans[0].have_igtk && !c.vkeys[0].used);
+}
+
+/* An offline join names the channel each automatic radio is on, by the layout of its release; a chosen one is no change of the configuration */
+static void test_channels(void)
+{
+    static struct lwac_app app;
+    static const struct { enum lwac_profile prof; int fixed, mask; } rel[] = {
+        { LWAC_PROF_ZD1051, 3, 27 }, { LWAC_PROF_ZD1031, 3, 27 }, { LWAC_PROF_ZD9123, 2, 26 } };
+    static const uint8_t event[] = { LWAPP_EL_STATISTICS, 0, 4, 0, 0, 11, 0, LWAPP_EL_STATISTICS, 0, 4, 1, 0, 149, 0 };
+    static const uint8_t off[] = { LWAPP_EL_STATISTICS, 0, 4, 1, 0, 0, 0 };
+    uint8_t el[2 * 43], h[2][32], *two = el + 3, *five = el + 43 + 3;
+    size_t i;
+
+    app.channel_path = "/tmp/test_lwac.channels";
+    unlink(app.channel_path);
+    lwac_channel_load(&app);
+    lwac_channel_note(&app, event, sizeof(event), 1000);
+    lwac_channel_note(&app, off, sizeof(off), 2000);
+    assert(app.channel[0] == 11 && app.channel[1] == 149);
+    lwac_channel_tick(&app, 20000);
+    assert(access(app.channel_path, F_OK) != 0);
+    lwac_channel_tick(&app, 31000);
+    app.channel[0] = app.channel[1] = 0;
+    lwac_channel_load(&app);
+    assert(app.channel[0] == 11 && app.channel[1] == 149);
+
+    for (i = 0; i < sizeof(rel) / sizeof(rel[0]); i++) {
+        app.cache.profile = rel[i].prof;
+        memset(el, 0, sizeof(el));
+        el[0] = el[43] = LWAPP_EL_WLAN_RADIO;
+        lw_put_be16(el + 1, 40); lw_put_be16(el + 43 + 1, 40);
+        five[0] = 1;
+        lw_put_be32(two + rel[i].mask, 0x1fff);
+        /* 149 is bit 20 with a bit for 144 and bit 19 without */
+        lw_put_be32(five + rel[i].mask + 4, 1u << (rel[i].prof == LWAC_PROF_ZD1051 ? 20 : 19));
+        lwac_hash_cfg_resp(el, sizeof(el), rel[i].prof, h[0]);
+        lwac_channel_keep(&app, el, sizeof(el));
+        /* Without the AP's model the 9.12.3 radio stays as it was above 48 */
+        assert(two[1] == 11 && five[1] == (rel[i].prof == LWAC_PROF_ZD9123 ? 0 : 149));
+        lwac_hash_cfg_resp(el, sizeof(el), rel[i].prof, h[1]);
+        assert(memcmp(h[0], h[1], 32) == 0);
+        /* Not one the radio may not use, and not over one the user chose */
+        lw_put_be32(five + rel[i].mask + 4, 0xff);
+        two[1] = 6; two[rel[i].fixed] = 1; five[1] = 36;
+        lwac_channel_keep(&app, el, sizeof(el));
+        assert(two[1] == 6 && five[1] == 36);
+        lwac_hash_cfg_resp(el, sizeof(el), rel[i].prof, h[0]);
+        two[1] = 1;
+        lwac_hash_cfg_resp(el, sizeof(el), rel[i].prof, h[1]);
+        assert(memcmp(h[0], h[1], 32) != 0);
+    }
+    lw_put_be32(five + 26 + 4, 1u << 19);
+    app.sb.cfg_req[0] = LWAPP_EL_BOARD_DATA; lw_put_be16(app.sb.cfg_req + 1, 26);
+    app.sb.cfg_req_len = 29;
+    memcpy(app.sb.cfg_req + 7, "zf7962", 6);
+    lwac_channel_keep(&app, el, sizeof(el));
+    assert(five[1] == 36);
+    memcpy(app.sb.cfg_req + 7, "zf7982", 6);
+    lwac_channel_keep(&app, el, sizeof(el));
+    assert(five[1] == 149);
+}
+
 /* Unleashed 200.19: its layouts, the id of the join in element 45 and not in the header, the longer head of its reports */
 static void test_unleashed_20019(void)
 {
@@ -2037,6 +2136,7 @@ static void g_start(const char *pass, enum lwac_wlan_sec sec)
     static const uint8_t rsn[22] = { 48,20,1,0,0,0x0f,0xac,4,1,0,0,0x0f,0xac,4,1,0,0,0x0f,0xac,2,0,0 };
     int i;
     lwac_sta_clear(&g);
+    lwac_auth_free(&g.auth);
     memset(&g, 0, sizeof(g));
     g_none();
     g.test_sb_send = g_send; g.test_nb_send = g_nb;
@@ -2350,7 +2450,7 @@ static void test_ft_own_keys(void)
             struct lwac_wlan_auth *w = &g.auth.wlans[j];
             w->pmf = a ? 0 : 2; w->has_igtk = 1; w->igtk_id = 4; memset(w->igtk, 0xb0, 16);
             w->rsn_len = 26; w->rsn[19] = a ? 1 : 8; w->rsn[23] = a ? 3 : 9;
-            if (a) { w->vgtk_count = 1; w->vgtk[0].vlan = 30; w->vgtk[0].gtk_id = 2; memset(w->vgtk[0].gtk, 0x30, 16); }
+            if (a) { w->vgtk = &t_vg[j]; w->vgtk_count = 1; w->vgtk[0].vlan = 30; w->vgtk[0].gtk_id = 2; memset(w->vgtk[0].gtk, 0x30, 16); }
         }
         memset(sn, 0x51, 32);
         for (j = 0; j < 32; j++) s->pmk[j] = (uint8_t)(0xa0 + j);
@@ -2470,7 +2570,7 @@ static void test_refusals(void)
     {
         static struct lwac_auth_db db;
         assert(lwac_auth_load(&db, g.auth_path) == 0 && db.wlans[0].dpsk_count == 2);
-        memcpy(g.auth.wlans[1].dpsk, db.wlans[0].dpsk, sizeof(db.wlans[0].dpsk));
+        g.auth.wlans[1].dpsk = db.wlans[0].dpsk;
         g.auth.wlans[1].dpsk_count = 2;
     }
     remove("/tmp/test_lwac_auth.conf");
@@ -2753,7 +2853,7 @@ static void test_group_keys(void)
         lw_put_be16(vk->data + 10, 3); memcpy(vk->data + 12, M, 32); memcpy(vk->data + 44, N, 32); memcpy(vk->data + 76, V, 32);
         memcpy(vk->data + 108, g.auth.wlans[0].bssid, 6); vk->data[114] = 1; vk->data[115] = 1;
         memcpy(vk->data + 116, after, sizeof(after));
-        g.auth.wlans[0].vgtk_count = 1; g.auth.wlans[0].vgtk[0].vlan = 95;
+        g.auth.wlans[0].vgtk = t_vg; g.auth.wlans[0].vgtk_count = 1; g.auth.wlans[0].vgtk[0].vlan = 95;
     }
     lwac_group_sync(&g, t);
     check_hex("vlan gtk of the network", g.auth.wlans[0].vgtk[0].gtk, 16, "e4103f958f06c5e90c36903f51d911fd");
@@ -2842,6 +2942,242 @@ static void test_group_keys(void)
     printf("PASS test_group_keys\n");
 }
 
+#define T0 1800000000u          /* the day the hours begin */
+
+/* The AP answers what the program sends for its networks, until nothing more comes */
+static int t_answers(void)
+{
+    static const uint8_t rc0[7] = { LWAPP_EL_RESULT, 0, 4, 0, 0, 0, 0 };
+    int n = 0;
+    while (g.replay) {
+        uint8_t type = (uint8_t)(g.replay[g.replay_at] + 1);
+        assert(lwac_replay_answer(&g, type, g.replay_seq, rc0, 7) == 1);
+        n++;
+    }
+    return n;
+}
+
+static size_t t_net_messages(uint8_t *f, uint8_t radio, uint16_t wid, int group)
+{
+    size_t n = 0;
+    if (group) { f[0] = LWAC_FILE_NET; f[1] = 0; f[2] = 3; f[3] = radio; lw_put_be16(f + 4, wid); n = 6; }
+    f[n] = LWAPP_MSG_CFG_UPD_REQ; lw_put_be16(f + n + 1, 7); memcpy(f + n + 3, "\x01\0\4\0\0\0\0", 7); n += 10;
+    memset(f + n, 0, 65);
+    f[n] = LWAPP_MSG_WLAN_REQ; lw_put_be16(f + n + 1, 62); f[n + 3] = LWAPP_EL_ADD_WLAN; lw_put_be16(f + n + 4, 59);
+    f[n + 6] = radio; lw_put_be16(f + n + 9, wid);
+    return n + 65;
+}
+
+static void t_times_conf(const char *path)
+{
+    FILE *fp = fopen(path, "w");
+    fprintf(fp, "sta_profile=zd1051\nblocked=02:00:00:00:00:01\nmade=%u\nblocked=02:00:00:00:00:02\n"
+        "times=1 %u-%u %u-%u\ntimes=2 %u-%u\ntimes=1 %u-%u\n"
+        "refused_at=02:00:00:00:00:02:2\nrefused_at=02:00:00:00:00:03:1\n", T0, T0 + 3600, T0 + 7200, T0 + 90000, T0 + 93600,
+        T0, T0 + 3600, T0 + 180000, T0 + 183600);
+    fprintf(fp, "\n[wlan]\nradio=0\nwlan_id=3\nbssid=02:00:00:00:03:01\nssid_hex=6162\nakm=open\nvlan=1\n"
+        "\n[wlan]\nradio=1\nwlan_id=4\nbssid=02:00:00:00:03:02\nssid_hex=6163\nakm=open\nvlan=1\noff_at=1\n"
+        "\n[wlan]\nradio=1\nwlan_id=5\nbssid=02:00:00:00:03:05\nssid_hex=6164\nakm=open\nvlan=1\noff_at=2\nrest=1\n");
+    fclose(fp);
+}
+
+/* Bedtime, pauses and schedules go on by the clock while the controller is away */
+static void test_times(void)
+{
+    static const uint8_t one[6] = { 2, 0, 0, 0, 0, 1 }, two[6] = { 2, 0, 0, 0, 0, 2 }, three[6] = { 2, 0, 0, 0, 0, 3 }, four[6] = { 2, 0, 0, 0, 0, 4 };
+    static const uint8_t del[17] = { LWAPP_EL_DEL_WLAN, 0, 3, 1, 0, 4, LWAPP_EL_VENDOR, 0, 8, 0x00, 0x16, 0x81, 0x68, 0x00, 0x03, 0x01, 0x00 };
+    uint8_t as[8] = { 0x31, 4, 10, 0, 1, 2, 0x82, 0x84 }, file[300], h[32];
+    struct lwac_auth_db *db = &g.auth;
+    int64_t t = 5000000;
+    size_t n;
+    FILE *fp;
+    int i, k;
+
+    g_start(NULL, LWAC_SEC_OPEN);
+    t_times_conf("/tmp/test_lwac_times.conf");
+    g.auth_path = "/tmp/test_lwac_times.conf";
+    g.rest_path = "/tmp/test_lwac.rest";
+    n = t_net_messages(file, 1, 4, 1);
+    n += t_net_messages(file + n, 1, 5, 1);
+    fp = fopen(g.rest_path, "wb"); fwrite(file, 1, n, fp); fclose(fp);
+    assert(lwac_sta_reload_auth(&g) == 0);
+    assert(db->made == T0 && db->always_count == 1 && db->blocked_count == 2 && db->span_count == 4 && db->refused_at_count == 2);
+    assert(db->wlans[1].off_at == 1 && !db->wlans[1].rest && db->wlans[2].off_at == 2 && db->wlans[2].rest);
+
+    /* The clock is not set: the list the controller left, and no network changes */
+    memset(h, 1, 32);
+    lwac_sb_commit_applied_wlan(&g.sb, 0, 3, h, h);
+    lwac_sb_commit_applied_wlan(&g.sb, 1, 4, h, h);
+    for (i = 0; i < 2; i++) {
+        lwac_times_tick(&g, t, i == 0 ? 0 : T0 - 1);
+        assert(!g.replay && g_nctl == 0 && lwac_auth_blocked(db, one) && lwac_auth_blocked(db, two) && !lwac_auth_blocked(db, three));
+    }
+
+    /* Past the days that are known: refused is only who is refused always */
+    db->now = T0 + 14 * 86400 - 1;
+    assert(lwac_auth_blocked(db, one) && !lwac_auth_blocked(db, two));
+    db->refused_at[0].mac[5] = 9; /* a pause of just before the controller was lost: its hours did not come */
+    assert(lwac_auth_blocked(db, two));
+    db->now = T0 + 14 * 86400;
+    assert(lwac_auth_blocked(db, one) && !lwac_auth_blocked(db, two) && !lwac_auth_blocked(db, three));
+    db->refused_at[0].mac[5] = 2;
+
+    /* The first hour: two is refused, three is not, and joins. The third network is still off */
+    lwac_times_tick(&g, t, T0 + 1800);
+    assert(!g.replay && lwac_auth_blocked(db, one) && lwac_auth_blocked(db, two) && !lwac_auth_blocked(db, three));
+    g_frame(1, three, 0, as, 8, 0);
+    g_frame(1, four, 0, as, 8, 0);
+    g_frame(0, three, 0, as, 0, 0);
+    assert(lwac_peer_find(&g, three) && lwac_peer_find(&g, four));
+    /* 1800 s later the hours change at the minute, not before */
+    g_none();
+    lwac_times_tick(&g, t + 59000, T0 + 1859);
+    assert(g_nctl == 0);
+    lwac_times_tick(&g, t + 1800000, T0 + 3600);
+    /* three goes, the second network goes with four on it, the third comes */
+    assert(!lwac_auth_blocked(db, two) && lwac_auth_blocked(db, three) && lwac_auth_blocked(db, one));
+    assert(!lwac_peer_find(&g, three) && !lwac_peer_find(&g, four) && g_nctl == 3);
+    assert(g_ctl[0].m[0] == LWAPP_EL_DEL_MOBILE && g_ctl[1].m[0] == LWAPP_EL_DEL_MOBILE);
+    assert(memcmp(g_ctl[2].m, del, sizeof(del)) == 0);
+    assert(g.replay && t_answers() == 3 && !lwac_replay_has_network(&g.sb, 1, 4) && lwac_replay_has_network(&g.sb, 1, 5) && lwac_replay_has_network(&g.sb, 0, 3));
+    assert(g.script_runs == 3);
+    /* It is so now: nothing more to do. The refused client is told so */
+    g_none();
+    lwac_times_tick(&g, t + 1800100, T0 + 3600);
+    lwac_times_tick(&g, t + 1860000, T0 + 3660);
+    assert(!g.replay && g_nctl == 0);
+    g.store.count = g.store.used = g.store.head = 0; memset(g.refused, 0, sizeof(g.refused));
+    g_frame(0, three, 0, as, 8, 0);
+    assert(g_status() == 1 && g.store.count == 1);
+
+    /* The clock is put right, back and on again: what the hours say of that time, at once */
+    g.script_runs = 0;
+    lwac_times_tick(&g, t + 1861000, T0 + 60);
+    assert(lwac_auth_blocked(db, two) && !lwac_auth_blocked(db, three) && g.replay && t_answers() == 3);
+    assert(lwac_replay_has_network(&g.sb, 1, 4) && !lwac_replay_has_network(&g.sb, 1, 5));
+    lwac_times_tick(&g, t + 1862000, T0 + 3601);
+    assert(!lwac_auth_blocked(db, two) && lwac_auth_blocked(db, three) && g.replay && t_answers() == 3);
+    assert(!lwac_replay_has_network(&g.sb, 1, 4) && lwac_replay_has_network(&g.sb, 1, 5));
+
+    /* Not while the controller answers, nor once it is there: its own state counts */
+    lwac_times_tick(&g, t + 1863000, T0 + 3602);
+    g_none();
+    for (i = 0; i < 3; i++) {
+        g.nb.online = i == 2;
+        g.nb.state = i == 0 ? LWAC_ST_JOIN : i == 1 ? LWAC_ST_CONFIG : LWAC_ST_RUN;
+        lwac_times_tick(&g, t + 5463000 + i * 60000, T0 + 7202 + (uint32_t)i * 60);
+        assert(!g.replay && g_nctl == 0);
+    }
+    /* What it finds then is what is on the air: the first network and the third */
+    g.nb.keyed = 1; memset(g.nb.keys.mic_key, 0x33, 16);
+    g.test_nb_send = h_nb;
+    h_n = 0; h_msgs = 0;
+    lwac_hand_over(&g, t);
+    assert(h_n >= 2 * (3 + 69) && h_m[0] == 0xf2 && h_m[3 + 69] == 0xf2);
+    assert(h_m[3] == 0 && lw_be16(h_m + 4) == 3 && h_m[72 + 3] == 1 && lw_be16(h_m + 72 + 4) == 5);
+    /* Gone again: at once */
+    g.nb.online = 0; g.nb.state = LWAC_ST_IDLE;
+    lwac_times_tick(&g, t + 5700000, T0 + 7439);
+    assert(g.replay && t_answers() == 2 && lwac_replay_has_network(&g.sb, 1, 4));
+
+    /* It restarts in the off hours: a network of the join that is off now stays off, one that rested comes */
+    g.replay_path = "/tmp/test_lwac.replay";
+    n = t_net_messages(file, 0, 3, 0);
+    n += t_net_messages(file + n, 1, 4, 0);
+    fp = fopen(g.replay_path, "wb"); fwrite(file, 1, n, fp); fclose(fp);
+    memset(g.sb.applied_wlan_valid, 0, sizeof(g.sb.applied_wlan_valid));
+    db->now = T0 + 3700;
+    assert(lwac_replay_start(&g) == 0 && t_answers() == 3);
+    assert(lwac_replay_has_network(&g.sb, 0, 3) && !lwac_replay_has_network(&g.sb, 1, 4));
+    lwac_times_tick(&g, t + 5800000, T0 + 3700);
+    assert(t_answers() == 2 && lwac_replay_has_network(&g.sb, 1, 5) && !lwac_replay_has_network(&g.sb, 1, 4));
+
+    /* Without its messages, or with those of before a change: tried again after 1, 2, 3 ... minutes, and it comes once they are there */
+    lwac_times_tick(&g, t + 5900000, T0 + 100);
+    assert(t_answers() == 3 && !lwac_replay_has_network(&g.sb, 1, 5));
+    remove(g.rest_path);
+    for (i = 0; i < 5; i++) { lwac_times_tick(&g, t + 9400000 + i * 60000, T0 + 3600 + (uint32_t)i * 60); t_answers(); }
+    assert(!lwac_replay_has_network(&g.sb, 1, 5) && db->wlans[2].opens == 3); /* at 0, 1 and 3 */
+    n = 3 + 36;
+    memset(file, 0, n); file[0] = LWAC_FILE_FOR; lw_put_be16(file + 1, 36);
+    n += t_net_messages(file + n, 1, 4, 1);
+    n += t_net_messages(file + n, 1, 5, 1);
+    lw_put_be32(file + 35, (uint32_t)n - 39);
+    fp = fopen(g.rest_path, "wb"); fwrite(file, 1, n, fp); fclose(fp);
+    for (; i < 7; i++) { lwac_times_tick(&g, t + 9400000 + i * 60000, T0 + 3600 + (uint32_t)i * 60); assert(!g.replay); } /* for other settings */
+    g.cache.plan.known = 1; memset(g.cache.plan.id, 0, 32);
+    for (; i < 12; i++) { lwac_times_tick(&g, t + 9400000 + i * 60000, T0 + 3600 + (uint32_t)i * 60); t_answers(); }
+    assert(lwac_replay_has_network(&g.sb, 1, 5) && db->wlans[2].opens == 0);
+    g.cache.plan.known = 0;
+    /* A Configure Update as differences from the one that comes first */
+    {
+        static const uint8_t like[] = { LWAC_FILE_FOR, 0, 36, [39] = LWAC_FILE_BASE, 0, 7, 1, 0, 4, 0, 0, 0, 0, LWAC_FILE_NET, 0, 3, 1, 0, 5,
+            LWAC_FILE_LIKE, 0, 14, 0, 0, 0, 2, 0, 2, 5, 9, 0, 4, 0, 3, 0, 0 };
+        static const uint8_t whole[] = { LWAPP_MSG_CFG_UPD_REQ, 0, 7, 1, 0, 5, 9, 0, 0, 0 };
+        memcpy(file + 100, like, sizeof(like)); lw_put_be32(file + 135, sizeof(like) - 39);
+        for (k = 0; k < 2; k++) {
+            if (k) file[100 + sizeof(like) - 4] = 5; /* more than there is */
+            fp = fopen(g.rest_path, "wb"); fwrite(file + 100, 1, sizeof(like), fp); fclose(fp);
+            g.cache.plan.known = 1; memset(g.cache.plan.id, 0, 32);
+            lwac_sb_forget_applied_wlan(&g.sb, 1, 5); db->wlans[2].open_ms = 0;
+            i++;
+            lwac_times_tick(&g, t + 9400000 + i * 60000, T0 + 3600 + (uint32_t)i * 60);
+            assert(k ? !g.replay : g.replay && g.replay_len == sizeof(whole) && memcmp(g.replay, whole, sizeof(whole)) == 0);
+            t_answers();
+        }
+        g.cache.plan.known = 0;
+    }
+    /* A file that ends early is not used */
+    fp = fopen(g.rest_path, "wb"); fwrite(file, 1, n - 1, fp); fclose(fp);
+    lwac_sb_forget_applied_wlan(&g.sb, 1, 5);
+    i++;
+    db->wlans[2].opens = 0;
+    db->wlans[2].open_ms = 0;
+    lwac_times_tick(&g, t + 9400000 + i * 60000, T0 + 3600 + (uint32_t)i * 60);
+    assert(!g.replay);
+    /* A network this program took off itself comes from what it keeps of it */
+    {
+        static uint8_t add[62];
+        add[0] = LWAPP_EL_ADD_WLAN; lw_put_be16(add + 1, 59); add[3] = 1; lw_put_be16(add + 6, 5);
+        lwac_cache_upsert_wlan(&g.cache, 1, 5, add, sizeof(add), NULL, NULL);
+        i++;
+        lwac_times_tick(&g, t + 9400000 + i * 60000, T0 + 3600 + (uint32_t)i * 60);
+        assert(g.replay && t_answers() >= 1 && lwac_replay_has_network(&g.sb, 1, 5));
+    }
+    remove("/tmp/test_lwac.replay");
+    remove("/tmp/test_lwac_times.conf");
+    g.auth_path = g.rest_path = g.replay_path = NULL;
+    printf("PASS test_times\n");
+}
+
+/* 500 private passwords and the network's own on both radios, and a VLAN for each */
+static void test_many_passwords(void)
+{
+    static struct lwac_auth_db db;
+    FILE *fp = fopen("/tmp/test_lwac_many.conf", "w");
+    int i, r;
+    fputs("sta_profile=zd1051\n", fp);
+    for (r = 0; r < 2; r++) {
+        fprintf(fp, "\n[wlan]\nradio=%d\nwlan_id=3\nbssid=02:00:00:00:03:0%d\nssid_hex=6162\nakm=dpsk\nvlan=1\n", r, r + 1);
+        for (i = 0; i < 501; i++) fprintf(fp, "dpsk=*:%d:%064x:%d:0\n", i + 1, r * 1000 + i, i);
+        for (i = 0; i < 501; i++) fprintf(fp, "vgtk=%d:1:%032x\n", i + 1, r * 1000 + i);
+    }
+    fclose(fp);
+    for (i = 0; i < 2; i++) { /* again on a reload */
+        assert(lwac_auth_load(&db, "/tmp/test_lwac_many.conf") == 0 && db.dpsk_total == 1002 && db.vgtk_total == 1002);
+        for (r = 0; r < 2; r++) {
+            const struct lwac_wlan_auth *w = &db.wlans[r];
+            assert(w->dpsk_count == 501 && w->vgtk_count == 501);
+            assert(w->dpsk[500].vlan == 501 && w->dpsk[500].up_kbps == 500 && lw_be32(w->dpsk[500].pmk + 28) == (uint32_t)(r * 1000 + 500));
+            assert(w->dpsk[0].vlan == 1 && lw_be32(w->dpsk[0].pmk + 28) == (uint32_t)(r * 1000) && lw_be32(w->vgtk[500].gtk + 12) == (uint32_t)(r * 1000 + 500));
+        }
+    }
+    printf("  the settings: %zu B, and %zu B for 1002 passwords and VLANs\n", sizeof(db), 1002 * (sizeof(*db.dpsk) + sizeof(*db.vgtk)));
+    lwac_auth_free(&db);
+    remove("/tmp/test_lwac_many.conf");
+    printf("PASS test_many_passwords\n");
+}
+
 int main(void)
 {
     test_lwapp_join();
@@ -2865,7 +3201,11 @@ int main(void)
     test_many_networks();
     test_gap();
     test_pass_turn();
+    test_replaced_network();
+    test_channels();
     test_unleashed_20019();
+    test_times();
+    test_many_passwords();
     test_refusals(); /* last: the log goes to a file */
     printf("ALL LWAC UNIT TESTS PASSED\n");
     return 0;

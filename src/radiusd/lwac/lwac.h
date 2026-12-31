@@ -41,11 +41,13 @@
 #define LWAC_MAX_WLANS        32      /* the controller's 16 per radio */
 #define LWAC_MAX_WLAN_BLOB    4096
 #define LWAC_MAX_STAS         64
-#define LWAC_MAX_DPSK         256
 #define LWAC_MAX_MACS         2048    /* blocked devices and the approved ones of all networks */
 #define LWAC_MAX_EAP_PKT      1600
 #define LWAC_DEF_REPLAY_PATH  "/writable/rmc-radiusd/lwac.replay"
+#define LWAC_DEF_CHANNEL_PATH "/writable/rmc-radiusd/lwac.channels"
 #define LWAC_DEF_SCRIPT_PATH  "/writable/rmc-radiusd/lwac.sh"
+#define LWAC_DEF_REST_PATH    "/writable/rmc-radiusd/lwac.rest"
+#define LWAC_TIMES_DAYS       14      /* from made= on the controller wrote the hours of */
 #define LWAC_MAX_AID          512
 #define LWAC_MAX_VLAN_KEYS    160
 #define LWAC_MAX_EAPOL        512
@@ -118,6 +120,9 @@
 #define LWAC_NET_TUNNEL       2       /* its traffic goes through the controller: without it there is none */
 #define LWAC_EL_SETTINGS      0xf7    /* with a plan: the vendor element of the Configure Response as it would be now, its ports changed since */
 #define LWAC_FILE_FOR         0xf1    /* first in lwac.replay: the digest of the settings it is for (32), the length of what follows (4) */
+#define LWAC_FILE_NET     0xf7        /* in lwac.rest: its radio and WLAN id; its messages follow */
+#define LWAC_FILE_BASE        0xf8    /* there too: the elements of a Configure Update that others are nearly the same as */
+#define LWAC_FILE_LIKE        0xf9    /* one of those: per piece the offset (2) and length (2) of what is the same, the length (2) of what follows it, and that */
 #define LWAC_STORED_HDR       8
 /* Ours too, among the stored reports: a client refused meanwhile. MAC (6), BSSID (6), radio (1), why (1), SSID. */
 #define LWAC_EL_REFUSED       0xf1
@@ -155,6 +160,7 @@
 #define LWAPP_EL_DEL_WLAN     28
 #define LWAPP_EL_UPD_WLAN     34
 #define LWAPP_EL_LOC_DATA     35
+#define LWAPP_EL_STATISTICS   36
 #define LWAPP_EL_SESSION_ID   45
 #define LWAPP_EL_BOARD_DATA   50
 #define LWAPP_EL_MGR_CTRL_V4  99
@@ -487,11 +493,18 @@ struct lwac_wlan_auth {
     uint8_t approved_only;         /* only macs[approved_at] and on */
     uint16_t approved_at, approved_count;
     uint16_t akms;                 /* bit n: AKM n is allowed; 0 = those of the security */
-    uint16_t dpsk_count;
-    struct lwac_dpsk_entry dpsk[LWAC_MAX_DPSK];
-    uint16_t vgtk_count;
-    struct lwac_vlan_gtk vgtk[LWAC_MAX_DPSK + 1];
+    uint16_t off_at;               /* the hours it is off (times=); 0 = none */
+    uint8_t rest;                  /* off when the controller wrote the settings */
+    uint8_t opens;                 /* how often it was put on the air without success */
+    int64_t open_ms;               /* and when to try again */
+    uint16_t dpsk_count, vgtk_count;
+    struct lwac_dpsk_entry *dpsk;  /* in the pools of all networks */
+    struct lwac_vlan_gtk *vgtk;
 };
+
+/* Hours in UTC: a device is refused or a network off from from up to until */
+struct lwac_span { uint16_t id; uint32_t from, until; };
+struct lwac_refused_at { uint8_t mac[6]; uint16_t id; };
 
 struct lwac_auth_db {
     enum lwac_profile profile;
@@ -503,6 +516,14 @@ struct lwac_auth_db {
     uint16_t radius_port;
     char radius_secret[64];
     uint16_t blocked_count, mac_count;   /* the blocked ones come first */
+    uint16_t always_count;         /* of the blocked ones; the hours of the others follow (refused_at=) */
+    uint32_t made;                 /* the day the hours begin; 0 = no hours */
+    uint32_t now;                  /* the clock, as lwac_times_tick read it last */
+    int span_count, refused_at_count, dpsk_total, vgtk_total;
+    struct lwac_span *spans;
+    struct lwac_refused_at *refused_at;
+    struct lwac_dpsk_entry *dpsk;
+    struct lwac_vlan_gtk *vgtk;
     uint8_t macs[LWAC_MAX_MACS][6];
     struct lwac_wlan_auth wlans[LWAC_MAX_WLANS];
 };
@@ -526,7 +547,10 @@ int lwac_cache_remove_wlan(struct lwac_cache *c, uint8_t radio, uint16_t wlan_id
 void lwac_sync_wlan_keys(struct lwac_app *app, uint8_t radio, uint16_t wlan_id,
                          const uint8_t *payload, size_t len);
 int lwac_auth_load(struct lwac_auth_db *db, const char *path);
+void lwac_auth_free(struct lwac_auth_db *db);
 int lwac_auth_blocked(const struct lwac_auth_db *db, const uint8_t mac[6]);
+int lwac_times_known(const struct lwac_auth_db *db);
+int lwac_times_in(const struct lwac_auth_db *db, uint16_t id);
 int lwac_auth_admits(const struct lwac_auth_db *db, const struct lwac_wlan_auth *w, const uint8_t mac[6]);
 struct lwac_wlan_auth *lwac_auth_find_bssid(struct lwac_auth_db *db, const uint8_t bssid[6]);
 struct lwac_wlan_auth *lwac_auth_find_id(struct lwac_auth_db *db, uint8_t radio, uint16_t wlan_id);
@@ -699,6 +723,7 @@ void lwac_sta_clear(struct lwac_app *app);
 int lwac_sta_reload_auth(struct lwac_app *app);
 void lwac_sta_start_4way(struct lwac_app *app, struct lwac_wlan_auth *w, struct lwac_sta_entry *s);
 void lwac_sta_drop(struct lwac_app *app, const struct lwac_wlan_auth *w, struct lwac_sta_entry *s, uint16_t reason);
+int lwac_sta_send_away(struct lwac_app *app, const struct lwac_wlan_auth *w);
 int lwac_send_eapol(struct lwac_app *app, uint8_t radio, uint16_t wlan_id, const uint8_t dst[6], const uint8_t bssid[6],
                     const uint8_t *eapol, size_t eapol_len);
 int lwac_build_restriction(enum lwac_profile prof, const struct lwac_wlan_auth *w, const uint8_t sta_mac[6],
@@ -718,6 +743,20 @@ void lwac_replay_finish(struct lwac_app *app);
 void lwac_replay_stop(struct lwac_app *app);
 int lwac_replay_answer(struct lwac_app *app, uint8_t msg_type, uint8_t seq, const uint8_t *payload, size_t len);
 void lwac_replay_tick(struct lwac_app *app, int64_t now_ms);
+struct lwac_sb;
+int lwac_replay_has_network(const struct lwac_sb *sb, uint8_t radio, uint16_t wid);
+void lwac_replay_networks(struct lwac_app *app, const struct lwac_wlan_auth *const *off, int offs, struct lwac_wlan_auth *const *on, int ons);
+
+/* The hours of refused devices and of networks, while the controller is away (lwac_times.c) */
+int lwac_times_off(const struct lwac_app *app, uint8_t radio, uint16_t wid);
+void lwac_times_tick(struct lwac_app *app, int64_t now_ms, uint32_t wall);
+
+/* The channel each radio is on (lwac_channel.c) */
+void lwac_channel_load(struct lwac_app *app);
+void lwac_channel_note(struct lwac_app *app, const uint8_t *p, size_t len, int64_t now_ms);
+void lwac_channel_tick(struct lwac_app *app, int64_t now_ms);
+void lwac_channel_keep(const struct lwac_app *app, uint8_t *p, size_t len);
+void lwac_channel_forget(uint8_t *p, size_t len, enum lwac_profile prof);
 
 /* The AP's reports while the controller is away (lwac_store.c) */
 void lwac_store_report(struct lwac_app *app, uint8_t type, const uint8_t *p, size_t len, int64_t now_ms);
@@ -803,6 +842,7 @@ void lwac_sb_handle_ctrl(struct lwac_app *app, const uint8_t *dgram, size_t len)
 void lwac_sb_handle_data(struct lwac_app *app, const uint8_t *dgram, size_t len);
 size_t lwac_cached_key(const struct lwac_app *app, const struct lwac_wlan_blob *wb, int nth, uint8_t upd[LWAC_KEY_UPDATE]);
 void lwac_sb_replay_offline_config(struct lwac_app *app);
+void lwac_sb_forget_applied_wlan(struct lwac_sb *sb, uint8_t radio, uint16_t wid);
 void lwac_sb_commit_applied_wlan(struct lwac_sb *sb, uint8_t radio, uint16_t wid,
                                  const uint8_t hash[32], const uint8_t plain[32]);
 void lwac_sb_leave(struct lwac_app *app);
@@ -873,7 +913,11 @@ struct lwac_app {
     int unsaved;                    /* the controller was told that its settings are not kept */
     const char *auth_path;
     const char *replay_path;
+    const char *channel_path;
+    uint8_t channel[2];             /* of the 2.4 and the 5 GHz radio, 0 = not known (lwac_channel.c) */
+    int64_t channel_at_ms;          /* when one became another; 0 = stored */
     const char *script_path;
+    const char *rest_path;
     int log_level;
     int offline_grace_ms;           /* Wait before offline config replay if upstream unreachable on boot */
     int64_t sb_cfg_req_at_ms;
@@ -890,6 +934,8 @@ struct lwac_app {
     uint8_t radius_id;
     uint8_t *replay;                /* being sent */
     size_t replay_len, replay_at;
+    int replay_quiet;               /* it only takes networks off: no commands follow */
+    int64_t times_next_ms, times_base_ms;
     uint8_t replay_seq, replay_tries;
     int64_t replay_sent_ms;
     struct lwac_store store;

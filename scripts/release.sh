@@ -14,6 +14,7 @@
 #                                                  what an AP needs to route (scripts/build-iptables.sh, build-dnsmasq.sh), when built
 #   rmc-radiusd-<arch>[.gz], rmc-radiusd-src.tar.xz, COPYING.hostapd, COPYING.wolfssl
 #                                                  hostapd's RADIUS server and its source (scripts/build-radiusd.sh), when built
+#   rmc-arp-relay-<arch>                           ARP past the client isolation of an AP that routes (scripts/build-arp-relay.sh), when built
 # plus a single release/SHA256SUMS over all of them. CI uploads release/,
 # attests every file in it, and attaches them to the GitHub release.
 #
@@ -81,6 +82,13 @@ for f in iptables/iptables-mips iptables/iptables-ppc iptables/iptables-src.tar.
     [ -f "$BASE/out/$f" ] || continue
     cp -f "$BASE/out/$f" "$REL/${f#*/}"
     echo "release asset: ${f#*/}"
+done
+
+# The ARP relay for an AP that routes (scripts/build-arp-relay.sh), loose; it links musl.
+for f in rmc-arp-relay-mips rmc-arp-relay-ppc; do
+    [ -f "$BASE/out/arp-relay/$f" ] || continue
+    cp -f "$BASE/out/arp-relay/$f" "$REL/$f"
+    echo "release asset: $f"
 done
 
 # hostapd's RADIUS server (scripts/build-radiusd.sh), loose, with its corresponding source (wolfSSL is GPL) and the

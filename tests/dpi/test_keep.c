@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-/* The kept list against the whole one: a flash as the ZF7962's, 16 MB with two slots, in a file. Its image ends and the sign-in program's blocks must stay as they are. */
+/* The kept list against the whole one: a flash as the ZF7962's, 16 MB with two slots, in a file, and at the end one as the ZF7372's. Its image ends and the sign-in program's blocks must stay as they are. */
 #define KEEP_TEST
 #define KEEP_FLASH   "flash"
 #define KEEP_MTD     "mtd"
@@ -16,6 +16,7 @@ static void (*between)(void);
 
 #define ERASE 0x40000u
 static unsigned char *flash;
+static size_t whole = 1 << 24;
 
 static void put(const char *path, const char *text) { FILE *f = fopen(path, "w"); assert(f && fputs(text, f) >= 0); fclose(f); }
 static void image(uint32_t at, uint32_t size, int version, int sign)
@@ -28,7 +29,7 @@ static void image(uint32_t at, uint32_t size, int version, int sign)
     h[0x28] = 0; h[0x29] = (unsigned char)version;
     h[0x84] = h[0x85] = h[0x86] = 0; h[0x87] = (unsigned char)sign;
 }
-static void save(void) { FILE *f = fopen("flash", "wb"); assert(f && fwrite(flash, 1, 1 << 24, f) == 1 << 24); fclose(f); }
+static void save(void) { FILE *f = fopen("flash", "wb"); assert(f && fwrite(flash, 1, whole, f) == whole); fclose(f); }
 static void check_untouched(uint32_t from, uint32_t to)
 {
     unsigned char *b = malloc(to - from);
@@ -173,8 +174,8 @@ int main(void)
     assert(!keep_store("newer", "conf", "radius") && !keep_load("conf") && have.nroom == 1 && have.room[0].at == 0xdc0000);
     check_untouched(0, 0xdc0000);
 
-    /* 3: an image that ends with its block, and something behind it; not when that is the list itself */
-    usual(); image(0x740000, 0x680000 - 160, 3, 0); flash[0xdc0000 + 5] = 1; save();
+    /* 3: an image that ends with its block, of a format with signatures, and something behind it; not when that is the list itself */
+    usual(); image(0x740000, 0x680000 - 160, 4, 0); flash[0xdc0000 + 5] = 1; save();
     assert(!keep_store("newer", "conf", "radius") && !keep_load("conf") && have.nroom == 1 && have.room[0].at == 0x700000);
     check_untouched(0x740000, 1 << 24);
     flash[0xdc0000 + 5] = 0xff; save(); unlink("conf");
@@ -190,9 +191,29 @@ int main(void)
 
     /* 11: a flash of another size */
     usual();
-    put("mtd", "dev:    size   erasesize  name\nmtd0: 02000000 00040000 \"nor0\"\nmtd1: 00040000 00040000 \"RedBoot\"\nmtd2: 01fc0000 00040000 \"rcks_wlan.main\"\n");
+    put("mtd", "dev:    size   erasesize  name\nmtd0: 04000000 00040000 \"nor0\"\nmtd1: 00040000 00040000 \"RedBoot\"\nmtd2: 03fc0000 00040000 \"rcks_wlan.main\"\n");
     assert(keep_store("filter", "conf", "radius") == 1);
     check_untouched(0, 1 << 24);
+
+    /* The ZF7372: 9.12.3.0.166 runs, ends with its block and has the rest of a longer image behind it; the other slot's image is signed. */
+    free(flash);
+    whole = 2 << 24;
+    assert((flash = malloc(whole)));
+    memset(flash, 0xff, whole);
+    image(0x40000, 0x820000 - 160, 3, 0);
+    memset(flash + 0x860000, 0x55, 0x250000);
+    memset(flash + 0xd40000, 0x44, 0x2c0000);
+    image(0x1000000, 8748896, 4, 2);
+    memset(flash + 0x1d00000, 0x33, 0x300000);
+    save(); unlink("conf");
+    put("mtd", "dev:    size   erasesize  name\nmtd0: 02000000 00010000 \"ar7100-nor0\"\nmtd1: 00040000 00010000 \"u-boot\"\nmtd2: 00120000 00010000 \"rcks_wlan.main\"\n"
+        "mtd3: 00be0000 00010000 \"v54_$rootfs$_1\"\nmtd4: 00200000 00010000 \"datafs\"\nmtd5: 00040000 00010000 \"u-boot-env\"\nmtd6: 00080000 00010000 \"Board Data\"\n"
+        "mtd7: 00d00000 00010000 \"rcks_wlan.bkup\"\nmtd8: 00300000 00010000 \"datafs2\"\n");
+    build("filter", 220000, 1000000);
+    assert(!keep_store("filter", "conf", "radius") && !keep_load("conf") && have.nroom == 1 && have.room[0].at == 0x8e0000 && have.room[0].size == 0x460000);
+    compare("filter", 220000, 32);
+    check_untouched(0, 0x8e0000); check_untouched(0x8e0000 + (4 * have.length + 0xffff) / 0x10000 * 0x10000, (uint32_t)whole);
+    keep_unload();
     puts("kept list: ok");
     return 0;
 }

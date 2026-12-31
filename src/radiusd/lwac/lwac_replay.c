@@ -26,6 +26,9 @@ static void end(struct lwac_app *app)
 {
     free(app->replay);
     app->replay = NULL;
+    app->times_next_ms = 0;
+    if (app->replay_quiet)
+        return;
     app->script_runs = SCRIPT_RUNS;
     app->script_at_ms = lwac_mono_ms() + SCRIPT_FIRST_MS;
 }
@@ -61,14 +64,14 @@ struct replay_file {
 };
 
 /* 0 for a whole file: one that ends early would leave the radios off */
-static int load(struct lwac_app *app, struct replay_file *f)
+static int load(struct lwac_app *app, const char *path, struct replay_file *f)
 {
     struct stat st;
     FILE *fp;
     size_t at, last = 0;
     uint32_t off = 0, was = 0;
     memset(f, 0, sizeof(*f));
-    if (!app->replay_path || !(fp = fopen(app->replay_path, "rb")))
+    if (!path || !(fp = fopen(path, "rb")))
         return -1;
     if (fstat(fileno(fp), &st) != 0 || st.st_size < 3 || st.st_size > REPLAY_MAX ||
         !(f->buf = malloc((size_t)st.st_size)) || fread(f->buf, 1, (size_t)st.st_size, fp) != (size_t)st.st_size) {
@@ -103,7 +106,21 @@ static int load(struct lwac_app *app, struct replay_file *f)
 bad:
     free(f->buf);
     memset(f, 0, sizeof(*f));
-    lwac_log(1, "%s is not whole", app->replay_path);
+    lwac_log(1, "%s is not whole", path);
+    return -1;
+}
+
+/* As load, for the settings the controller planned last */
+static int load_planned(struct lwac_app *app, const char *path, struct replay_file *f)
+{
+    const struct lwac_plan *plan = &app->cache.plan;
+    if (load(app, path, f) != 0)
+        return -1;
+    if (!f->has_id || (plan->known && memcmp(f->id, plan->id, 32) == 0))
+        return 0;
+    lwac_log(1, "%s is of before a change", path);
+    free(f->buf);
+    memset(f, 0, sizeof(*f));
     return -1;
 }
 
@@ -195,11 +212,7 @@ static int begin(struct lwac_app *app, int rest)
     size_t at, n = 0, cached = 0;
     int i, k, adds = 0;
     /* Neither while the plan for a new configuration is on its way */
-    if (load(app, &f) == 0 && f.has_id && (!plan->known || memcmp(f.id, plan->id, 32) != 0)) {
-        lwac_log(1, "%s is of before a change", app->replay_path);
-        free(f.buf);
-        memset(&f, 0, sizeof(f));
-    }
+    load_planned(app, app->replay_path, &f);
     if (rest)
         for (i = 0; i < 32; i++)
             if (!(sb->radios_off & (1u << i)) && has_network(sb, (uint8_t)i, -1))
@@ -217,7 +230,7 @@ static int begin(struct lwac_app *app, int rest)
         int kind = network_of(m, &radio, &wid);
         if (kind == 1) {
             enum lwac_plan_use use = lwac_cache_planned(&app->cache, radio, wid, m + 3, lw_be16(m + 1));
-            if ((rest && has_network(sb, radio, wid)) || use == LWAC_NOT_PLANNED || adds == LWAC_MAX_WLANS ||
+            if ((rest && has_network(sb, radio, wid)) || lwac_times_off(app, radio, wid) || use == LWAC_NOT_PLANNED || adds == LWAC_MAX_WLANS ||
                 (use == LWAC_PLANNED_OTHERWISE && cached_use(app, radio, wid) == LWAC_PLANNED))
                 continue;
             taken[adds].radio = radio;
@@ -236,7 +249,7 @@ static int begin(struct lwac_app *app, int rest)
     for (i = 0; i < LWAC_MAX_WLANS && (!f.buf || plan->known); i++) {
         const struct lwac_wlan_blob *w = &app->cache.wlans[i];
         if (!w->used || (rest && has_network(sb, w->radio, w->wlan_id)) || adds == LWAC_MAX_WLANS ||
-            cached_use(app, w->radio, w->wlan_id) == LWAC_NOT_PLANNED)
+            lwac_times_off(app, w->radio, w->wlan_id) || cached_use(app, w->radio, w->wlan_id) == LWAC_NOT_PLANNED)
             continue;
         for (k = 0; k < adds && (taken[k].radio != w->radio || taken[k].wid != w->wlan_id); k++) ;
         if (k < adds)
@@ -265,11 +278,176 @@ static int begin(struct lwac_app *app, int rest)
     }
     free(f.buf);
     free(app->replay);
+    for (at = 0; at < n; at += MSG_LEN(out + at))
+        if (out[at] == LWAPP_MSG_CFG_UPD_REQ)
+            lwac_channel_keep(app, out + at + 3, lw_be16(out + at + 1));
     app->replay = out;
     app->replay_len = n;
     app->replay_at = 0;
+    app->replay_quiet = 0;
     next(app);
     return 0;
+}
+
+int lwac_replay_has_network(const struct lwac_sb *sb, uint8_t radio, uint16_t wid)
+{
+    return has_network(sb, radio, wid);
+}
+
+/* A Configure Update written as its differences from the base; its length, or 0 when they do not fit */
+static size_t like_base(const uint8_t *base, size_t base_len, const uint8_t *p, size_t len, uint8_t *out)
+{
+    size_t n = 0;
+    while (len >= 6) {
+        size_t off = lw_be16(p), same = lw_be16(p + 2), own = lw_be16(p + 4);
+        if (off + same > base_len || 6 + own > len || n + same + own > 0xffff)
+            return 0;
+        memcpy(out + n, base + off, same);
+        memcpy(out + n + same, p + 6, own);
+        n += same + own;
+        p += 6 + own;
+        len -= 6 + own;
+    }
+    return len ? 0 : n;
+}
+
+/* The messages of the networks in on, from the file the controller left for that. Read one by one: with many networks it is large */
+static int load_rest(struct lwac_app *app, struct lwac_wlan_auth *const *on, int ons, uint8_t *found, struct replay_file *f)
+{
+    const struct lwac_plan *plan = &app->cache.plan;
+    struct stat st;
+    uint8_t h[39], *more, *base = NULL, *piece = NULL;
+    size_t at = 0, end, base_len = 0, len;
+    uint32_t off = 0;
+    int i, in = -1;
+    FILE *fp;
+    memset(f, 0, sizeof(*f));
+    if (!app->rest_path || !(fp = fopen(app->rest_path, "rb")))
+        return -1;
+    if (fstat(fileno(fp), &st) != 0 || fread(h, 1, 3, fp) != 3)
+        goto bad;
+    end = (size_t)st.st_size;
+    if (h[0] == LWAC_FILE_FOR) {
+        if (lw_be16(h + 1) != 36 || fread(h + 3, 1, 36, fp) != 36 || lw_be32(h + 35) != end - 39)
+            goto bad;
+        if (!plan->known || memcmp(h + 3, plan->id, 32) != 0) {
+            lwac_log(1, "%s is of before a change", app->rest_path);
+            fclose(fp);
+            return -1;
+        }
+        at = 39;
+    }
+    for (; at < end; at += MSG_LEN(h)) {
+        if (fseek(fp, (long)at, SEEK_SET) != 0 || fread(h, 1, 3, fp) != 3 || at + MSG_LEN(h) > end ||
+            (h[0] != LWAPP_MSG_CFG_UPD_REQ && h[0] != LWAPP_MSG_WLAN_REQ && h[0] != LWAC_FILE_NET && h[0] != LWAC_FILE_BASE && h[0] != LWAC_FILE_LIKE))
+            goto bad;
+        if (h[0] == LWAC_FILE_NET) {
+            if (lw_be16(h + 1) != 3 || fread(h + 3, 1, 3, fp) != 3)
+                goto bad;
+            for (in = -1, i = 0; i < ons; i++)
+                if (on[i]->radio == h[3] && on[i]->wlan_id == lw_be16(h + 4))
+                    in = i;
+            continue;
+        }
+        len = lw_be16(h + 1);
+        if (h[0] == LWAC_FILE_BASE) {
+            if (base || !(base = malloc(len + 1)) || fread(base, 1, len, fp) != len)
+                goto bad;
+            base_len = len;
+            continue;
+        }
+        if (in < 0)
+            continue;
+        if (!(more = realloc(f->buf, f->len + 3 + (h[0] == LWAC_FILE_LIKE ? 0xffff : len))))
+            goto bad;
+        f->buf = more;
+        more += f->len;
+        if (h[0] == LWAC_FILE_LIKE) {
+            if (!base || !(piece = malloc(len + 1)) || fread(piece, 1, len, fp) != len || !(len = like_base(base, base_len, piece, len, more + 3)))
+                goto bad;
+            free(piece);
+            piece = NULL;
+        } else if (fread(more + 3, 1, len, fp) != len) {
+            goto bad;
+        }
+        more[0] = h[0] == LWAC_FILE_LIKE ? LWAPP_MSG_CFG_UPD_REQ : h[0];
+        lw_put_be16(more + 1, (uint16_t)len);
+        if (more[0] == LWAPP_MSG_CFG_UPD_REQ) {
+            lwac_patch_sysinfo_keep_ac(more + 3, len, app->cache.profile);
+            lwac_sb_radio_states(more + 3, len, &off);
+        }
+        f->len += 3 + len;
+        found[in] = 1;
+    }
+    if (off)
+        goto bad;
+    fclose(fp);
+    free(base);
+    return 0;
+bad:
+    fclose(fp);
+    free(base);
+    free(piece);
+    free(f->buf);
+    memset(f, 0, sizeof(*f));
+    memset(found, 0, (size_t)ons);
+    lwac_log(1, "%s is not whole", app->rest_path);
+    return -1;
+}
+
+/*
+ * As the controller does it: off with a Delete WLAN, on with the messages it left for that (LWAC_FILE_NET, then those of one network).
+ * Without them a network this program took off comes from the cache.
+ */
+void lwac_replay_networks(struct lwac_app *app, const struct lwac_wlan_auth *const *off, int offs, struct lwac_wlan_auth *const *on, int ons)
+{
+    static const uint8_t companion[11] = { LWAPP_EL_VENDOR, 0, 8, 0x00, 0x16, 0x81, 0x68, 0x00, 0x03, 0x01, 0x00 };
+    struct replay_file f;
+    uint8_t *out, del[6 + sizeof(companion)] = { LWAPP_EL_DEL_WLAN, 0, 3 }, found[LWAC_MAX_WLANS] = { 0 };
+    size_t n = 0;
+    int i, k, adds = 0;
+    memset(&f, 0, sizeof(f));
+    if (ons)
+        load_rest(app, on, ons, found, &f);
+    for (i = 0; i < ons; i++)
+        adds += !found[i] && cached_use(app, on[i]->radio, on[i]->wlan_id) != LWAC_NOT_PLANNED;
+    if (!(out = malloc((size_t)offs * (3 + sizeof(del)) + f.len + (size_t)adds * CACHED_MAX + 1))) {
+        free(f.buf);
+        return;
+    }
+    memcpy(del + 6, companion, sizeof(companion));
+    for (i = 0; i < offs; i++) {
+        del[3] = off[i]->radio;
+        lw_put_be16(del + 4, off[i]->wlan_id);
+        n += put_msg(out + n, LWAPP_MSG_WLAN_REQ, del, sizeof(del));
+    }
+    if (f.len)
+        memcpy(out + n, f.buf, f.len);
+    n += f.len;
+    free(f.buf);
+    for (i = 0; i < ons; i++) {
+        const struct lwac_wlan_blob *w = app->cache.wlans;
+        if (found[i]) {
+            adds++;
+            continue;
+        }
+        for (k = 0; k < LWAC_MAX_WLANS; k++)
+            if (w[k].used && w[k].radio == on[i]->radio && w[k].wlan_id == on[i]->wlan_id)
+                break;
+        if (k < LWAC_MAX_WLANS && cached_use(app, on[i]->radio, on[i]->wlan_id) != LWAC_NOT_PLANNED)
+            n += put_cached(app, &w[k], out + n);
+        else if (on[i]->opens == 1)
+            lwac_log(1, "nothing to put network %u of radio %u on the air with: tried again", on[i]->wlan_id, on[i]->radio);
+    }
+    if (!n) {
+        free(out);
+        return;
+    }
+    app->replay = out;
+    app->replay_len = n;
+    app->replay_at = 0;
+    app->replay_quiet = !adds;
+    next(app);
 }
 
 /* 0 when the first message is on its way */
@@ -310,7 +488,9 @@ int lwac_replay_answer(struct lwac_app *app, uint8_t msg_type, uint8_t seq, cons
     if (msg_type != m[0] + 1)
         return 0;
     len = lw_be16(m + 1);
-    if (lwac_result_of(payload, plen)) {
+    if (m[0] == LWAPP_MSG_WLAN_REQ && len >= 6 && m[3] == LWAPP_EL_DEL_WLAN) { /* also when it says that it has none */
+        lwac_sb_forget_applied_wlan(&app->sb, m[6], lw_be16(m + 7));
+    } else if (lwac_result_of(payload, plen)) {
         lwac_log(1, "the AP refused message 0x%02x of the offline configuration (element %u, radio %u)", m[0], len ? m[3] : 0, len > 3 ? m[6] : 0);
     } else if (m[0] == LWAPP_MSG_WLAN_REQ && len >= 8) {
         uint8_t radio = m[6];

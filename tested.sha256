@@ -8,10 +8,10 @@ b264aa93e1f98893b1af650412249fd8b2bd03d8cfb80cf81767c4cb681786b8  hook.sh  ZF796
 deb4103d8fc0655c4479e3a07000065a38f0d13424c2744a01be03fd5cc35e90  wlanpatch-mips.ko  ZF7962 9.12.3 and ZF7372 10.1.2 with sae=1, WPA3 with 802.11r between the radios on 10.1.2, 2026-12-31
 52cae0044c831389d07fe42fed35bc4c5b834b9c3fecaca5d9a5783b860a75b7  rmc_rxrate-mips.ko  ZF7372 10.1.2, both radios, 2026-12-31
 1d21bbac9d72e7971e8af4a9cbd410a65509ddbc4e366bd845cc557486303317  rmc_dpi-mips.ko  ZF7962 9.12.3, blocking and counting, 2026-12-31
-51c917a0144897e38da25662fdd828f01fd1e0e17975a966db79948b5186682a  rmc-traffic-mips  ZF7962 9.12.3, blocking and counting, 2026-12-31
-f0691e191e1a8b0b2cc941100330d16d1b440fa22651a42b158edcf3e06047a8  rmc-radiusd-mips  ZF7962 9.12.3, sign-in and restart without the controller, 2026-12-31
+68267d844491622e321b8ca6a04b7bc8f4d48ce5deb5bb7c7a8124a5ac4c0c9e  rmc-traffic-mips  ZF7372 9.12.3, blocking by the list in its flash after a restart, 2026-12-31
+not-run:7c749671356986c271ed674f1ca7139bc949005957f1a9e421327f67983e91a5  rmc-radiusd-mips  unit tests under qemu only
 e92f8d0887c18907a92d4b83a6072bac2076c7804a217b3c8c6d65a294e54f11  rmc-urlfilter-mips  ZF7372 10.1.2, started by hand, 2026-12-28
-b49a3c62cf49b53d0c6dd500ec68fd831073728f1617cb899a8e86683d66dd30  rmc-radiusd-arm  H510 10.5.1, sign-in and restart without the controller, 2026-12-31
+5ba56bdab79e2c45b472a4dd00c944739b745c1aeb1d84dfc9fe94d039007986  rmc-radiusd-arm  H510 10.5.1, restart and return of the controller with keys per VLAN and automatic channels, 2026-12-31
 f4d6b79f4dfc534067547104c36c7300a024eaddc37830a56d7f53eb00271d38  wlanpatch-arm.ko  R510 5.2.2, 2026-12-28
 4f9873a5ac1e26db727bd6ddca779168f061fb42540cc4eb760ba8213f27b24b  wlanpatch-ppc.ko  R700 10.3.1, WPA3 with 802.11r between its radios, 2026-12-31
 ada4c842b02778d66b4ba81d940727e42f1652b348fd65cad095e06cc5bc1c29  rmc_rxrate-ppc.ko  R700 10.3.1, both radios, 2026-12-31
@@ -24,8 +24,10 @@ not-run:270fb500743f396d439db3a02f7737d543c4fc29f75032386e372b3ec67f3f24  rmc-dp
 not-run:1f1bf8583f2989b6d2376af0055294c28cc41b279a973e358722f637eab97c7e  rmc-dpi-shim-ppc.so  unchanged since v0.1.13
 575e26a88c615d6a3f19438b7e56943f5091da512723c6ec4cae1a67bf0662cb  rmc-urlfilter-ppc  R700 3.6.2, categories looked up on the AP, 2026-12-28
 9185fb03c1c98c7d03874f1dabaaff5a40d576439fdc61eaa92966ee71928d56  rmc-urlfilter-arm  R510 5.2.2, categories looked up on the AP, 2026-12-28
-a0e1893c3527e5885fd62a5e3cc6adaa3eed68e3b9868576c8541907acbc2d3c  rmc-radiusd-ppc  R700 10.3.1, sign-in and restart without the controller, 2026-12-31
+not-run:b2a89f60406d95ad853e9acb4ac0bf86f87c7b9cb97332d5006634a298634a43  rmc-radiusd-ppc  unit tests under qemu only
 f59f6f549042b307785624d1782882bcb40f16890a2179034d887230e9268a39  iptables-ppc  R700 10.3.1 as its Site's gateway, 2026-12-31
 55d22a4b7f2722f15e930a01ded9566bdf2c37f3dae69ae4ef4b662d6cf153ae  dnsmasq-ppc  R700 10.3.1 as its Site's gateway, 2026-12-31
+b3c2bf3f5f17615c55cb4af70b86c65dfa42c5548fa6bf819b57bad843576d83  rmc-arp-relay-ppc  R700 10.3.1 as its Site's gateway with client isolation, 2026-12-31
 not-run:db04029c35500c538e09ad444da4296a2badc2640b8fdadc3a755b2d2e8f6dca  iptables-mips  under qemu only (tests/gateway); no controller uses it yet
 not-run:694c5eb8b83410644a1a28b1cac623fabc216f27a4098fb4ca583b13abc93f82  dnsmasq-mips  under qemu only (tests/gateway); no controller uses it yet
+not-run:6c3f9745dbd169c7f7f8650b4c4a84c4162e1173654af7a9cfbde0d428d64724  rmc-arp-relay-mips  under qemu only (tests/gateway)

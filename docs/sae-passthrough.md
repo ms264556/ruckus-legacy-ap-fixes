@@ -556,8 +556,11 @@ stored fields and registers from the parser for 23 suites and 81 pairs. With it:
 | a client asks for FT/SAE | the driver takes it | SAE completed, then the association request reached the controller, which refused it (43): it had no 802.11r for WPA3 on this release |
 | `rmmod` | pass | rc 0, no oops; the boot hook then loaded the stored module by itself, and WPA3 clients joined on both bands |
 
-Not tried: the 4-way handshake with FT/SAE and a move between BSSs (they need the controller's side); anything on a ZF7962 with
-9.12.3; the scorpion and 11ac-wasp drivers on an AP. After `rmmod` a BSS keeps its last beacon until something changes it.
+The module of v0.1.20 (sha256 deb4103d8fc0...), loaded by the hook on the same AP, with the controller's side in place, on a WPA2/WPA3 network
+with 802.11r: a client joined with FT/SAE on 5 GHz and moved to 2.4 GHz and back in 0.33 and 0.36 s, and WPA2 and SAE clients joined. No oops.
+On a ZF7962 with 9.12.3.0.166 it loads and writes its words (`sae` 7, `ft-sae` 10); no FT/SAE client was tried there.
+
+Not tried: the scorpion and 11ac-wasp drivers on an AP. After `rmmod` a BSS keeps its last beacon until something changes it.
 
 The source has changed since in one place: `rmmod` does nothing here when no word was written. That build (sha256 c55e3e5addc3...) was
 loaded on the same AP with 0x900 set for some minutes and unloaded, without an oops; no client was tried on it.

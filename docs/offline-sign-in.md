@@ -8,12 +8,16 @@ that restarts has no networks. `rmc-radiusd lwac` runs on the AP between its LWA
   being set up and the controller is silent: then it takes eight to ten seconds, and a gap of five changes nothing. Whatever the
   controller sends on the encrypted session starts the count anew. From there the program answers the AP and signs clients
   in: open, WPA2, WPA3, private passwords, 802.11r, and 802.1X at the RADIUS server on the AP ([radius-server.md](radius-server.md)).
-  Blocked devices and those not on a network's approved list are refused, and the controller is told afterwards, as of a wrong password:
+  Blocked devices and those not on a network's approved list are refused, and the controller is told afterwards, as of a wrong password, also
+  with 802.1X (not when the RADIUS server gives no answer):
   once per client and reason in ten minutes. It also renews the group keys. Networks whose traffic goes through the controller are left out: the AP does not have them
   then.
 - **The controller stops while it sets the AP's networks:** its radios are off then. The program sets the networks that are missing from
   `lwac.replay`, the messages of the last join, and puts the radios on. Radios that are on stay on, and networks that are set keep their
   keys. A file that is cut short is not used.
+- **Automatic channels:** a stored configuration names none, and the AP would choose again. The program keeps the channel each radio
+  reports in `lwac.channels` once it is 30 s old, and names it in what the AP gets without the controller. Not on Unleashed 200.19, for
+  a channel the radio may no longer use, or for one with a radar wait on the 802.11n models whose 9.12.3 driver fails then.
 - **The file is of before a change:** the controller tells the program what the AP is to have, before it sets the AP up or changes it, in
   a message of type 0xf0: a digest of the settings, and one per network. A file for other settings is not used, nor a network that is
   gone or goes through the controller. One that has changed comes from the cache, or as it was when the change had not arrived: the old
@@ -33,6 +37,8 @@ that restarts has no networks. `rmc-radiusd lwac` runs on the AP between its LWA
   the networks and clients it has, in LWAPP messages of its own (type 0xf0) on the encrypted session: a hash of each network's
   configuration, its group keys, and per client its association and the keys of its EAPOL messages. A controller that knows them and
   would send the same configuration goes on with the clients. Otherwise it sets the networks up anew, with the radios off meanwhile.
+- **Hours:** pauses, bedtimes, used-up daily limits, network schedules and "off at" go on for 14 days from the controller's last file
+  ([below](#hours)).
 - **Another configuration than the AP runs, or other firmware on offer:** the program leaves the AP's session unanswered. The AP joins
   again within about a minute and a half and takes it then. In v0.1.19 the AP is not told of the firmware.
 - **The AP joined the controller itself:** the program does not join for an AP it has not heard for 45 seconds, or the two take the
@@ -60,6 +66,38 @@ An AP asks the program and the controller, and joins the one it had last when bo
 it would pass the program by for good, restarts included. So the controller leaves the AP's own discoveries unanswered at first: for
 30 seconds where the program runs, for 90 after an upgrade. They come from UDP port 12223, on Unleashed 12225, the program's from any
 other. It does so only for a program later than v0.1.19.
+
+## Hours
+
+The controller writes them in UTC, so the AP needs no time zone. Every minute the program works out anew what is refused and what is off now.
+
+```
+blocked=MAC                 refused always
+made=UTC                    midnight at the Site; the hours of 14 days follow
+blocked=MAC                 refused when the file was written, by hours
+times=ID FROM-UNTIL ...     seconds UTC, up to and without UNTIL; more lines with the same ID add to it
+refused_at=MAC:ID
+[wlan]
+off_at=ID                   the network is off in these hours
+rest=1                      it was off when the file was written
+```
+
+- **A device** whose hours begin is sent away, and refused as blocked until they end.
+- **A network** goes off with a Delete WLAN and comes on with the messages in `lwac.rest`: per network an element 0xf7 (radio, WLAN id), then what
+  the controller would send. When that fails, it is tried again after 1, 2, 3 minutes
+  and so on, from then on every 10. A network the program took off itself comes from its cache when `lwac.rest` does not have it.
+  A policy goes in a Configure Update, which has all settings of the AP on some firmware (16 KB on 10.3.1). Element 0xf8, first in the file, has the
+  elements of one without a policy; 0xf9 is a Configure Update as pieces of it, each `offset(2) same(2) own(2)` and the `own` bytes that follow the `same`
+  ones from that offset. 32 BSSs with every policy take 159 KB on 200.15 (1,027 KB without this), 153 KB on 10.3.1 (1,155 KB), 144 KB on 10.5.1 (572 KB).
+- **The clock is put right**, forwards or back: the hours are worked out anew within a second. Before `made=` the clock is not
+  set yet: the second `blocked=` list counts and no network changes. At a join without the controller the AP gets at least the time of `made=`.
+- **After the 14 days** a schedule and a bedtime are over: the network is on and the device is allowed. "Off at" stays off (its last hour ends at 4294967295),
+  "paused until" ends at its own time, also later, and a device blocked by hand stays blocked.
+- An AP without a battery clock that lost its power is behind by the time it was off, and up to a day more, until its NTP server answers. The hours are late by as much.
+- **The controller answers again:** the program changes nothing more. The controller takes over what is on the air, and changes only what its own clock says otherwise.
+- A program up to v0.1.20 skips these lines: it goes by both `blocked=` lists, and networks stay as they were.
+
+Private passwords: 500 per network and its own, on both radios. All of them on two radios with a VLAN each take 72 KB. A program up to v0.1.20 reads the first 256.
 
 ## 802.11r
 
@@ -112,7 +150,8 @@ The controller stopped, H510 10.5.1 and R700 10.3.1, once each:
 - A client that asked for the first time right after it joined at its second try, 7 and 8 s later. With the program before, five tries in 23 s
   on the R700 failed.
 - Cut off seconds after the radios went off for the set-up: the program had all networks set 50 and 55 s later, and a client
-  joined. On the H510 without `lwac.replay` the network was not on the air. With the program below: 27 s on the H510.
+  joined. On the H510 without `lwac.replay` the network was not on the air. With the program below: 27 s on the H510, 36 s on the
+  ZF7962 9.12.3.
 
 H510 10.5.1, the program of v0.1.20, restarted while cut off:
 
@@ -120,8 +159,15 @@ H510 10.5.1, the program of v0.1.20, restarted while cut off:
   restart. A network deleted meanwhile was served until the controller was back, and off within a minute of that.
 - Without the file, from the cache, one network after the other: set after 23 s, a WPA2 client joined 125 s after the restart.
 - A LAN port with 802.1X was so again after each start.
+- Private password with a VLAN of its own, renewals each minute: a client took four in 3 minutes without the controller and stayed when it came back.
 
-R700 10.3.1, the same program:
+H510 10.5.1, the program after v0.1.20:
+
+- Restarted while cut off, both radios on an automatic channel: they came back on the same ones, 6 and 60, and the networks were handed over unchanged.
+- A network that was WPA2/WPA3 before and is WPA2 with a VLAN per password now: its client stayed at the controller's return. With v0.1.20
+  the controller found other keys and set the networks up anew.
+
+R700 10.3.1, the program of v0.1.20:
 
 - Cut off two seconds after the radios went off: both networks set about 20 s later on both radios.
 - Restarted while cut off: set 14 s after the AP had its configuration, a client joined 112 s after the restart; both networks handed
@@ -141,5 +187,5 @@ controller takes was not tried.
 
 H510, another configuration at the controller's return: the AP joined through the program again 100 s later, and its networks were set up anew.
 
-**Not tried on an AP:** Unleashed 200.19, keys per VLAN on 10.1.2, and clients staying on at the controller's
+**Not tried on an AP:** hours, more than 256 private passwords, Unleashed 200.19, keys per VLAN on 10.1.2, and clients staying on at the controller's
 return on 9.12.3, 10.1.2 and 200.15.

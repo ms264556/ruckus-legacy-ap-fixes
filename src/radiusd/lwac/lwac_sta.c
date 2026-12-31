@@ -1232,6 +1232,34 @@ void lwac_sta_drop(struct lwac_app *app, const struct lwac_wlan_auth *w, struct 
     entry_clear(s);
 }
 
+/* The clients that are refused now, or with w all of that network: off the AP. How many they were */
+int lwac_sta_send_away(struct lwac_app *app, const struct lwac_wlan_auth *w)
+{
+    int i, n = 0;
+    for (i = 0; i < LWAC_MAX_STAS; i++) {
+        struct lwac_sta_entry *s = &app->stas[i];
+        const struct lwac_wlan_auth *at = s->state != LWAC_STA_FREE ? lwac_auth_find_id(&app->auth, s->radio, s->wlan_id) : NULL;
+        if (!at || (w ? at != w : !lwac_auth_blocked(&app->auth, s->mac)))
+            continue;
+        lwac_sta_drop(app, at, s, 1);
+        n++;
+    }
+    for (i = app->peer_top - 1; i >= 0; i--) {
+        const struct lwac_peer *p = &app->peers[i];
+        const struct lwac_wlan_auth *at = p->used ? lwac_auth_find_id(&app->auth, p->radio, p->wlan_id) : NULL;
+        uint8_t mob[64], mac[6];
+        size_t len = 0;
+        if (!at || (w ? at != w : !lwac_auth_blocked(&app->auth, p->mac)))
+            continue;
+        memcpy(mac, p->mac, 6);
+        if (lwac_build_delete_mobile(at, mac, p->aid, 1, mob, sizeof(mob), &len) == 0)
+            lwac_sb_send_mob_req(app, mob, len);
+        peer_remove(app, mac);
+        n++;
+    }
+    return n;
+}
+
 /* The client has its keys, and the AP has them too */
 static void sta_joined(struct lwac_app *app, struct lwac_sta_entry *s)
 {
@@ -1777,12 +1805,16 @@ void lwac_sta_handle_data(struct lwac_app *app, const uint8_t *dg, size_t len)
 int lwac_sta_reload_auth(struct lwac_app *app)
 {
     struct { uint8_t bssid[6]; char pass[LWAC_MAX_PASS + 1]; } old[LWAC_MAX_WLANS];
+    uint32_t now;
     int i, j, rc;
     for (j = 0; j < LWAC_MAX_WLANS; j++) {
         memcpy(old[j].bssid, app->auth.wlans[j].bssid, 6);
         memcpy(old[j].pass, app->auth.wlans[j].pass, sizeof(old[j].pass));
     }
+    now = app->auth.now;
     rc = lwac_auth_load(&app->auth, app->auth_path);
+    app->auth.now = now;
+    app->times_next_ms = 0;
     for (i = 0; i < LWAC_MAX_STAS; i++) {
         struct lwac_sta_entry *s = &app->stas[i];
         const struct lwac_wlan_auth *w = s->have_sae_pmk || s->ft_akm ? lwac_auth_find_bssid(&app->auth, s->bssid) : NULL;
@@ -2043,13 +2075,19 @@ static void net_keep(struct lwac_app *app, struct lwac_net *n)
     n->phase = LWAC_NET_IDLE;
 }
 
+/* A network with hours has no keys to renew while it is off */
+static int keeps_keys(const struct lwac_app *app, const struct lwac_wlan_auth *w)
+{
+    return w && w->used && w->has_gtk && w->sec != LWAC_SEC_OPEN && (!w->off_at || lwac_replay_has_network(&app->sb, w->radio, w->wlan_id));
+}
+
 static void sync_nets(struct lwac_app *app, int64_t now_ms, int loaded)
 {
     int i, j;
     for (i = 0; i < LWAC_MAX_WLANS; i++) {
         struct lwac_net *n = &app->nets[i];
         const struct lwac_wlan_auth *w = n->used ? lwac_auth_find_id(&app->auth, n->radio, n->wlan_id) : NULL;
-        if (!n->used || (w && w->has_gtk && w->sec != LWAC_SEC_OPEN))
+        if (!n->used || keeps_keys(app, w))
             continue;
         if (app->rekey.step && app->rekey.net == i)
             app->rekey.step = 0;
@@ -2061,7 +2099,7 @@ static void sync_nets(struct lwac_app *app, int64_t now_ms, int loaded)
         struct lwac_net *n;
         struct lwac_gkeys k;
         int fresh;
-        if (!w->used || !w->has_gtk || w->sec == LWAC_SEC_OPEN)
+        if (!keeps_keys(app, w))
             continue;
         n = net_find(app, w->radio, w->wlan_id);
         for (j = 0; !n && j < LWAC_MAX_WLANS; j++)

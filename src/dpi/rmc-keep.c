@@ -22,7 +22,7 @@
 #define MIN_BITS  20                /* 5 of them are the categories: one name in 2^15 that is on no list is taken for one that is */
 #define MAX_PARTS 12
 #define NEWER_S   86400
-#define FLASH     0x1000000u        /* tried on a 16 MB flash alone (ZF7962): the ZF7372's 32 MB are left alone */
+#define FLASH     0x1000000u        /* tried on 16 MB (ZF7962) and on twice that (ZF7372) alone */
 #define PROGRAM   0x80000u          /* rmc-radiusd's at most (scripts/build-radiusd.sh) */
 
 #ifndef KEEP_FLASH
@@ -77,15 +77,17 @@ static void behind_image(int fd, uint32_t at, uint32_t least, uint32_t end, uint
     unsigned char h[160];
     r->size = 0;
     if (pread(fd, h, sizeof h, at) != sizeof h || memcmp(h, "RCKS", 4)) return;
-    if ((h[0x28] << 8 | h[0x29]) >= 4 && be32(h + 0x84)) return;           /* signed: the signature is behind the image */
+    int signs = (h[0x28] << 8 | h[0x29]) >= 4;                              /* earlier formats have no signature */
+    if (signs && be32(h + 0x84)) return;                                   /* it is behind the image */
     uint32_t image = be32(h + 0x10);
     if (image > end - at) return;
     image += at + h[9];
     if (image <= least) return;
     r->at = (image + erase - 1) / erase * erase;
     if (r->at >= end || !blank(fd, image, r->at)) return;
-    /* An image that ends with its block leaves no gap that shows whether something follows it. */
-    if (image == r->at && r->at != mine && !lies_in(r->at, old) && !blank(fd, r->at, r->at + erase)) return;
+    /* An image that ends with its block leaves no gap that shows whether something follows it. Without signatures it is what a longer image
+     * before it left: 9.12.3 on the ZF7372 ends so. */
+    if (signs && image == r->at && r->at != mine && !lies_in(r->at, old) && !blank(fd, r->at, r->at + erase)) return;
     r->size = (end - r->at) / erase * erase;
 }
 
@@ -121,7 +123,7 @@ static int find_room(int fd, const char *radius_conf, const struct kept *old, st
     }
     fclose(f);
     for (int i = 1; i < n; i++) at += p[i].size;
-    if (n < 3 || !*erase || at != whole || whole != FLASH) return 0;       /* at: the partitions lie end to end */
+    if (n < 3 || !*erase || at != whole || (whole != FLASH && whole != 2 * FLASH)) return 0;       /* at: the partitions lie end to end */
     uint32_t mine = conf_number(radius_conf, "TAIL_OFFSET="), length = conf_number(radius_conf, "TAIL_LENGTH=");
     at = 0;
     for (int i = 1; i < n; at += p[i++].size) {

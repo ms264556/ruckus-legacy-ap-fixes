@@ -168,7 +168,9 @@ int rmc_lwac_main(int argc, char *argv[])
     app.cache_path = LWAC_DEF_CACHE_PATH;
     app.auth_path = LWAC_DEF_AUTH_PATH;
     app.replay_path = LWAC_DEF_REPLAY_PATH;
+    app.channel_path = LWAC_DEF_CHANNEL_PATH;
     app.script_path = LWAC_DEF_SCRIPT_PATH;
+    app.rest_path = LWAC_DEF_REST_PATH;
     app.offline_grace_ms = 5000;
     app.log_level = 2;
     app.nb.fd_ctrl = app.nb.fd_data = -1;
@@ -206,6 +208,7 @@ int rmc_lwac_main(int argc, char *argv[])
 
     lwac_log_open(LWAC_DEF_LOG_PATH);
     lwac_cache_load(&app.cache, app.cache_path);
+    lwac_channel_load(&app);
     load_auth_and_sync_keys(&app);
     if (app.upstream_ip && lwac_nb_open(&app.nb, app.upstream_ip) != 0)
         lwac_log(1, "failed to open upstream sockets for %s; running offline", app.upstream_ip);
@@ -269,6 +272,8 @@ int rmc_lwac_main(int argc, char *argv[])
             lwac_replay_tick(&app, now);
             lwac_nb_tick(&app, now);
             lwac_store_tick(&app, now);
+            lwac_times_tick(&app, now, (uint32_t)time(NULL));
+            lwac_channel_tick(&app, now);
             lwac_sta_tick(&app, now);
             lwac_group_tick(&app, now);
         }

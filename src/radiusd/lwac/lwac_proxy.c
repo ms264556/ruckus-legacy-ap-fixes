@@ -211,7 +211,7 @@ static int applied_wlan_matches(const struct lwac_sb *sb, uint8_t radio, uint16_
     return 0;
 }
 
-static void clear_applied_wlan(struct lwac_sb *sb, uint8_t radio, uint16_t wid)
+void lwac_sb_forget_applied_wlan(struct lwac_sb *sb, uint8_t radio, uint16_t wid)
 {
     int i;
     for (i = 0; i < LWAC_MAX_WLANS; i++) {
@@ -232,7 +232,7 @@ static void handle_nb_wlan_req(struct lwac_app *app, uint8_t seq, const uint8_t 
     if (extract_wlan_id_from_0x25(full, full_len, &radio, &wid, &kind) == 0) {
         if (kind == 1) { /* Delete WLAN */
             lwac_cache_remove_wlan(&app->cache, radio, wid);
-            clear_applied_wlan(&app->sb, radio, wid);
+            lwac_sb_forget_applied_wlan(&app->sb, radio, wid);
             lwac_cache_save(&app->cache, app->cache_path);
             lwac_sb_send_encrypted(app, LWAPP_MSG_WLAN_REQ, seq, full, full_len);
             return;

@@ -1,6 +1,4 @@
-- ZoneDirector 9.12.3 (`rmc_dpi-mips.ko`, `rmc-traffic-mips`): blocks sites by category, counts usage by application, and puts calls and games first. See [dpi.md](https://github.com/ms264556/ruckus-legacy-ap-fixes/blob/main/docs/dpi.md).
-- WPA3 with 802.11r on ZoneDirector 9.12.3, 10.1.2 and 10.3.1: the MIPS and PowerPC modules add FT/SAE to the driver. See [sae-passthrough.md](https://github.com/ms264556/ruckus-legacy-ap-fixes/blob/main/docs/sae-passthrough.md).
-- `rmc_rxrate-<arch>.ko`: the rate clients send at, on 10.1.2 (MIPS) and 10.3.1 (PowerPC). `hook.sh` loads it after `wlanpatch`, and leaves it out when the AP does not stay up with it.
-- `rmc-radiusd lwac`: 802.11r, group keys, Ethernet ports and firmware upgrades with the controller away or back. See [offline-sign-in.md](https://github.com/ms264556/ruckus-legacy-ap-fixes/blob/main/docs/offline-sign-in.md).
-- `iptables` and `dnsmasq` for an AP that routes for its Site on ZoneDirector firmware without them.
-- The ARM modules are those of v0.1.16.
+- `rmc-radiusd lwac`: pauses, bedtimes, daily limits and network schedules go on for 14 days with the controller away, and a radio with an automatic channel keeps it when the AP restarts then. A network set up again in another's place no longer looks changed at the controller's return, which sent its clients away once. See [offline-sign-in.md](https://github.com/ms264556/ruckus-legacy-ap-fixes/blob/main/docs/offline-sign-in.md).
+- `rmc-traffic-mips`: keeps its block list on APs with 32 MB of flash too (ZF7372). See [dpi.md](https://github.com/ms264556/ruckus-legacy-ap-fixes/blob/main/docs/dpi.md).
+- `rmc-arp-relay-<arch>`: lets clients find an AP that routes for its Site on ZoneDirector 10.1.2 and 10.3.1 when client isolation is on.
+- The kernel modules are those of v0.1.20.

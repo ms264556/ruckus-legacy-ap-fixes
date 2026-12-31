@@ -175,6 +175,7 @@ void lwac_hash_cfg_resp(const uint8_t *elems, size_t len, enum lwac_profile p, u
         memcpy(tmp, elems, len);
     if ((t = sysinfo_time(tmp, len, p)) != NULL)
         memset(t, 0, 4); /* another at every join */
+    lwac_channel_forget(tmp, len, p);
     lwac_sha256(tmp, len, out_hash);
     free(tmp);
 }
@@ -590,6 +591,14 @@ static void extract_wb_keys(const uint8_t *payload, size_t len, struct lwac_wlan
     if (hi) { wb->igtk_id = iid; memcpy(wb->igtk, ig, 16); wb->have_igtk = 1; }
 }
 
+static void forget_vlan_keys(struct lwac_cache *c, uint8_t radio, uint16_t wlan_id)
+{
+    int i;
+    for (i = 0; i < LWAC_MAX_WLANS; i++)
+        if (c->vkeys[i].used && c->vkeys[i].radio == radio && c->vkeys[i].wlan_id == wlan_id)
+            memset(&c->vkeys[i], 0, sizeof(c->vkeys[i]));
+}
+
 int lwac_cache_upsert_wlan(struct lwac_cache *c, uint8_t radio, uint16_t wlan_id,
                            const uint8_t *payload, size_t len, int *out_changed, int *out_gtk_only)
 {
@@ -635,7 +644,10 @@ int lwac_cache_upsert_wlan(struct lwac_cache *c, uint8_t radio, uint16_t wlan_id
     c->wlans[slot].len = (uint16_t)len;
     memcpy(c->wlans[slot].data, payload, len);
     memcpy(c->wlans[slot].hash, hash, 32);
+    /* Not those of the network that was here before: it may have had management frame protection, or clients on VLANs of their own */
+    c->wlans[slot].have_gtk = c->wlans[slot].have_igtk = 0;
     extract_wb_keys(payload, len, &c->wlans[slot]);
+    forget_vlan_keys(c, radio, wlan_id);
     return 0;
 }
 
@@ -688,9 +700,7 @@ void lwac_sync_wlan_keys(struct lwac_app *app, uint8_t radio, uint16_t wlan_id,
 int lwac_cache_remove_wlan(struct lwac_cache *c, uint8_t radio, uint16_t wlan_id)
 {
     int i;
-    for (i = 0; i < LWAC_MAX_WLANS; i++)
-        if (c->vkeys[i].used && c->vkeys[i].radio == radio && c->vkeys[i].wlan_id == wlan_id)
-            memset(&c->vkeys[i], 0, sizeof(c->vkeys[i]));
+    forget_vlan_keys(c, radio, wlan_id);
     for (i = 0; i < LWAC_MAX_WLANS; i++) {
         if (c->wlans[i].used && c->wlans[i].radio == radio && c->wlans[i].wlan_id == wlan_id) {
             memset(&c->wlans[i], 0, sizeof(c->wlans[i]));
@@ -746,14 +756,75 @@ static char *trim(char *s)
     return s;
 }
 
+/* A pool that all networks share, with room for one more entry: the same or one twice as large, which pool_fit ends. NULL without memory */
+static void *pool_room(void *pool, int n, size_t size)
+{
+    void *more;
+    if (n != 0 && (n < 16 || (n & (n - 1)) != 0))
+        return pool;
+    if (!(more = calloc(n ? 2 * (size_t)n : 16, size)) || !n)
+        return more;
+    memcpy(more, pool, (size_t)n * size);
+    memset(pool, 0, (size_t)n * size);
+    free(pool);
+    return more;
+}
+
+/* Ends the growth: the memory not needed goes back */
+static void *pool_fit(void *pool, int n, size_t size)
+{
+    void *less;
+    if (!pool || !(less = malloc((size_t)n * size)))
+        return pool;
+    memcpy(less, pool, (size_t)n * size);
+    memset(pool, 0, (size_t)n * size);
+    free(pool);
+    return less;
+}
+
+void lwac_auth_free(struct lwac_auth_db *db)
+{
+    if (db->dpsk)
+        memset(db->dpsk, 0, (size_t)db->dpsk_total * sizeof(*db->dpsk));
+    if (db->vgtk)
+        memset(db->vgtk, 0, (size_t)db->vgtk_total * sizeof(*db->vgtk));
+    free(db->dpsk);
+    free(db->vgtk);
+    free(db->spans);
+    free(db->refused_at);
+    memset(db, 0, sizeof(*db));
+}
+
+/* <id> <from>-<until> ... */
+static void parse_times(struct lwac_auth_db *db, char *v)
+{
+    char *p;
+    unsigned long id = strtoul(v, &p, 10);
+    while (id > 0 && id <= 0xffff && *p == ' ') {
+        unsigned long from = strtoul(p + 1, &p, 10), until;
+        struct lwac_span *s;
+        void *room;
+        if (*p != '-')
+            break;
+        until = strtoul(p + 1, &p, 10);
+        if (until <= from || !(room = pool_room(db->spans, db->span_count, sizeof(*s))))
+            break;
+        db->spans = room;
+        s = &db->spans[db->span_count++];
+        s->id = (uint16_t)id;
+        s->from = (uint32_t)from;
+        s->until = (uint32_t)until;
+    }
+}
+
 int lwac_auth_load(struct lwac_auth_db *db, const char *path)
 {
     FILE *fp;
     char line[1024];
     struct lwac_wlan_auth *cur = NULL;
-    int idx = -1;
+    int idx = -1, d = 0, g = 0;
 
-    memset(db, 0, sizeof(*db));
+    lwac_auth_free(db);
     if (!path || !*path)
         return -1;
     fp = fopen(path, "r");
@@ -790,6 +861,24 @@ int lwac_auth_load(struct lwac_auth_db *db, const char *path)
             } else if (strcmp(k, "blocked") == 0) {
                 if (db->mac_count < LWAC_MAX_MACS && parse_mac_str(v, db->macs[db->mac_count]) == 0)
                     db->blocked_count = ++db->mac_count;
+                if (!db->made)
+                    db->always_count = db->blocked_count;
+            } else if (strcmp(k, "made") == 0) {
+                db->made = (uint32_t)strtoul(v, NULL, 10);
+            } else if (strcmp(k, "times") == 0) {
+                parse_times(db, v);
+            } else if (strcmp(k, "refused_at") == 0) {
+                /* Format: <mac>:<id> */
+                uint8_t mac[6];
+                struct lwac_refused_at *r;
+                void *room;
+                if (strlen(v) > 18 && v[17] == ':' && parse_mac_str(v, mac) == 0 &&
+                    (room = pool_room(db->refused_at, db->refused_at_count, sizeof(*r)))) {
+                    db->refused_at = room;
+                    r = &db->refused_at[db->refused_at_count++];
+                    memcpy(r->mac, mac, 6);
+                    r->id = (uint16_t)atoi(v + 18);
+                }
             } else if (strcmp(k, "radius") == 0) {
                 /* Format: <address>:<port>:<secret> */
                 char ip[16];
@@ -809,6 +898,8 @@ int lwac_auth_load(struct lwac_auth_db *db, const char *path)
             cur->has_mdid = parse_hex(v, cur->mdid, 2, &n) == 0 && n == 2;
         }
         else if (strcmp(k, "guest") == 0) cur->guest = atoi(v) != 0;
+        else if (strcmp(k, "off_at") == 0) cur->off_at = (uint16_t)atoi(v);
+        else if (strcmp(k, "rest") == 0) cur->rest = atoi(v) != 0;
         else if (strcmp(k, "akms") == 0) cur->akms = (uint16_t)atoi(v);
         else if (strcmp(k, "approved_only") == 0) {
             cur->approved_only = atoi(v) != 0;
@@ -826,9 +917,12 @@ int lwac_auth_load(struct lwac_auth_db *db, const char *path)
             unsigned int vl, id;
             char hx[33];
             size_t n = 0;
-            if (cur->vgtk_count < LWAC_MAX_DPSK + 1 && sscanf(v, "%u:%u:%32[0-9a-f]", &vl, &id, hx) == 3) {
-                struct lwac_vlan_gtk *vg = &cur->vgtk[cur->vgtk_count];
-                if (parse_hex(hx, vg->gtk, 16, &n) == 0 && n == 16) {
+            uint8_t gtk[16];
+            if (sscanf(v, "%u:%u:%32[0-9a-f]", &vl, &id, hx) == 3 && parse_hex(hx, gtk, 16, &n) == 0 && n == 16) {
+                void *room = pool_room(db->vgtk, db->vgtk_total, sizeof(*db->vgtk));
+                if (room) {
+                    struct lwac_vlan_gtk *vg = &(db->vgtk = room)[db->vgtk_total++];
+                    memcpy(vg->gtk, gtk, 16);
                     vg->vlan = (uint16_t)vl;
                     vg->gtk_id = (uint8_t)id;
                     cur->vgtk_count++;
@@ -886,12 +980,14 @@ int lwac_auth_load(struct lwac_auth_db *db, const char *path)
             size_t n = 0;
             if (parse_hex(v, cur->rsn, sizeof(cur->rsn), &n) == 0)
                 cur->rsn_len = (uint8_t)n;
-        } else if (strcmp(k, "dpsk") == 0 && cur->dpsk_count < LWAC_MAX_DPSK) {
+        } else if (strcmp(k, "dpsk") == 0) {
             /* Format: <mac|*>:<vlan>:<pmk_hex>[:<up kbps>:<down kbps>] */
             char *c1 = strchr(v, ':'), *c2, *c3;
             if (c1) {
-                struct lwac_dpsk_entry *de = &cur->dpsk[cur->dpsk_count];
+                struct lwac_dpsk_entry one, *de = &one;
+                void *room;
                 size_t n = 0;
+                memset(&one, 0, sizeof(one));
                 *c1++ = '\0';
                 c2 = strchr(c1, ':');
                 if (c2) {
@@ -905,13 +1001,27 @@ int lwac_auth_load(struct lwac_auth_db *db, const char *path)
                         *c3++ = '\0';
                         sscanf(c3, "%u:%u", &de->up_kbps, &de->down_kbps);
                     }
-                    if (parse_hex(c2, de->pmk, 32, &n) == 0 && n == 32)
+                    if (parse_hex(c2, de->pmk, 32, &n) == 0 && n == 32 && (room = pool_room(db->dpsk, db->dpsk_total, sizeof(one)))) {
+                        db->dpsk = room;
+                        db->dpsk[db->dpsk_total++] = one;
                         cur->dpsk_count++;
+                    }
                 }
             }
         }
     }
     fclose(fp);
+    memset(line, 0, sizeof(line));
+    db->dpsk = pool_fit(db->dpsk, db->dpsk_total, sizeof(*db->dpsk));
+    db->vgtk = pool_fit(db->vgtk, db->vgtk_total, sizeof(*db->vgtk));
+    db->spans = pool_fit(db->spans, db->span_count, sizeof(*db->spans));
+    db->refused_at = pool_fit(db->refused_at, db->refused_at_count, sizeof(*db->refused_at));
+    for (idx = 0; idx < LWAC_MAX_WLANS; idx++) {
+        db->wlans[idx].dpsk = db->dpsk + d;
+        db->wlans[idx].vgtk = db->vgtk + g;
+        d += db->wlans[idx].dpsk_count;
+        g += db->wlans[idx].vgtk_count;
+    }
     /* Precompute PMK if passphrase given and PMK absent */
     for (idx = 0; idx < LWAC_MAX_WLANS; idx++) {
         struct lwac_wlan_auth *w = &db->wlans[idx];
@@ -971,8 +1081,33 @@ int lwac_auth_load(struct lwac_auth_db *db, const char *path)
 int lwac_auth_blocked(const struct lwac_auth_db *db, const uint8_t mac[6])
 {
     int i;
-    for (i = 0; i < db->blocked_count; i++)
+    for (i = 0; i < db->always_count; i++)
         if (memcmp(db->macs[i], mac, 6) == 0)
+            return 1;
+    if (lwac_times_known(db))
+        for (i = 0; i < db->refused_at_count; i++)
+            if (memcmp(db->refused_at[i].mac, mac, 6) == 0)
+                return lwac_times_in(db, db->refused_at[i].id);
+    /* Without hours: a pause of just before the controller was lost. Not for good */
+    if (lwac_times_known(db) && db->now - db->made >= LWAC_TIMES_DAYS * 86400u)
+        return 0;
+    for (i = db->always_count; i < db->blocked_count; i++)
+        if (memcmp(db->macs[i], mac, 6) == 0)
+            return 1;
+    return 0;
+}
+
+/* Not before the clock is set. Past the days the controller wrote the hours of, those of a week are over: a device is let on, a network is on */
+int lwac_times_known(const struct lwac_auth_db *db)
+{
+    return db->made && db->now >= db->made;
+}
+
+int lwac_times_in(const struct lwac_auth_db *db, uint16_t id)
+{
+    int i;
+    for (i = 0; i < db->span_count; i++)
+        if (db->spans[i].id == id && db->now >= db->spans[i].from && db->now < db->spans[i].until)
             return 1;
     return 0;
 }

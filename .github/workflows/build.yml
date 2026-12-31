@@ -109,6 +109,13 @@ jobs:
       - name: Test iptables and dnsmasq
         run: sudo sh ./tests/gateway/run.sh
 
+      - name: Build static rmc-arp-relay
+        run: |
+          for arch in mips ppc; do ARCH=$arch ./scripts/build-arp-relay.sh; done
+
+      - name: Test rmc-arp-relay
+        run: sudo sh ./tests/gateway/relay.sh
+
       - name: Build static rmc-radiusd
         env:
           KEEP_WORK: 1          # the next step links with its objects
@@ -177,7 +184,9 @@ jobs:
           \`iptables-<arch>\` and \`dnsmasq-<arch>\` let an AP route whose firmware has
           neither (GPL, musl, built here; \`iptables-src.tar.xz\` and
           \`dnsmasq-src.tar.xz\` are their source, \`COPYING.iptables\` and
-          \`COPYING.dnsmasq\` their licences).
+          \`COPYING.dnsmasq\` their licences). \`rmc-arp-relay-<arch>\` lets the clients
+          of an AP that routes on ZoneDirector 10.1.2 and 10.3.1 find it when client
+          isolation is on (src/arp-relay, musl, built here).
           \`rmc_dpi-mips.ko\` and \`rmc-traffic-mips\` block content, count usage by
           application and put calls and games first on ZoneDirector 9.12.3, whose
           firmware has no engine for that (src/dpi, musl, built here). Each

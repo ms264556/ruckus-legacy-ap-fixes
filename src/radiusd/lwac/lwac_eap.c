@@ -273,6 +273,8 @@ void lwac_eap_from_server(struct lwac_app *app, const uint8_t *buf, size_t len)
             lwac_send_eapol(app, s->radio, s->wlan_id, s->mac, s->bssid, e->pkt, e->pkt_len);
         lwac_eap_free(s);
         lwac_log(2, "offline 802.1X %s wlan=%u", ok ? "accepted" : "refused", s->wlan_id);
+        if (code == RADIUS_CODE_ACCESS_REJECT)
+            lwac_store_refusal(app, w, s->mac, LWAC_REFUSED_PASSWORD, lwac_mono_ms());
         if (ok)
             lwac_sta_start_4way(app, w, s);
         else

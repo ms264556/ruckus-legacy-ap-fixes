@@ -49,9 +49,9 @@ restarts without its controller blocks too.
 
 - **Where:** the erase blocks behind the image in each of the two firmware slots, which belong to no file system and no checksum. In the running slot
   the first 512 kB are left to `rmc-radiusd`, whether it is there yet or not; `scripts/build-radiusd.sh` fails when the MIPS one is longer. A ZF7962 with
-  9.12.3 and 2.6 has three blocks of 256 kB for the list.
-- **Not:** behind a signed image, one that does not reach into its root file system, or one that other bytes follow; in partitions that do not lie end to end;
-  in a flash of another size than 16 MB (the ZF7372's is not tried).
+  9.12.3 and 2.6 has three blocks of 256 kB for the list, a ZF7372 with 9.12.3 and 10.1.2 has 4.4 MB behind the running image.
+- **Not:** behind a signed image, one that does not reach into its root file system, or one that other bytes follow in its last block (in a format with signatures also in the next); in partitions that do not lie end to end;
+  in a flash of another size than 16 or 32 MB.
 - **Upgrades:** the controller stops the program, and a write with it, before it changes the other slot. Before each block the program also looks at
   the images again, and for `fw`, `flashcp`, `flash_erase` or any process that has the flash open for writing.
 - **What:** the entries of the filter with as many of their low bits as the room allows, 20 to 32. A name's three entries still XOR to its fingerprint, a shorter one.
