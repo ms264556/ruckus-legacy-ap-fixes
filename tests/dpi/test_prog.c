@@ -208,6 +208,10 @@ int main(void)
     CHECK(!load_config() && nnets == 1); find_networks(1);
     { struct dpi_cmd d[DPI_WLANS + 1]; CHECK(pread(proc_fd, d, sizeof d, 0) == DPI_WLANS * (ssize_t)sizeof *d && d[32].op == DPI_NET && d[32].id == 32 && !d[32].arg); }
 
+    /* a network's guard has a line of its own, for one that is named before and one that is not */
+    c = fopen("dpi-test.conf", "w"); fputs("8c:0c:90:38:38:c8 0 count\nguard 8c:0c:90:38:38:c8\nguard 8c:0c:90:38:38:cc\nguard x\n", c); fclose(c);
+    CHECK(!load_config() && nnets == 2 && nets[0].flags == (DPI_COUNT | DPI_GUARD) && nets[1].flags == DPI_GUARD && nets[1].bssid[5] == 0xcc && !nets[1].policy[0]);
+
     /* a flash that does not take the list: three tries, then one a day; one that is busy or full: one an hour */
     writer_ended(1 << 8); CHECK(!write_after); writer_ended(9); CHECK(!write_after);
     writer_ended(1 << 8); CHECK(write_after - now_s() > 86390); writer_ended(1 << 8); CHECK(write_after - now_s() > 86390);

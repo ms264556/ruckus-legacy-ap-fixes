@@ -7,7 +7,8 @@
  * front of it. For the networks the program rmc-dpi names it
  *   holds a DNS question, TLS ClientHello or HTTP request until the program has said whether it may go on,
  *   tells the program those and the DNS answers,
- *   counts bytes by client and server, and marks the packets of the flows the program gives a class.
+ *   counts bytes by client and server, and marks the packets of the flows the program gives a class,
+ *   drops what only a router or a DHCP server sends, when it comes from a client.
  * All decisions are the program's. Without one that listens nothing is held: a frame waits DPI_HOLD_MS at most, and after
  * DPI_DEAF frames without an answer none does until the program reads or writes again. After DPI_GONE without a word from the
  * program, which reads the flows every 2 s, every frame goes on untouched.
@@ -438,6 +439,40 @@ static int names_host(const struct packet *p)
             (b[0] == 'H' && b[1] == 'E' && b[2] == 'A' && b[3] == 'D'));
 }
 
+/* A router advertisement, or a DHCP or DHCPv6 answer. */
+static int serves(void *skb)
+{
+    u8 *d = AT(skb, SKB_DATA, u8 *), *t = (u8 *)skb + SKB_PROTOCOL;
+    u32 len = AT(skb, SKB_LEN, u32), paged = AT(skb, SKB_DATA_LEN, u32), at, i;
+    u8 next;
+
+    if (paged > len)
+        return 0;
+    len -= paged;
+    if (t[0] == 0x81 && !t[1]) {
+        if (len < 4)
+            return 0;
+        t = d + 2;
+        d += 4;
+        len -= 4;
+    }
+    if (t[0] == 0x08 && !t[1]) {
+        at = (d[0] & 15) * 4;
+        return len >= 20 && at >= 20 && len >= at + 4 && d[9] == 17 && !(d[6] & 0x1f) && !d[7] && port_is(d + at + 2, 68);
+    }
+    if (t[0] != 0x86 || t[1] != 0xdd || len < 44)
+        return 0;
+    next = d[6];
+    at = 40;
+    for (i = 0; i < 4 && (next == 0 || next == 43 || next == 60) && len >= at + 8; i++) {   /* extension headers */
+        next = d[at];
+        at += 8 + d[at + 1] * 8;
+    }
+    if (len < at + 4)
+        return 0;
+    return (next == 58 && d[at] == 134) || (next == 17 && port_is(d + at + 2, 546));
+}
+
 /* ---- flows ---- */
 
 static struct flow *flow_of(const struct dpi_key *k, int make)
@@ -542,7 +577,11 @@ static void *frame(void *port, void *skb)
     mac = AT(skb, SKB_MAC, const u8 *);
     wlan = wlan_of(dev);
     net = wlan < 0 ? 0 : nets[wlan];
-    if (net) {
+    if ((net & DPI_GUARD) && serves(skb)) {
+        kfree_skb(skb);
+        return 0;
+    }
+    if (net & ~DPI_GUARD) {
         if ((mac[6] & 1) || !read_packet(skb, &p))
             goto on;
         name_ends(&p, mac, 1);
@@ -566,7 +605,7 @@ static void *frame(void *port, void *skb)
     /* To a client: only a flow it began is known. */
     mac = AT(skb, SKB_MAC, const u8 *);
     if ((any & (DPI_COUNT | DPI_PRIO)) && !(mac[0] & 1)) {
-        if (!net && !read_packet(skb, &p))
+        if (!(net & ~DPI_GUARD) && !read_packet(skb, &p))
             goto on;
         name_ends(&p, mac, 0);
         count(skb, &p, 0, 0);

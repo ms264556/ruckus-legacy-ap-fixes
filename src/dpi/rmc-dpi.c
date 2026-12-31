@@ -6,7 +6,8 @@
  *
  * Usage: rmc-dpi [-f] [-v] -c <config> [-s <socket of rmc-urlfilter>] [-r <report file>] [-x <program>] [-i <seconds>] [-k <file>]
  *   -c  the policies of avpd's web_filter_config.txt ("[policy]" blocks, ZdUrlPolicy.File in the controller), then a line for
- *       each network: "<bssid> <policy id, 0 for none> [count] [prio|prio-video]". Read again on SIGHUP.
+ *       each network: "<bssid> <policy id, 0 for none> [count] [prio|prio-video]", and
+ *       "guard <bssid>" for each whose clients may not act as a router or DHCP server. Read again on SIGHUP.
  *   -r  the usage report, written every -i seconds (300) in the form statd uploads (ApStatsDecoder.DecodeAvcReport)
  *   -x  run with the report's path once it is written; removes the file
  *   -k  keep the last list in the flash and its description in this file (rmc-keep.h), for when rmc-urlfilter does not run or has no list
@@ -136,6 +137,15 @@ static int load_config(void)
         if (line[0] == '[') { in_policy = 0; continue; }
         if (in_policy) { parse_policy(line); continue; }
         struct net n = { .call_tos = TOS_VOICE };
+        if (!strncmp(line, "guard ", 6)) {                            /* a line of its own: earlier versions pass over it */
+            int at = 0;
+            if (parse_mac(line + 6, n.bssid)) continue;
+            while (at < nnets && memcmp(nets[at].bssid, n.bssid, 6)) at++;
+            if (at == MAX_NETS) continue;
+            if (at == nnets) nets[nnets++] = n;
+            nets[at].flags |= DPI_GUARD;
+            continue;
+        }
         if (parse_mac(line, n.bssid) || nnets == MAX_NETS) continue;
         strtok(line, " \r\n");
         for (char *t = strtok(NULL, " \r\n"); t; t = strtok(NULL, " \r\n")) {
