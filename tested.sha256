@@ -9,9 +9,9 @@ deb4103d8fc0655c4479e3a07000065a38f0d13424c2744a01be03fd5cc35e90  wlanpatch-mips
 52cae0044c831389d07fe42fed35bc4c5b834b9c3fecaca5d9a5783b860a75b7  rmc_rxrate-mips.ko  ZF7372 10.1.2, both radios, 2026-12-31
 1d21bbac9d72e7971e8af4a9cbd410a65509ddbc4e366bd845cc557486303317  rmc_dpi-mips.ko  ZF7962 9.12.3, blocking and counting, 2026-12-31
 68267d844491622e321b8ca6a04b7bc8f4d48ce5deb5bb7c7a8124a5ac4c0c9e  rmc-traffic-mips  ZF7372 9.12.3, blocking by the list in its flash after a restart, 2026-12-31
-9c70fda96015adce8f303a413e32b61a10c7b204ea8160cb6e61fd512bb6bdf9  rmc-radiusd-mips  ZF7962 9.12.3, a VLAN network that comes on by the clock without the controller, sign-in on it, and the return with a client, 2026-12-31
+acecddfaa447f77976faf53037cc68b23946fea50f20e70dc1d7bae1774cc980  rmc-radiusd-mips  ZF7372 10.1.2, a sign-in without the controller and its return with the client on, 2026-12-31
 e92f8d0887c18907a92d4b83a6072bac2076c7804a217b3c8c6d65a294e54f11  rmc-urlfilter-mips  ZF7372 10.1.2, started by hand, 2026-12-28
-c5f7e642f10967afbd7ed5dc191b956c107dcae7a677c0f0bb936872e9592dd1  rmc-radiusd-arm  H510 10.5.1, a restart without the controller, sign-in, networks on and off by the clock, and the return with a client, 2026-12-31
+81360139efaa805a001b18ce4438e5f1cf088e0f4761d1807c8908f88c71ba75  rmc-radiusd-arm  H510 10.5.1, changes made while the controller was away and right before, and a client that stayed on at its return, 2026-12-31
 f4d6b79f4dfc534067547104c36c7300a024eaddc37830a56d7f53eb00271d38  wlanpatch-arm.ko  R510 5.2.2, 2026-12-28
 4f9873a5ac1e26db727bd6ddca779168f061fb42540cc4eb760ba8213f27b24b  wlanpatch-ppc.ko  R700 10.3.1, WPA3 with 802.11r between its radios, 2026-12-31
 ada4c842b02778d66b4ba81d940727e42f1652b348fd65cad095e06cc5bc1c29  rmc_rxrate-ppc.ko  R700 10.3.1, both radios, 2026-12-31

@@ -92,6 +92,9 @@ int lwac_nb_is_from(struct lwac_nb *nb, const struct sockaddr_in *want, const st
     return 0;
 }
 
+/* For the controller to take the AP over and send what changed; to an AP on a mesh uplink it repeats a message for long */
+#define OWED_WAIT_MS 120000
+
 static void ask_plan(struct lwac_app *app)
 {
     static const uint8_t plan[3] = { LWAC_EL_PLAN, 0, 0 };
@@ -233,6 +236,7 @@ static void handle_nb_wlan_req(struct lwac_app *app, uint8_t seq, const uint8_t 
         if (kind == 1) { /* Delete WLAN */
             lwac_cache_remove_wlan(&app->cache, radio, wid);
             lwac_sb_forget_applied_wlan(&app->sb, radio, wid);
+            lwac_sta_network_gone(app, radio, wid);
             lwac_cache_save(&app->cache, app->cache_path);
             lwac_sb_send_encrypted(app, LWAPP_MSG_WLAN_REQ, seq, full, full_len);
             return;
@@ -452,11 +456,16 @@ void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
         if (msg_type == LWAPP_MSG_CFG_RESP) {
             enum lwac_profile prof = lwac_profile_from_ver(app->sb.ap_ver);
             uint8_t h[32];
-            int changed;
+            int changed, live;
+            uint8_t which = 0;
             lwac_patch_sysinfo_keep_ac(full, full_len, prof);
             memcpy(app->cache.ap_mac, app->sb.ap_mac, 6);
             memcpy(app->cache.ap_ver, app->sb.ap_ver, 8);
             app->cache.profile = prof;
+            live = app->sb.applied_cfg_valid && memcmp(app->sb.applied_cfg_hash, app->cache.cfg_resp_hash, 32) == 0 &&
+                   app->sb.chg_st_req_len && !app->sb.radios_off &&
+                   lwac_cfg_only_live(app->cache.cfg_resp, app->cache.cfg_resp_len, full, full_len, prof, &which);
+            app->sb.owed = 0;
             changed = lwac_cache_set_cfg_resp(&app->cache, full, full_len);
             /* Its plan follows. Until then the networks are those it named last, and no file is for this configuration */
             if (changed == 1)
@@ -485,9 +494,20 @@ void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
                 app->sb.out_seq = 0;
             } else if (app->sb.state == LWAC_ST_RUN &&
                        (!app->sb.applied_cfg_valid || memcmp(app->sb.applied_cfg_hash, h, 32) != 0)) {
-                /* In RUN apmgr sends no Change State for it, and without that the controller sends no networks */
-                lwac_log(1, "the configuration changed meanwhile: the AP is to join again for it");
-                lwac_sb_leave(app);
+                /* In RUN apmgr sends no Change State for it, and without that the controller sends no networks: the stored one follows */
+                if (live) {
+                    /* The controller sends them itself, once it has taken the AP over; an older one does not */
+                    lwac_log(2, "only settings a running AP takes changed meanwhile");
+                    app->sb.owed = which;
+                    app->sb.owed_sent = 0;
+                    app->sb.owed_by_ms = lwac_mono_ms() + OWED_WAIT_MS;
+                    memcpy(app->sb.owed_hash, h, 32);
+                    app->store.hand_over = 1;
+                    lwac_store_change_state(app);
+                } else {
+                    lwac_log(1, "the configuration changed meanwhile: the AP is to join again for it");
+                    lwac_sb_leave(app);
+                }
             } else {
                 lwac_log(2, "upstream cfg unchanged; zero-drop reconnect");
                 app->store.hand_over = 1;
@@ -500,8 +520,10 @@ void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
             lwac_patch_sysinfo_keep_ac(full, full_len, prof);
             if (lwac_cache_note_vlan_keys(&app->cache, msg_type, full, full_len))
                 lwac_cache_save(&app->cache, app->cache_path);
-            if (app->sb.state == LWAC_ST_RUN)
+            if (app->sb.state == LWAC_ST_RUN) {
+                lwac_sb_note_update(app, seq, full, full_len);
                 lwac_sb_send_encrypted(app, msg_type, seq, full, full_len);
+            }
             keep_off_update(&app->sb, full, full_len);
         } else if (msg_type == LWAPP_MSG_ECHO_RSP) {
             /* Only the answer to the last one is sure to be later than the reports before it */
@@ -516,6 +538,8 @@ void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
             /* The AP has them already: no reason to join again when the controller is back */
             if (noted > 0 && app->sb.applied_cfg_valid && memcmp(app->sb.applied_cfg_hash, was, 32) == 0)
                 memcpy(app->sb.applied_cfg_hash, app->cache.cfg_resp_hash, 32);
+            if (app->sb.owed && memcmp(app->sb.owed_hash, was, 32) == 0)
+                memcpy(app->sb.owed_hash, app->cache.cfg_resp_hash, 32);
             if (lwac_cache_note_plan(&app->cache, full, full_len) || noted > 0 || app->unsaved)
                 app->unsaved = lwac_cache_save(&app->cache, app->cache_path) != 0;
             rc[6] = noted < 0 || app->unsaved;
@@ -553,6 +577,7 @@ void lwac_nb_tick(struct lwac_app *app, int64_t now_ms)
 {
     struct lwac_nb *nb = &app->nb;
 
+    lwac_sb_leave_if_owed(app, now_ms);
     /* Offline boot grace timer: if southbound waits for 0x0b and upstream hasn't answered, replay cache */
     if (app->pending_cfg_resp && !nb->online &&
         (now_ms - app->sb_cfg_req_at_ms) >= app->offline_grace_ms) {

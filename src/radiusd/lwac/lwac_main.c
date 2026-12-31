@@ -274,6 +274,7 @@ int rmc_lwac_main(int argc, char *argv[])
             lwac_store_tick(&app, now);
             lwac_times_tick(&app, now, (uint32_t)time(NULL));
             lwac_channel_tick(&app, now);
+            lwac_radar_tick(&app, now);
             lwac_sta_tick(&app, now);
             lwac_group_tick(&app, now);
         }

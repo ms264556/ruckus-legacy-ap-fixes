@@ -180,6 +180,50 @@ void lwac_hash_cfg_resp(const uint8_t *elems, size_t len, enum lwac_profile p, u
     free(tmp);
 }
 
+/* Of the settings in full, those in which two configurations may differ */
+static uint8_t *comparable(const uint8_t *p, size_t len, enum lwac_profile prof)
+{
+    uint8_t *c = malloc(len ? len : 1), *t;
+    if (!c)
+        return NULL;
+    memcpy(c, p, len);
+    if ((t = sysinfo_time(c, len, prof)) != NULL)
+        memset(t, 0, 4);
+    return c;
+}
+
+/* One bit per element of the settings a running AP takes; 0 for any other */
+uint8_t lwac_live_bit(uint8_t element)
+{
+    return element == 5 ? 1 : element == 8 ? 2 : element == 12 ? 4 : 0;
+}
+
+/*
+ * Whether a running AP takes all that is another in a Configure Update: its name (5) and its radios (8, 12). The controller sends
+ * just these to a running AP too; the rest comes with a join. which: the elements that are another.
+ */
+int lwac_cfg_only_live(const uint8_t *was, size_t was_len, const uint8_t *is, size_t is_len, enum lwac_profile p, uint8_t *which)
+{
+    uint8_t *a = comparable(was, was_len, p), *b = comparable(is, is_len, p);
+    size_t i = 0, j = 0;
+    int same = a && b;
+    *which = 0;
+    while (same && i + 3 <= was_len && j + 3 <= is_len) {
+        size_t n = 3 + (size_t)lw_be16(a + i + 1), m = 3 + (size_t)lw_be16(b + j + 1);
+        same = a[i] == b[j] && i + n <= was_len && j + m <= is_len;
+        if (same && (n != m || memcmp(a + i, b + j, n) != 0)) {
+            *which |= lwac_live_bit(a[i]);
+            same = lwac_live_bit(a[i]) != 0;
+        }
+        i += n;
+        j += m;
+    }
+    same = same && i == was_len && j == is_len;
+    free(a);
+    free(b);
+    return same;
+}
+
 /* ---- Cache binary persistence ---- */
 
 static void extract_wb_keys(const uint8_t *payload, size_t len, struct lwac_wlan_blob *wb);
@@ -871,6 +915,18 @@ int lwac_auth_load(struct lwac_auth_db *db, const char *path)
                 db->has_profile = 1;
             } else if (strcmp(k, "ac_mac") == 0) {
                 db->has_ac_mac = parse_mac_str(v, db->ac_mac) == 0;
+            } else if (strcmp(k, "radar") == 0) { /* element, offset, bytes */
+                struct lwac_radar_part *r = &db->radar[db->radar_count];
+                unsigned el, off;
+                size_t n = 0;
+                char *hex = strrchr(v, ' ');
+                if (db->radar_count < LWAC_RADAR_PARTS && hex && sscanf(v, "%u %u", &el, &off) == 2 && el < 256 && off < 65536 &&
+                    parse_hex(hex + 1, r->v, sizeof(r->v), &n) == 0 && n > 0) {
+                    r->element = (uint8_t)el;
+                    r->off = (uint16_t)off;
+                    r->len = (uint8_t)n;
+                    db->radar_count++;
+                }
             } else if (strcmp(k, "group_rekey") == 0) {
                 db->group_rekey_s = (uint32_t)strtoul(v, NULL, 10);
             } else if (strcmp(k, "blocked") == 0) {

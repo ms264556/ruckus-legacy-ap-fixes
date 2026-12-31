@@ -196,6 +196,16 @@ static enum lwac_plan_use cached_use(const struct lwac_app *app, uint8_t radio, 
     return LWAC_NOT_PLANNED;
 }
 
+/* The settings in messages the AP gets before its driver listens */
+static void without_radar(const struct lwac_app *app, uint8_t *out, size_t n)
+{
+    size_t at;
+    if (lwac_radar_holds(app))
+        for (at = 0; at < n; at += MSG_LEN(out + at))
+            if (out[at] == LWAPP_MSG_CFG_UPD_REQ)
+                lwac_radar_open(app, out + at + 3, lw_be16(out + at + 1));
+}
+
 /*
  * What is to be sent of the file: the networks the controller still plans. Those the file does not have as planned come from the
  * cache. When the controller stopped in the middle, only networks the AP does not have: a radio with networks on the air stays there,
@@ -278,6 +288,7 @@ static int begin(struct lwac_app *app, int rest)
     }
     free(f.buf);
     free(app->replay);
+    without_radar(app, out, n);
     for (at = 0; at < n; at += MSG_LEN(out + at))
         if (out[at] == LWAPP_MSG_CFG_UPD_REQ)
             lwac_channel_keep(app, out + at + 3, lw_be16(out + at + 1));
@@ -285,6 +296,35 @@ static int begin(struct lwac_app *app, int rest)
     app->replay_len = n;
     app->replay_at = 0;
     app->replay_quiet = 0;
+    next(app);
+    return 0;
+}
+
+/* The AP's settings alone, from the last message of the file that has them: with the radios on */
+int lwac_replay_settings(struct lwac_app *app)
+{
+    struct replay_file f;
+    size_t at, last = 0, n;
+    uint8_t *m;
+    if (load_planned(app, app->replay_path, &f) != 0)
+        return -1;
+    for (at = 0; at < f.len; at += MSG_LEN(f.buf + at))
+        if (f.buf[at] == LWAPP_MSG_CFG_UPD_REQ && network_of(f.buf + at, &(uint8_t){ 0 }, &(uint16_t){ 0 }) == 0)
+            last = at + 1;
+    if (!last || !(m = malloc(MSG_LEN(f.buf + last - 1)))) {
+        free(f.buf);
+        return -1;
+    }
+    n = MSG_LEN(f.buf + last - 1);
+    memcpy(m, f.buf + last - 1, n);
+    free(f.buf);
+    without_radar(app, m, n);
+    lwac_channel_keep(app, m + 3, n - 3);
+    free(app->replay);
+    app->replay = m;
+    app->replay_len = n;
+    app->replay_at = 0;
+    app->replay_quiet = 1;
     next(app);
     return 0;
 }
@@ -443,6 +483,7 @@ void lwac_replay_networks(struct lwac_app *app, const struct lwac_wlan_auth *con
         free(out);
         return;
     }
+    without_radar(app, out, n);
     app->replay = out;
     app->replay_len = n;
     app->replay_at = 0;

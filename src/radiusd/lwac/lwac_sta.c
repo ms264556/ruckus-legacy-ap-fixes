@@ -270,7 +270,7 @@ static int send_mgmt_frame(struct lwac_app *app, uint8_t radio, uint16_t wlan_id
                            uint8_t subtype, const uint8_t dst[6], const uint8_t bssid[6],
                            const uint8_t *body, size_t body_len)
 {
-    uint8_t dg[LWAC_DATA_HDR_LEN + 24 + 256];
+    uint8_t dg[LWAC_DATA_HDR_LEN + 24 + LWAC_MAX_ASSOC_ANSWER];
     size_t flen = 24 + body_len;
     if (flen > sizeof(dg) - LWAC_DATA_HDR_LEN)
         return -1;
@@ -642,8 +642,18 @@ static size_t pad_key_data(uint8_t *kd, size_t n)
     return n;
 }
 
-static size_t build_m3(struct lwac_sta_entry *s, const struct lwac_wlan_auth *w, const uint8_t kh[6], uint8_t out[LWAC_MAX_EAPOL])
+/* The RSN extension element of the beacon, which message 3 repeats: of a WPA3 network on 200.19 (ZdFtAuthenticator.BssRsnExtension) */
+size_t lwac_beacon_rsnx(const struct lwac_app *app, const struct lwac_wlan_auth *w, uint8_t *out)
 {
+    if (w->sec != LWAC_SEC_SAE || active_profile(app) != LWAC_PROF_UL20019)
+        return 0;
+    out[0] = 0xf4; out[1] = 1; out[2] = 0x20;
+    return 3;
+}
+
+static size_t build_m3(const struct lwac_app *app, struct lwac_sta_entry *s, const struct lwac_wlan_auth *w, uint8_t out[LWAC_MAX_EAPOL])
+{
+    const uint8_t *kh = app->sb.ac_mac;
     uint8_t kd[320], wrapped[328], mic[16];
     size_t kd_len = 0, wlen, len;
     uint16_t info = (uint16_t)(0x13c8 | eapol_ver(s->akm));
@@ -659,6 +669,7 @@ static size_t build_m3(struct lwac_sta_entry *s, const struct lwac_wlan_auth *w,
         memcpy(kd, w->rsn, w->rsn_len);
         kd_len += w->rsn_len;
     }
+    kd_len += lwac_beacon_rsnx(app, w, kd + kd_len);
     kd_len = put_group_kdes(kd, kd_len, gtk_id, gtk, s->pmf && w->has_igtk, w->igtk_id, w->igtk);
     if (is_ft(s->akm)) {
         /* The reassociation deadline (1000 time units) and the key lifetime (12 h) follow the FT element */
@@ -1132,14 +1143,14 @@ static void ft_move(struct lwac_app *app, const struct lwac_wlan_auth *w, struct
 
 /* The FT element of the Reassociation Response, with the group keys: the AP puts it in. 0 when that failed. */
 static size_t ft_response(struct lwac_app *app, const struct lwac_wlan_auth *w, const struct lwac_sta_entry *s, const struct lwac_ft_wait *k,
-                          const uint8_t *rsn, size_t rsn_len, uint8_t out[LWAC_MAX_FT])
+                          const uint8_t *rsn, size_t rsn_len, const uint8_t *rsnx, size_t rsnx_len, uint8_t out[LWAC_MAX_FT])
 {
     uint8_t mde[5] = { 54, 3, w->mdid[0], w->mdid[1], 0 }, mic[16], id;
     const uint8_t *gtk = gtk_of(w, s->vlan, &id);
     size_t n = LWAC_FTE_LEN;
     build_fte(app->sb.ac_mac, out);
     memset(out + n, 0, LWAC_MAX_FT - n);
-    out[3] = 3;
+    out[3] = rsnx_len ? 4 : 3;
     memcpy(out + 20, k->anonce, 32);
     memcpy(out + 52, k->snonce, 32);
     out[n] = 2; out[n + 1] = 35; out[n + 2] = id; out[n + 4] = 16;
@@ -1153,7 +1164,7 @@ static size_t ft_response(struct lwac_app *app, const struct lwac_wlan_auth *w, 
         n += 35;
     }
     out[1] = (uint8_t)(n - 2);
-    if (lwac_ft_mic(s->kck, s->mac, w->bssid, 6, rsn, rsn_len, mde, sizeof(mde), out, n, NULL, 0, mic) != 0)
+    if (lwac_ft_mic(s->kck, s->mac, w->bssid, 6, rsn, rsn_len, mde, sizeof(mde), out, n, rsnx, rsnx_len, mic) != 0)
         return 0;
     memcpy(out + 4, mic, 16);
     return n;
@@ -1195,21 +1206,26 @@ static uint16_t check_security(struct lwac_app *app, const struct lwac_wlan_auth
     return w->sec == LWAC_SEC_DOT1X || w->sec == LWAC_SEC_DPSK || w->has_pmk ? 0 : 1;
 }
 
-static void refuse_assoc(struct lwac_app *app, const struct lwac_wlan_auth *w, const uint8_t sta_mac[6], int reassoc,
-                         uint16_t cap, const uint8_t *rates, size_t rates_len, uint16_t status)
+/* The body of an Association Response up to the rates */
+static size_t assoc_answer(const struct lwac_wlan_auth *w, uint16_t cap, uint16_t status, uint16_t aid, const uint8_t *rates, size_t rates_len, uint8_t *body)
 {
-    uint8_t body[6 + LWAC_MAX_RATES];
     uint32_t mask = 0;
-    size_t p = 0, n = 6;
+    size_t p = 0;
     while (p + 2 <= rates_len && p + 2 + rates[p + 1] <= rates_len) {
         mask |= rate_mask(rates + p + 2, rates[p + 1], w->radio);
         p += 2 + (size_t)rates[p + 1];
     }
     lw_put_le16(body, cap);
     lw_put_le16(body + 2, status);
-    lw_put_le16(body + 4, 0xc000);
-    if (mask)
-        n += build_rates_elem(mask, body + 6);
+    lw_put_le16(body + 4, (uint16_t)(0xc000 | aid));
+    return 6 + (mask ? build_rates_elem(mask, body + 6) : 0);
+}
+
+static void refuse_assoc(struct lwac_app *app, const struct lwac_wlan_auth *w, const uint8_t sta_mac[6], int reassoc,
+                         uint16_t cap, const uint8_t *rates, size_t rates_len, uint16_t status)
+{
+    uint8_t body[6 + LWAC_MAX_RATES];
+    size_t n = assoc_answer(w, cap, status, 0, rates, rates_len, body);
     send_mgmt_frame(app, w->radio, w->wlan_id, reassoc ? 3 : 1, sta_mac, w->bssid, body, n);
     lwac_log(2, "offline association of ..%02x:%02x:%02x refused with status %u wlan=%u", sta_mac[3], sta_mac[4], sta_mac[5], status, w->wlan_id);
 }
@@ -1260,6 +1276,21 @@ int lwac_sta_send_away(struct lwac_app *app, const struct lwac_wlan_auth *w)
     return n;
 }
 
+/* The controller deletes the network: the AP has no client of it any more, and one that comes back does so anew */
+void lwac_sta_network_gone(struct lwac_app *app, uint8_t radio, uint16_t wlan_id)
+{
+    int i;
+    for (i = 0; i < LWAC_MAX_STAS; i++)
+        if (app->stas[i].state != LWAC_STA_FREE && app->stas[i].radio == radio && app->stas[i].wlan_id == wlan_id)
+            entry_clear(&app->stas[i]);
+    for (i = app->peer_top - 1; i >= 0; i--)
+        if (app->peers[i].used && app->peers[i].radio == radio && app->peers[i].wlan_id == wlan_id) {
+            uint8_t mac[6];
+            memcpy(mac, app->peers[i].mac, 6);
+            peer_remove(app, mac);
+        }
+}
+
 /* The client has its keys, and the AP has them too */
 static void sta_joined(struct lwac_app *app, struct lwac_sta_entry *s)
 {
@@ -1302,6 +1333,37 @@ void lwac_sta_start_4way(struct lwac_app *app, struct lwac_wlan_auth *w, struct 
     lwac_send_eapol(app, w->radio, w->wlan_id, s->mac, w->bssid, s->last_m1, s->last_m1_len);
 }
 
+/* The AP has the client: the rest of its sign-in */
+static void associated(struct lwac_app *app, struct lwac_wlan_auth *w, struct lwac_sta_entry *s)
+{
+    uint8_t mob[768];
+    size_t mob_len = 0;
+    if (w->sec == LWAC_SEC_DOT1X)
+        lwac_eap_start(app, s);
+    else if (w->sec != LWAC_SEC_OPEN)
+        lwac_sta_start_4way(app, w, s);
+    else {
+        /* Add Mobile does not set the AP's restriction of a guest */
+        if (w->guest) {
+            if (lwac_build_restriction(active_profile(app), w, s->mac, mob, sizeof(mob), &mob_len) != 0) {
+                lwac_sta_drop(app, w, s, 8);
+                return;
+            }
+            lwac_sb_send_mob_req(app, mob, mob_len);
+        }
+        sta_joined(app, s);
+        lwac_log(2, "offline OPEN client joined wlan=%u aid=%u", w->wlan_id, s->aid);
+    }
+}
+
+/* 200.19 sends no Association Response after the Add Mobile (ZdWireProfile.AnswersAssociations) */
+static void answer_assoc(struct lwac_app *app, const struct lwac_wlan_auth *w, struct lwac_sta_entry *s)
+{
+    if (s->answer_len)
+        send_mgmt_frame(app, w->radio, w->wlan_id, s->reassoc ? 3 : 1, s->mac, w->bssid, s->answer, s->answer_len);
+    s->answer_len = 0;
+}
+
 static void handle_assoc(struct lwac_app *app, struct lwac_wlan_auth *w,
                          const uint8_t sta_mac[6], const uint8_t *body, size_t body_len, int reassoc)
 {
@@ -1309,14 +1371,16 @@ static void handle_assoc(struct lwac_app *app, struct lwac_wlan_auth *w,
     uint16_t cap, listen_iv;
     uint8_t rates[LWAC_MAX_RATES], ht[LWAC_MAX_HT_CAP], rsn[LWAC_MAX_RSN + 18], ft[LWAC_MAX_FT];
     size_t rates_len = 0, ht_len = 0, rsn_len = 0, ft_len = 0;
-    uint8_t wmm = 0, qos = 0, pmf = 0, has_mde = 0;
+    uint8_t wmm = 0, qos = 0, pmf = 0, has_mde = 0, has_rsnx = 0;
+    uint8_t mde[5] = { 54, 3, w->mdid[0], w->mdid[1], 0 }, rsnx[3];
+    size_t rsnx_len = 0;
     struct lwac_sta_entry *s;
     uint8_t mob[768];
     size_t mob_len = 0;
     enum lwac_akm akm = LWAC_AKM_OPEN;
     uint16_t status;
     struct lwac_ft_wait ftw;
-    int moves = 0;
+    int moves = 0, answers = active_profile(app) == LWAC_PROF_UL20019;
 
     if (body_len < ie_off)
         return;
@@ -1335,6 +1399,8 @@ static void handle_assoc(struct lwac_app *app, struct lwac_wlan_auth *w,
         } else if (id == 48 && 2 + el <= LWAC_MAX_RSN) {
             memcpy(rsn, body + p, 2 + el);
             rsn_len = 2 + el;
+        } else if (id == 244 && el) {
+            has_rsnx = 1;
         } else if (id == 54 && el == 3) {
             has_mde = memcmp(body + p + 2, w->mdid, 2) == 0;
         } else if (id == 221 && el >= 7 && body[p + 2] == 0x00 && body[p + 3] == 0x50 &&
@@ -1345,6 +1411,9 @@ static void handle_assoc(struct lwac_app *app, struct lwac_wlan_auth *w,
         p += 2 + el;
     }
 
+    s = sta_find(app, sta_mac);
+    if (s && s->state == LWAC_STA_ADD && memcmp(s->bssid, w->bssid, 6) == 0)
+        return; /* the same once more: the answer is on its way */
     if (reassoc && w->has_mdid && ft_claimed(body + ie_off, body_len - ie_off)) {
         s = sta_find(app, sta_mac);
         if (s && (s->state == LWAC_STA_FT_ADD || s->state == LWAC_STA_FT_KEY) && memcmp(s->bssid, w->bssid, 6) == 0)
@@ -1366,7 +1435,9 @@ static void handle_assoc(struct lwac_app *app, struct lwac_wlan_auth *w,
     if (moves) {
         ft_move(app, w, s, &ftw, pmf);
         rsn_len = rsn_with_pmkid(w->rsn, w->rsn_len, ftw.r1_name, rsn, sizeof(rsn));
-        ft_len = ft_response(app, w, s, &ftw, rsn, rsn_len, ft);
+        if (has_rsnx)
+            rsnx_len = lwac_beacon_rsnx(app, w, rsnx);
+        ft_len = ft_response(app, w, s, &ftw, rsn, rsn_len, rsnx, rsnx_len, ft);
         memset(&ftw, 0, sizeof(ftw));
         if (!rsn_len || !ft_len ||
             lwac_build_add_mobile(active_profile(app), w, sta_mac, s->aid, cap, listen_iv, wmm, qos, rates, rates_len, ht, ht_len,
@@ -1374,6 +1445,16 @@ static void handle_assoc(struct lwac_app *app, struct lwac_wlan_auth *w,
             entry_clear(s);
             refuse_assoc(app, w, sta_mac, reassoc, cap, rates, rates_len, 1);
             return;
+        }
+        if (answers) {
+            uint8_t *b = s->answer;
+            size_t n = assoc_answer(w, cap, 0, s->aid, rates, rates_len, b);
+            memcpy(b + n, rsn, rsn_len); n += rsn_len;
+            memcpy(b + n, mde, 5); n += 5;
+            memcpy(b + n, ft, ft_len); n += ft_len;
+            memcpy(b + n, rsnx, rsnx_len); n += rsnx_len;
+            s->answer_len = n;
+            s->reassoc = 1;
         }
         s->mob_seq = app->sb.out_seq;
         lwac_sb_send_mob_req(app, mob, mob_len);
@@ -1410,28 +1491,26 @@ static void handle_assoc(struct lwac_app *app, struct lwac_wlan_auth *w,
 
     if (lwac_build_add_mobile(active_profile(app), w, sta_mac, s->aid, cap, listen_iv,
                               wmm, qos, rates, rates_len, ht, ht_len, rsn, is_ft(akm) ? 0 : rsn_len, ft, ft_len,
-                              mob, sizeof(mob), &mob_len) == 0) {
-        lwac_sb_send_mob_req(app, mob, mob_len);
-    }
-
-    if (w->sec == LWAC_SEC_OPEN) {
-        /* Add Mobile does not set the AP's restriction of a guest */
-        if (w->guest) {
-            if (lwac_build_restriction(active_profile(app), w, sta_mac, mob, sizeof(mob), &mob_len) != 0) {
-                lwac_sta_drop(app, w, s, 8);
-                return;
-            }
-            lwac_sb_send_mob_req(app, mob, mob_len);
-        }
-        sta_joined(app, s);
-        lwac_log(2, "offline OPEN client joined wlan=%u aid=%u", w->wlan_id, s->aid);
+                              mob, sizeof(mob), &mob_len) != 0) {
+        entry_clear(s);
+        refuse_assoc(app, w, sta_mac, reassoc, cap, rates, rates_len, 1);
         return;
     }
-
-    if (w->sec == LWAC_SEC_DOT1X)
-        lwac_eap_start(app, s);
-    else
-        lwac_sta_start_4way(app, w, s);
+    s->mob_seq = app->sb.out_seq;
+    lwac_sb_send_mob_req(app, mob, mob_len);
+    if (!answers) {
+        associated(app, w, s);
+        return;
+    }
+    s->answer_len = assoc_answer(w, cap, 0, s->aid, rates, rates_len, s->answer);
+    if (is_ft(akm)) {
+        memcpy(s->answer + s->answer_len, mde, 5);
+        memcpy(s->answer + s->answer_len + 5, ft, ft_len);
+        s->answer_len += 5 + ft_len;
+    }
+    s->reassoc = (uint8_t)reassoc;
+    s->state = LWAC_STA_ADD;
+    s->next_retry_ms = lwac_mono_ms() + FT_ANSWER_MS;
 }
 
 static void sta_ptk(struct lwac_sta_entry *s, const struct lwac_wlan_auth *w, const uint8_t kh[6], const uint8_t pmk[32],
@@ -1636,14 +1715,20 @@ void lwac_sta_mob_answer(struct lwac_app *app, uint8_t seq, const uint8_t *paylo
     size_t mob_len = 0;
     int i;
     for (i = 0; i < LWAC_MAX_STAS && !s; i++)
-        if ((app->stas[i].state == LWAC_STA_FT_ADD || app->stas[i].state == LWAC_STA_FT_KEY) && app->stas[i].mob_seq == seq)
+        if ((app->stas[i].state == LWAC_STA_ADD || app->stas[i].state == LWAC_STA_FT_ADD || app->stas[i].state == LWAC_STA_FT_KEY) && app->stas[i].mob_seq == seq)
             s = &app->stas[i];
     if (!s)
         return;
     w = lwac_auth_find_id(&app->auth, s->radio, s->wlan_id);
     if (!w || lwac_result_of(payload, len)) {
-        lwac_log(2, "the AP refused a fast transition wlan=%u", s->wlan_id);
+        lwac_log(2, "the AP refused a client wlan=%u", s->wlan_id);
         lwac_sta_drop(app, w, s, 1);
+        return;
+    }
+    if (s->state != LWAC_STA_FT_KEY)
+        answer_assoc(app, w, s);
+    if (s->state == LWAC_STA_ADD) {
+        associated(app, w, s);
         return;
     }
     if (s->state == LWAC_STA_FT_ADD) {
@@ -1718,7 +1803,7 @@ static void handle_eapol(struct lwac_app *app, struct lwac_wlan_auth *w,
                 return;
         } else if (s->sta_rsn_len && (dlen < s->sta_rsn_len || memcmp(eapol + 99, s->sta_rsn, s->sta_rsn_len) != 0))
             return;
-        s->last_m3_len = build_m3(s, w, app->sb.ac_mac, s->last_m3);
+        s->last_m3_len = build_m3(app, s, w, s->last_m3);
         if (!s->last_m3_len)
             return;
         s->m3_gen = net_gen(app, w->radio, w->wlan_id);
@@ -1840,7 +1925,7 @@ void lwac_sta_tick(struct lwac_app *app, int64_t now_ms)
         struct lwac_wlan_auth *w;
         if (s->state == LWAC_STA_EAP)
             lwac_eap_tick(app, s, now_ms);
-        if ((s->state == LWAC_STA_FT_ADD || s->state == LWAC_STA_FT_KEY) && now_ms >= s->next_retry_ms)
+        if ((s->state == LWAC_STA_ADD || s->state == LWAC_STA_FT_ADD || s->state == LWAC_STA_FT_KEY) && now_ms >= s->next_retry_ms)
             lwac_sta_drop(app, lwac_auth_find_id(&app->auth, s->radio, s->wlan_id), s, 1);
         if (s->state != LWAC_STA_M1_SENT && s->state != LWAC_STA_M3_SENT)
             continue;
@@ -1863,7 +1948,7 @@ void lwac_sta_tick(struct lwac_app *app, int64_t now_ms)
             s->last_m1_len = build_m1(s, s->last_m1);
             lwac_send_eapol(app, w->radio, w->wlan_id, s->mac, w->bssid, s->last_m1, s->last_m1_len);
         } else {
-            s->last_m3_len = build_m3(s, w, app->sb.ac_mac, s->last_m3);
+            s->last_m3_len = build_m3(app, s, w, s->last_m3);
             if (s->last_m3_len)
                 lwac_send_eapol(app, w->radio, w->wlan_id, s->mac, w->bssid, s->last_m3, s->last_m3_len);
         }
@@ -1984,8 +2069,15 @@ void lwac_hand_over(struct lwac_app *app, int64_t now_ms)
         struct lwac_gkeys k;
         if (!sb->applied_wlan_valid[i])
             continue;
-        if (!w)
-            return;
+        /* Not in the settings yet, changed right before the controller went: named without keys, and it sets up that one anew */
+        if (!w) {
+            e = hand_element(app, &h, LWAC_EL_NETWORK, 69);
+            e[0] = sb->applied_wlan_radio[i];
+            lw_put_be16(e + 1, sb->applied_wlan_id[i]);
+            memcpy(e + 3, sb->applied_wlan_plain[i], 32);
+            nets++;
+            continue;
+        }
         read_group_keys(app, w, &k);
         e = hand_element(app, &h, LWAC_EL_NETWORK, k.vk_len ? 167 : 69);
         e[0] = w->radio;
@@ -2032,6 +2124,10 @@ void lwac_hand_over(struct lwac_app *app, int64_t now_ms)
         memcpy(e + 80 + user, p->cls, cls);
         clients++;
     }
+    if (app->radar_heard)
+        hand_element(app, &h, LWAC_EL_LISTENS, 0);
+    if (app->sb.owed)
+        hand_element(app, &h, LWAC_EL_OWED, 0);
     e = hand_element(app, &h, LWAC_EL_HANDED, 3);
     e[0] = (uint8_t)nets;
     lw_put_be16(e + 1, (uint16_t)clients);

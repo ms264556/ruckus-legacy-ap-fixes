@@ -386,9 +386,13 @@ void lwac_sb_replay_offline_config(struct lwac_app *app)
         uint32_t now = (uint32_t)time(NULL);
         /* The controller wrote the hours later than its last answer */
         lwac_set_sysinfo_time(cfg, app->cache.cfg_resp_len, app->cache.profile, now > app->auth.made ? now : app->auth.made);
+        lwac_hash_cfg_resp(cfg, app->cache.cfg_resp_len, app->cache.profile, sb->applied_cfg_hash);
+        if (lwac_radar_holds(app)) {
+            lwac_radar_open(app, cfg, app->cache.cfg_resp_len);
+            app->radar_open = 1;
+        }
         lwac_channel_keep(app, cfg, app->cache.cfg_resp_len);
         lwac_sb_send_encrypted(app, LWAPP_MSG_CFG_RESP, app->pending_cfg_seq, cfg, app->cache.cfg_resp_len);
-        lwac_hash_cfg_resp(cfg, app->cache.cfg_resp_len, app->cache.profile, sb->applied_cfg_hash);
         sb->applied_cfg_valid = 1;
         free(cfg);
     }
@@ -406,19 +410,55 @@ void lwac_sb_replay_offline_config(struct lwac_app *app)
 /* ---- Southbound control message handler ---- */
 
 /*
- * No answer to the AP's session any more: apmgr joins again within a minute or so and takes what only a join brings,
- * another configuration or the offer of other firmware.
+ * No answer to the AP's Echo Requests any more: apmgr joins again within a minute or so and takes what only a join brings,
+ * another configuration or the offer of other firmware. Until then the controller's commands reach it, and clients sign in here.
  */
 void lwac_sb_leave(struct lwac_app *app)
 {
     struct lwac_sb *sb = &app->sb;
-    sb->keyed = 0;
+    sb->leaving = 1;
+    sb->owed = 0;
     sb->have_xnonce = 0;
-    sb->state = LWAC_ST_IDLE;
     sb->applied_cfg_valid = 0;
     sb->chg_st_req_len = 0;
     app->pending_cfg_resp = 0;
     lwac_replay_stop(app);
+}
+
+/* A Configure Update of the controller on its way to the AP: whether it has all that is owed */
+void lwac_sb_note_update(struct lwac_app *app, uint8_t seq, const uint8_t *payload, size_t len)
+{
+    uint8_t has = 0;
+    size_t p;
+    for (p = 0; p + 3 <= len; p += 3 + (size_t)lw_be16(payload + p + 1))
+        has |= lwac_live_bit(payload[p]);
+    if (!app->sb.owed || (app->sb.owed & ~has))
+        return;
+    app->sb.owed_sent = 1;
+    app->sb.owed_seq = seq;
+}
+
+/* The AP's answer to it */
+static void owed_answer(struct lwac_app *app, uint8_t seq, const uint8_t *payload, size_t len)
+{
+    struct lwac_sb *sb = &app->sb;
+    if (!sb->owed || !sb->owed_sent || sb->owed_seq != seq)
+        return;
+    sb->owed_sent = 0;
+    if (lwac_result_of(payload, len))
+        return; /* the AP joins again when no other follows */
+    sb->owed = 0;
+    memcpy(sb->applied_cfg_hash, sb->owed_hash, 32);
+    lwac_log(2, "the AP has the changed settings");
+}
+
+/* A controller that does not know LWAC_EL_OWED takes the AP to have them */
+void lwac_sb_leave_if_owed(struct lwac_app *app, int64_t now_ms)
+{
+    if (!app->sb.owed || !app->nb.online || now_ms < app->sb.owed_by_ms)
+        return;
+    lwac_log(1, "the controller did not send the changed settings: the AP is to join again for them");
+    lwac_sb_leave(app);
 }
 
 static void on_disc_req(struct lwac_app *app, const uint8_t *dg, size_t len, uint8_t seq, uint32_t sid)
@@ -571,6 +611,8 @@ static void on_join_ack(struct lwac_app *app, const uint8_t *dg, size_t len, uin
     sb->sid_u32 = sid;
     sb->keys = keys;
     sb->keyed = 1;
+    sb->leaving = 0;
+    sb->owed = 0;
     app->pending_cfg_resp = 0;
     sb->state = LWAC_ST_CONFIG;
     sb->offline_replayed = 0;
@@ -661,7 +703,8 @@ void lwac_sb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
             }
         } else if (msg_type == LWAPP_MSG_ECHO_REQ) {
             sb->last_echo_ms = lwac_mono_ms();
-            sb_answer_empty(app, LWAPP_MSG_ECHO_RSP, seq, dg + 10);
+            if (!sb->leaving)
+                sb_answer_empty(app, LWAPP_MSG_ECHO_RSP, seq, dg + 10);
         } else if (msg_type == LWAPP_MSG_CHG_ST_REQ) {
             if (full_len <= sizeof(sb->chg_st_req)) {
                 memcpy(sb->chg_st_req, full, full_len);
@@ -704,6 +747,8 @@ void lwac_sb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
                     lwac_sb_commit_applied_wlan(sb, sb->pend_wlan_radio, sb->pend_wlan_id, sb->pend_wlan_hash, sb->pend_wlan_plain);
                 sb->pend_wlan_valid = 0;
             }
+            if (msg_type == LWAPP_MSG_CFG_UPD_RSP)
+                owed_answer(app, seq, full, full_len);
             /* Preserve exact seq so upstream LwappAccessController correlates request/response */
             if (app->nb.online)
                 lwac_nb_send_encrypted(app, msg_type, seq, full, full_len);
@@ -736,7 +781,8 @@ static int wants_answer(const uint8_t *dg, size_t len)
 
 void lwac_sb_handle_data(struct lwac_app *app, const uint8_t *dg, size_t len)
 {
-    if (app->nb.online) {
+    /* The controller serves no network yet to an AP that is to join again */
+    if (app->nb.online && !app->sb.leaving) {
         lwac_sta_watch(app, dg, len, 0);
         if (wants_answer(dg, len))
             app->nb.asked = 1;

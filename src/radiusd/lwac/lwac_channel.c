@@ -33,6 +33,8 @@ void lwac_channel_note(struct lwac_app *app, const uint8_t *p, size_t len, int64
         l = lw_be16(p + at + 1);
         if (at + 3 + l > len)
             return;
+        if (p[at] == LWAPP_EL_STATISTICS && l >= 4 && p[at + 3] == 1 && app->radar_open)
+            continue;       /* the one it goes back to is kept */
         if (p[at] != LWAPP_EL_STATISTICS || l < 4 || p[at + 3] > 1 || !p[at + 5] || app->channel[p[at + 3]] == p[at + 5])
             continue;
         app->channel[p[at + 3]] = p[at + 5];

@@ -37,6 +37,13 @@ that restarts has no networks. `rmc-radiusd lwac` runs on the AP between its LWA
   the networks and clients it has, in LWAPP messages of its own (type 0xf0) on the encrypted session: a hash of each network's
   configuration, its group keys, and per client its association and the keys of its EAPOL messages. A controller that knows them and
   would send the same configuration goes on with the clients. Otherwise it sets the networks up anew, with the radios off meanwhile.
+- **A network the program has no settings for**, made or changed seconds before the controller went, is handed over without its keys: the
+  controller sets up that one alone.
+- **Another name, channel or power meanwhile:** the program names in the hand-over that the AP still has the old ones (element 0xf9), and the
+  controller sends them to the running AP. When none came after 120 seconds, from an older controller, the AP joins again.
+- **Radar channels in a mesh:** the driver of 9.12.3 sends on a radar channel without listening first, from some 24 s after each start. Without
+  the controller the AP starts on the settings in `radar=ELEMENT OFFSET HEX` of its file, which have no radar channel. From 40 s after its start the
+  program reads and sets the driver's count, and gives the AP its own channels once it listens. The hand-over says so (element 0xf8).
 - **Hours:** pauses, bedtimes, used-up daily limits, network schedules and "off at" go on for 14 days from the controller's last file
   ([below](#hours)).
 - **Another configuration than the AP runs, or other firmware on offer:** the program leaves the AP's session unanswered. The AP joins
@@ -197,5 +204,24 @@ Hours, H510 10.5.1 and ZF7962 9.12.3, mesh on, the controller cut off:
   ZF7962 (mesh, radar channel 100) the controller then moved the 5 GHz radio to channel 36 and back until it listened for radar again: its
   client was off for 25 s. The client on the H510 (2.4 GHz) stayed on.
 
-**Not tried on an AP:** more than 256 private passwords, Unleashed 200.19, keys per VLAN on 10.1.2, and clients staying on at the controller's
+ZF7962 9.12.3 with the program of v0.1.22, mesh root, channel 100, restarted while cut off: on a channel without radar until the driver said at
+127 s that it listens, on channel 100 at 130 s, a client signed in there at 161 s. At the controller's return nine networks and the client stayed, on
+the same channel.
+
+H510 10.5.1, the program of v0.1.22, renamed and moved from channel 36 to 44 while cut off: on the AP some 4 s after the controller's return, and
+both clients stayed. With the password of one network changed, only that one was set up anew.
+
+H510 10.5.1, the released program of v0.1.22, a client on a network that did not change (it stayed on in the first two):
+
+- The AP renamed, another speed limit for one network and one deleted while cut off: the name was on the AP some 4 s after the controller's
+  return, and only the network with the limit was set up anew.
+- A network made and another changed one second before the cut: those two were set up anew.
+- A controller that does not send the settings: 120 s after the return the AP was made to join again, did so 107 s later, and had the new name. No client was on by then.
+
+ZF7372 10.1.2, the released program: a client signed in while cut off, and stayed on at the controller's return.
+
+R650 200.19, the program of v0.1.22: WPA2, WPA3 and WPA2/WPA3 clients signed in without the controller on both bands, moved with 802.11r, and stayed on at
+two returns.
+
+**Not tried on an AP:** more than 256 private passwords, 802.1X and private passwords with a VLAN on 200.19, keys per VLAN on 10.1.2, and clients staying on at the controller's
 return on 10.1.2 and 200.15.

@@ -44,6 +44,8 @@
 #define LWAC_MAX_MACS         2048    /* blocked devices and the approved ones of all networks */
 #define LWAC_MAX_EAP_PKT      1600
 #define LWAC_DEF_REPLAY_PATH  "/writable/rmc-radiusd/lwac.replay"
+#define LWAC_RADAR_PARTS      8
+#define LWAC_DEF_RADAR_PATH   "/tmp/rmc-lwac.radar"
 #define LWAC_DEF_CHANNEL_PATH "/writable/rmc-radiusd/lwac.channels"
 #define LWAC_DEF_SCRIPT_PATH  "/writable/rmc-radiusd/lwac.sh"
 #define LWAC_DEF_REST_PATH    "/writable/rmc-radiusd/lwac.rest"
@@ -72,6 +74,7 @@
 #define LWAC_MAX_HT_CAP       32
 #define LWAC_MAX_FT           176
 #define LWAC_MAX_RATES        24
+#define LWAC_MAX_ASSOC_ANSWER (6 + LWAC_MAX_RATES + LWAC_MAX_RSN + 18 + 5 + LWAC_MAX_FT + 3)
 
 /* LWAPP control flags & message types */
 #define LWAPP_CTRL_FLAGS      0x04
@@ -138,7 +141,9 @@
  */
 #define LWAC_EL_NETWORK       0xf2
 #define LWAC_EL_CLIENT        0xf3
+#define LWAC_EL_LISTENS       0xf8    /* empty: the 5 GHz driver listens for radar, and has its radar channels */
 #define LWAC_EL_HANDED        0xf4
+#define LWAC_EL_OWED          0xf9    /* empty: the AP still has the settings of before; the controller is to send its name and radios */
 #define LWAC_MAX_USER         64
 #define LWAC_MAX_CLASS        32
 
@@ -506,11 +511,20 @@ struct lwac_wlan_auth {
 struct lwac_span { uint16_t id; uint32_t from, until; };
 struct lwac_refused_at { uint8_t mac[6]; uint16_t id; };
 
+/* Bytes of an element of the 5 GHz radio, as they are until its driver listens for radar */
+struct lwac_radar_part {
+    uint8_t element, len;
+    uint16_t off;
+    uint8_t v[16];
+};
+
 struct lwac_auth_db {
     enum lwac_profile profile;
     int has_profile;
     int has_ac_mac;
     uint8_t ac_mac[6];             /* the controller's: the AC address the AP knows, and 802.11r's key holder id */
+    int radar_count;
+    struct lwac_radar_part radar[LWAC_RADAR_PARTS];
     uint32_t group_rekey_s;        /* how often the group keys are renewed; 0 = not on this release */
     uint32_t radius_ip_n;          /* the AP's own RADIUS server */
     uint16_t radius_port;
@@ -565,6 +579,8 @@ int lwac_sysinfo_keep_ac_offset(enum lwac_profile p, int *off_550, int *off_551)
 int lwac_patch_sysinfo_keep_ac(uint8_t *elems, size_t len, enum lwac_profile p);
 /* SHA-256 of 0x0b Configure Response with the 4-byte SysInfo.Time (sp+0x0c) masked out. */
 void lwac_set_sysinfo_time(uint8_t *elems, size_t len, enum lwac_profile p, uint32_t now);
+int lwac_cfg_only_live(const uint8_t *was, size_t was_len, const uint8_t *is, size_t is_len, enum lwac_profile p, uint8_t *which);
+uint8_t lwac_live_bit(uint8_t element);
 void lwac_hash_cfg_resp(const uint8_t *elems, size_t len, enum lwac_profile p, uint8_t out_hash[32]);
 const uint8_t *lwac_ipc_body(const uint8_t *payload, size_t len, uint32_t *word, size_t *body_len);
 
@@ -573,6 +589,7 @@ enum lwac_sta_state {
     LWAC_STA_FREE = 0,
     LWAC_STA_SAE_COMMITTED,
     LWAC_STA_ASSOCIATED,
+    LWAC_STA_ADD,                  /* Add Mobile is out; the association is answered once the AP has the client */
     LWAC_STA_EAP,
     LWAC_STA_M1_SENT,
     LWAC_STA_M3_SENT,
@@ -631,6 +648,9 @@ struct lwac_sta_entry {
     size_t last_m3_len;
     uint8_t last_m1[160];
     size_t last_m1_len;
+    uint8_t answer[LWAC_MAX_ASSOC_ANSWER]; /* the association response's body, where the AP sends none */
+    size_t answer_len;
+    uint8_t reassoc;
 };
 
 struct lwac_app;
@@ -718,6 +738,8 @@ void lwac_hand_over(struct lwac_app *app, int64_t now_ms);
 int lwac_group_answer(struct lwac_app *app, uint8_t msg_type, uint8_t seq, const uint8_t *payload, size_t len);
 
 void lwac_sta_note_mobile(struct lwac_app *app, const uint8_t *payload, size_t len);
+void lwac_sta_network_gone(struct lwac_app *app, uint8_t radio, uint16_t wlan_id);
+size_t lwac_beacon_rsnx(const struct lwac_app *app, const struct lwac_wlan_auth *w, uint8_t *out);
 void lwac_sta_handle_data(struct lwac_app *app, const uint8_t *dgram, size_t len);
 void lwac_sta_tick(struct lwac_app *app, int64_t now_ms);
 void lwac_sta_clear(struct lwac_app *app);
@@ -753,6 +775,11 @@ int lwac_times_off(const struct lwac_app *app, uint8_t radio, uint16_t wid);
 void lwac_times_tick(struct lwac_app *app, int64_t now_ms, uint32_t wall);
 
 /* The channel each radio is on (lwac_channel.c) */
+int lwac_radar_holds(const struct lwac_app *app);
+void lwac_radar_open(const struct lwac_app *app, uint8_t *p, size_t len);
+void lwac_radar_said(struct lwac_app *app, unsigned was, unsigned is, int64_t now_ms);
+void lwac_radar_tick(struct lwac_app *app, int64_t now_ms);
+int lwac_replay_settings(struct lwac_app *app);
 void lwac_channel_load(struct lwac_app *app);
 void lwac_channel_note(struct lwac_app *app, const uint8_t *p, size_t len, int64_t now_ms);
 void lwac_channel_tick(struct lwac_app *app, int64_t now_ms);
@@ -799,6 +826,7 @@ struct lwac_sb {
     uint8_t offer_ver[8];          /* firmware the controller offers the AP, told in its next join */
     int offered;                   /* until the AP asks for that image */
     int keyed;
+    int leaving;                   /* the AP is to join again: its Echo Requests get no answer, all else goes on until it does */
     struct lwac_keys keys;
     uint8_t out_seq;
     int64_t last_rx_ms;
@@ -816,6 +844,9 @@ struct lwac_sb {
     /* Applied config hashes (for zero-drop diff on upstream reconnect) */
     int applied_cfg_valid;
     uint8_t applied_cfg_hash[32];
+    /* Settings the controller is to send since it is back: LWAC_LIVE_*, by when, the configuration with them, the update that has them */
+    uint8_t owed, owed_sent, owed_seq, owed_hash[32];
+    int64_t owed_by_ms;
     int applied_wlan_valid[LWAC_MAX_WLANS];
     uint8_t applied_wlan_radio[LWAC_MAX_WLANS];
     uint16_t applied_wlan_id[LWAC_MAX_WLANS];
@@ -837,6 +868,8 @@ struct lwac_sb {
 int lwac_sb_send_encrypted(struct lwac_app *app, uint8_t msg_type, uint8_t seq,
                            const uint8_t *payload, size_t payload_len);
 int lwac_sb_send_mob_req(struct lwac_app *app, const uint8_t *elems, size_t elems_len);
+void lwac_sb_note_update(struct lwac_app *app, uint8_t seq, const uint8_t *payload, size_t len);
+void lwac_sb_leave_if_owed(struct lwac_app *app, int64_t now_ms);
 void lwac_sb_radio_states(const uint8_t *el, size_t len, uint32_t *off);
 int lwac_result_of(const uint8_t *payload, size_t len);
 void lwac_sb_handle_ctrl(struct lwac_app *app, const uint8_t *dgram, size_t len);
@@ -941,6 +974,9 @@ struct lwac_app {
     int64_t replay_sent_ms;
     struct lwac_store store;
     int script_runs, script_pid;
+    int radar_pid, radar_heard;
+    int radar_open;                 /* the AP has the settings without radar channels from this program */
+    int64_t radar_next_ms, radar_from_ms;
     int64_t script_at_ms;
     struct lwac_peer peers[LWAC_MAX_PEERS];
     int peer_top;                   /* none is used from here on */
