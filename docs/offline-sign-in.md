@@ -221,7 +221,9 @@ H510 10.5.1, the released program of v0.1.22, a client on a network that did not
 ZF7372 10.1.2, the released program: a client signed in while cut off, and stayed on at the controller's return.
 
 R650 200.19, the program of v0.1.22: WPA2, WPA3 and WPA2/WPA3 clients signed in without the controller on both bands, moved with 802.11r, and stayed on at
-two returns.
+two returns. With the released program also 802.1X and private passwords, 10 of 10 pings each. A client whose private password has a VLAN of its own
+signed in, but its answer to a new group key was not taken: with nobody else on the network the old key stays, else the client is sent away once
+per renewal. The cause is not known.
 
-**Not tried on an AP:** more than 256 private passwords, 802.1X and private passwords with a VLAN on 200.19, keys per VLAN on 10.1.2, and clients staying on at the controller's
-return on 10.1.2 and 200.15.
+**Not tried on an AP:** more than 256 private passwords, keys per VLAN on 10.1.2, and clients staying on at the controller's
+return on 200.15.
