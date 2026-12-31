@@ -23,6 +23,7 @@
 
 struct kernel_param;
 struct kernel_param_ops {
+    unsigned int flags;
     int (*set)(const char *val, const struct kernel_param *kp);
     int (*get)(char *buffer, const struct kernel_param *kp);
     void (*free)(void *arg);
