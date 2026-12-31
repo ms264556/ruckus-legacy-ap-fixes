@@ -119,6 +119,12 @@ jobs:
       - name: Test rmc-arp-relay
         run: sudo sh ./tests/gateway/relay.sh
 
+      - name: Build rmc_gate and rmc-gate for ZoneDirector 9.12.3
+        run: sh ./scripts/build-gate.sh
+
+      - name: Test them
+        run: sudo CI=true sh ./tests/gate/run.sh
+
       - name: Build static rmc-radiusd
         env:
           KEEP_WORK: 1          # the next step links with its objects
@@ -189,7 +195,9 @@ jobs:
           \`dnsmasq-src.tar.xz\` are their source, \`COPYING.iptables\` and
           \`COPYING.dnsmasq\` their licences). \`rmc-arp-relay-<arch>\` lets the clients
           of an AP that routes on ZoneDirector 10.1.2 and 10.3.1 find it when client
-          isolation is on (src/arp-relay, musl, built here).
+          isolation is on (src/arp-relay, musl, built here). \`rmc_gate-mips.ko\`
+          and \`rmc-gate-mips\` let an AP on ZoneDirector 9.12.3 route, whose kernel
+          has no packet filter (src/gate, musl, built here).
           \`rmc_dpi-mips.ko\` and \`rmc-traffic-mips\` block content, count usage by
           application and put calls and games first on ZoneDirector 9.12.3, whose
           firmware has no engine for that (src/dpi, musl, built here). Each

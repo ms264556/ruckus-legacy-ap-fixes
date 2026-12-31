@@ -15,6 +15,7 @@
 #   rmc-radiusd-<arch>[.gz], rmc-radiusd-src.tar.xz, COPYING.hostapd, COPYING.wolfssl
 #                                                  hostapd's RADIUS server and its source (scripts/build-radiusd.sh), when built
 #   rmc-arp-relay-<arch>                           ARP past the client isolation of an AP that routes (scripts/build-arp-relay.sh), when built
+#   rmc_gate-mips.ko, rmc-gate-mips                routing for a Site on ZoneDirector 9.12.3 (scripts/build-gate.sh), when built
 # plus a single release/SHA256SUMS over all of them. CI uploads release/,
 # attests every file in it, and attaches them to the GitHub release.
 #
@@ -88,6 +89,13 @@ done
 for f in rmc-arp-relay-mips rmc-arp-relay-ppc; do
     [ -f "$BASE/out/arp-relay/$f" ] || continue
     cp -f "$BASE/out/arp-relay/$f" "$REL/$f"
+    echo "release asset: $f"
+done
+
+# What an AP on ZoneDirector 9.12.3 routes with (scripts/build-gate.sh), loose: the kernel module and its program, which links musl.
+for f in rmc_gate-mips.ko rmc-gate-mips; do
+    [ -f "$BASE/out/gate/$f" ] || continue
+    cp -f "$BASE/out/gate/$f" "$REL/$f"
     echo "release asset: $f"
 done
 

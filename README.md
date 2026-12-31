@@ -134,13 +134,13 @@ for arch in mips ppc arm arm44; do ARCH=$arch ./scripts/build.sh; done
 
 The same toolchain always produces the same bytes; another compiler version does
 not. The tools have their own scripts (`scripts/build-iperf3.sh`,
-`build-urlfilter.sh`, `build-iptables.sh`, `build-dnsmasq.sh`, `build-arp-relay.sh` and `build-radiusd.sh`), which download a pinned Zig.
+`build-urlfilter.sh`, `build-iptables.sh`, `build-dnsmasq.sh`, `build-arp-relay.sh`, `build-gate.sh` and `build-radiusd.sh`), which download a pinned Zig.
 
 | Path | Contents |
 |---|---|
 | `src/mips`, `src/ppc`, `src/arm`, `src/arm44` | the module for each CPU and kernel |
 | `src/common` | the patching and the bridge hooks they share |
-| `src/urlfilter`, `src/radiusd`, `src/dnsmasq`, `src/arp-relay` | the tools' own sources and patches |
+| `src/urlfilter`, `src/radiusd`, `src/dnsmasq`, `src/arp-relay`, `src/gate` | the tools' own sources and patches |
 | `deploy` | the start script and its manifest |
 | `docs` | one page for each fix and tool |
 | `tests` | tests for the bridge hooks and the guest-pass roles |
