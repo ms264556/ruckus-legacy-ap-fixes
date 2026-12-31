@@ -31,6 +31,10 @@
 # The module's guest page (ZoneDirector 9.12.3) is left out after the first try
 # that did not last, and after a kernel fault that the guest helper saw.
 #
+# A second, small module (rmc_rxrate, src/common/rxrate.c) only reads what clients send at. It goes in after
+# wlanpatch, only on a release and radio driver it was proved on, and fails on its own: a load that fails is skipped, and
+# one the AP did not stay up five minutes with is not loaded again until the module changes or a restart is ordered.
+#
 # Install: copy the bundle (module, hook.sh, manifest.env) to BASE below, then
 # copy hook.sh to /writable/data/scripts/start/00-ruckus-ap-fixes.
 BASE=/writable/ruckus-ap-fixes
@@ -50,6 +54,12 @@ STOPPED=$BASE/stopped
 COUNTED=/tmp/ruckus-ap-fixes.counted
 # There while the module leaves its guest page out; the guest helper writes it too, after a kernel fault ("fault").
 GUEST_OFF=$BASE/guest-page.off
+ATH=/lib/modules/$(uname -r)/net/ath_dual.ko
+[ -e "$ATH" ] || ATH=${ATH%/*}/ath_pci.ko
+# There from before the rate module's load until the AP has stayed up five minutes with it.
+RX_MARK=$BASE/rxrate.running
+RX_OFF=$BASE/rxrate.off
+RX_TRIED=/tmp/ruckus-ap-fixes.rxrate
 
 mkdir -p "$BASE"
 if [ -e "$SENTINEL" ]; then
@@ -91,7 +101,54 @@ set_tries() {
     flush
 }
 
+# The rate module: never a reason to leave wlanpatch out, so every way out of here just returns.
+rxrate() {
+    [ -n "$RXRATE_MODULE" ] && [ -n "$RXRATE_SHA" ] || return 0
+    ! lsmod 2>/dev/null | grep -q '^rmc_rxrate ' || return 0
+    # Once a start: a mark found later in the same one is this load's own.
+    [ ! -e "$RX_TRIED" ] || return 0
+    : > "$RX_TRIED"
+    after_order=
+    [ "$restart" = "$seen" ] || ! ordered || after_order=1
+    if [ -e "$RX_MARK" ]; then
+        if [ -n "$after_order" ]; then rm -f "$RX_MARK"; else mv -f "$RX_MARK" "$RX_OFF"; fi
+    elif [ -n "$after_order" ]; then
+        rm -f "$RX_OFF"
+    fi
+    off=
+    [ ! -e "$RX_OFF" ] || read -r off < "$RX_OFF"
+    if [ "$off" = "$RXRATE_SHA" ]; then
+        log "=== $(date) without $RXRATE_MODULE: the AP did not stay up with it"
+        return 0
+    fi
+    # Its offsets are read from one driver: the release and that file's hash both have to be named.
+    known=
+    for entry in $(echo "$RXRATE" | tr , ' '); do
+        [ "$running" = "${entry%%:*}" ] || continue
+        echo "${entry#*:}  $ATH" | sha256sum -c - >/dev/null 2>&1 && known=1 && break
+    done
+    [ -n "$known" ] || return 0
+    if ! echo "$RXRATE_SHA  $BASE/$RXRATE_MODULE" | sha256sum -c - >/dev/null 2>&1; then
+        log "=== $(date) $RXRATE_MODULE missing or hash mismatch; not loaded"
+        return 0
+    fi
+    echo "$RXRATE_SHA" > "$RX_MARK" || return 0
+    flush
+    if ! insmod "$BASE/$RXRATE_MODULE" >> "$LOG" 2>&1; then
+        rm -f "$RX_MARK"
+        log "=== $(date) $RXRATE_MODULE did not load; going on without it"
+        return 0
+    fi
+    log "=== $(date) loaded $RXRATE_MODULE"
+    ( sleep 300; rm -f "$RX_MARK"; flush ) &
+}
+restart=
+seen=
+
 MODULE=
+RXRATE_MODULE=
+RXRATE_SHA=
+RXRATE=
 EXPECTED_SHA=
 EXPECTED_KERNEL=
 FIRMWARE=
@@ -188,6 +245,7 @@ fi
 
 if lsmod 2>/dev/null | grep -q '^wlanpatch '; then
     log "=== $(date) wlanpatch already loaded; nothing to do"
+    rxrate
     done_ok
 fi
 
@@ -304,6 +362,9 @@ if [ "$rc" -ne 0 ]; then
 fi
 
 log "insmod ok; starting confirmation check"
+# What the module said of this load: the AP's own logs roll over within hours.
+dmesg 2>/dev/null | grep 'wlanpatch: .*matched=' | tail -n 3 >> "$LOG"
+rxrate
 loaded() {
     lsmod 2>/dev/null | grep -q '^wlanpatch ' && { [ "$WLAN" != 1 ] || grep -q '^wlan ' "$MODULES" 2>/dev/null; }
 }

@@ -507,3 +507,92 @@ without signing off (both clients sign off when their interface goes down).
 
 One thing the stricter tests showed about 10.1.2's write order: with four of its five words in place a dropped
 Authentication frame leaves the `vap+0x1cc` counter at 2 instead of one higher. The frame is still dropped.
+
+## 10. 802.11r for WPA3 (`ft-sae`), 2026-12-31
+
+After the seven words the module adds FT/SAE (`00-0F-AC:09`) at key management bit **0x800**, the bit 10.5.1's driver has
+for it. The drivers keep all 16 bits of `keymgtalgs` and use none above 0x100. No free words are left in either place, so the
+drivers call two short routines of the module. Without bit 0x800 on a BSS both do what the words they replace did.
+
+| `keymgtalgs` | the beacon has | |
+|---|---|---|
+| 0x100, 0x104, 0x114 | SAE; PSK, SAE; PSK, FT/PSK, SAE | as before |
+| 0x900 | SAE, FT/SAE | WPA3 with 802.11r |
+| 0x914 | PSK, FT/PSK, SAE, FT/SAE | WPA2/WPA3 with 802.11r |
+
+`iwpriv <if> ft_mdid N`, `ft 1` and `keymgtalgs 2304` set it on a BSS that is up.
+
+**The element.** `ieee80211_setup_rsn_ie` (10.1.2), `ieee80211_add_wpa` (9.12.3): the block of bit 0x100 calls the module in
+place of `memcpy()`; with 0x800 the routine adds the second selector and counts it. 2 words on 10.1.2, 4 on 9.12.3.
+
+**The association.** `ieee80211_parse_rsn`: the comparisons with `:05`, `:08` and `:04` go through the module, 6 words on both. `:09` is
+bit 0x800 where the BSS has it, else unknown (status 13), as before. The driver keeps the client's key management as an index and
+refuses a request with a mobility domain with status 43 unless that is 3 or 4 (FT/802.1X, FT/PSK; 10.1.2 `ieee80211_recv_mgmt`
+0x55d4-0x55f4, 9.12.3 0x5328-0x533c) [F]. So `:09` gets index 4. Mapping it to SAE's bit, index 6, would be refused.
+
+**The keys.** Nothing to change: the only other reader of that index asks whether it is 0 (10.1.2 0x9070, 9.12.3 0x5b38) [F].
+
+**Loading.** The AP puts a module of this size in KSEG0 and `wlan` in KSEG2, so one `jal` does not reach; the address takes two words. All words
+are written, and put back at `rmmod`, with interrupts off: these kernels run one CPU and are not preemptible (vermagic). Both places or
+neither; without them WPA3 stays as it was. The log has a line of its own after the `sae` one, which has not changed:
+
+    wlanpatch: ft-sae matched=2 written=8 already=0 failed=0        (written=10 on 9.12.3)
+
+A controller must see this line before it sets 0x800. An older module ignores the bit: the beacon has SAE alone, and a message 3
+that also names FT/SAE does not match it.
+
+**Tests.** `test_sae_ft.py` assembles the routines from `wlanpatch.c` and runs them inside the drivers' own code (10.1.2
+scorpion, wasp, 11ac-wasp and 9.12.3). Without the bit: the same element for all 64 combinations of the other bits, and the same answer,
+stored fields and registers from the parser for 23 suites and 81 pairs. With it: the table above, `:09` with index 4, `:08` with 6.
+`test_sae_module.py` runs the writing and putting back over the drivers.
+
+**On the ZF7372** (10.1.2.0.318), module sha256 7d380f1d9356..., loaded by hand from tmpfs, about 7 minutes:
+
+| step | result | what was seen |
+|---|---|---|
+| load | pass | `sae ... written=7`, `ft-sae matched=2 written=8 failed=0`, no oops |
+| networks without FT/SAE | pass | WPA3 on both bands, WPA2, WPA2 with 802.11r, WPA2/WPA3 with 802.11r (FT/PSK, SAE): joined, no ping lost; their beacons as before |
+| 0x900, `ft 1` and a domain on the WPA3 BSSs | pass | a client's scan: `SAE FT/SAE` |
+| a client asks for FT/SAE | the driver takes it | SAE completed, then the association request reached the controller, which refused it (43): it had no 802.11r for WPA3 on this release |
+| `rmmod` | pass | rc 0, no oops; the boot hook then loaded the stored module by itself, and WPA3 clients joined on both bands |
+
+Not tried: the 4-way handshake with FT/SAE and a move between BSSs (they need the controller's side); anything on a ZF7962 with
+9.12.3; the scorpion and 11ac-wasp drivers on an AP. After `rmmod` a BSS keeps its last beacon until something changes it.
+
+The source has changed since in one place: `rmmod` does nothing here when no word was written. That build (sha256 c55e3e5addc3...) was
+loaded on the same AP with 0x900 set for some minutes and unloaded, without an oops; no client was tried on it.
+
+## 11. 802.11r for WPA3 on 10.3.1 (PowerPC, R700), 2026-12-31
+
+10.3.1's driver has SAE of its own, at key management bit 0x400, and no FT/SAE: `ieee80211_setup_rsn_ie` has no bit for `00-0F-AC:09`, and
+`ieee80211_parse_rsn` takes it for an unknown suite [F]. The `ft-sae` rules of `src/ppc/wlanpatch.c` give it the place of Suite B
+with 192 bits (`:0C`), key management bit **0x20000**, which neither the AP's `apmgr` nor the controller sets. Three words, all or none:
+
+| place | stock | patched | |
+|---|---|---|---|
+| `ieee80211_parse_rsn` | `lis r9,0x0cac` | `lis r9,0x09ac` | the suite looked for is `:09` |
+| `ieee80211_parse_rsn` | `li r0,12` | `li r0,4` | its index is FT/PSK's: a request with a mobility domain is refused (43) unless it is 3 or 4 |
+| the table of suites | `:0C` | `:09` | the beacon |
+
+`keymgtalgs` 132096 (0x20400) is WPA3 with 802.11r, 132116 (0x20414) WPA2/WPA3; with `ft_mdid N` and `ft 1` before it. The beacon then has
+`SAE FT/SAE` and `PSK FT/PSK SAE FT/SAE`, the order in which message 3 must have them. The slot of `:06` (bit 0x100) was tried first:
+its suite comes before SAE, which does not match message 3.
+
+The log has a line of its own, and none for `sae`:
+
+    wlanpatch: ft-sae matched=3 written=3 already=0 failed=0
+
+The module's rules for 3.6.2 find no place in 10.3.1's driver, and the three rules none in 3.6.2's (`test_ft_sae_ppc.py`, with `SAE_DRIVERS_PPC`).
+
+**On the R700** (10.3.1.0.45), module sha256 ad190a5ed271..., loaded by hand from tmpfs, 02:00-02:02 UTC: a client moved between the bands
+6 of 6 times on WPA3 (FT/SAE), 6 of 6 on WPA2/WPA3 with SAE (FT/SAE) and 6 of 6 with a WPA2 password (FT/PSK), in 0.32-0.42 s, 5 of 5 pings
+answered after each. `rmmod` put the words back, no oops. Without the patch no client joined either network while the controller
+offered FT/SAE in message 3; on WPA2/WPA3 the client left with reason 17.
+
+**From the start hook**, installed by the controller, same AP and module: loaded 02:44:32 UTC after a restart, the three words written, confirmed 02:46:03;
+free memory 147716 kB, 144552 kB before the module was ever there. 18 moves at 03:05-03:07 with traffic to the client: 6 of 6 FT/SAE on WPA3, 6 of 6
+FT/SAE on WPA2/WPA3, and 5 of 6 FT/PSK there; the sixth was a new sign-in of 1.28 s. After one FT/SAE move no ping of five was answered.
+The new sign-in: the client sent no 802.11r request. The loss: only with traffic from the client alone, in about one of four moves to 2.4 GHz, and the AP
+then counts one unencrypted frame of the client and nothing else (ControllerTesting, docs/firmware/lwapp-11r.md); not captured over the air.
+
+Not tried: other builds of 10.3.1; roaming between two patched APs.

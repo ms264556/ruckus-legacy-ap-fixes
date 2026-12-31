@@ -34,6 +34,7 @@ enum lwac_profile lwac_profile_from_str(const char *s)
 {
     if (!s) return LWAC_PROF_ZD1051;
     if (strcmp(s, "ul20015") == 0) return LWAC_PROF_UL20015;
+    if (strcmp(s, "ul20019") == 0) return LWAC_PROF_UL20019;
     if (strcmp(s, "zd1012") == 0) return LWAC_PROF_ZD1012;
     if (strcmp(s, "zd1031") == 0) return LWAC_PROF_ZD1031;
     if (strcmp(s, "zd9123") == 0) return LWAC_PROF_ZD9123;
@@ -45,6 +46,7 @@ enum lwac_profile lwac_profile_from_str(const char *s)
 enum lwac_profile lwac_profile_from_ver(const uint8_t ver[8])
 {
     if (ver[0] == 200 && ver[1] == 15) return LWAC_PROF_UL20015;
+    if (ver[0] == 200 && ver[1] == 19) return LWAC_PROF_UL20019;
     if (ver[0] == 10 && ver[1] == 1)   return LWAC_PROF_ZD1012;
     if (ver[0] == 10 && ver[1] == 3)   return LWAC_PROF_ZD1031;
     if (ver[0] == 9 && ver[1] == 12)   return LWAC_PROF_ZD9123;
@@ -56,6 +58,7 @@ const char *lwac_profile_name(enum lwac_profile p)
 {
     switch (p) {
     case LWAC_PROF_UL20015:     return "ul20015";
+    case LWAC_PROF_UL20019:     return "ul20019";
     case LWAC_PROF_ZD1012:      return "zd1012";
     case LWAC_PROF_ZD1031:      return "zd1031";
     case LWAC_PROF_ZD9123:      return "zd9123";
@@ -68,6 +71,7 @@ const char *lwac_profile_name(enum lwac_profile p)
 /*
  * SysInfo offsets of allow_all_ac (0x550 in 10.5.1) and keep_ac (0x551 in 10.5.1):
  *   - 10.5.1 / 200.15: 0x550, 0x551 (gaps in 200.15 start at 0x571)
+ *   - 200.19: +133 bytes (Add 0x0c, 4; Add 0x1a4, 129) -> 0x5d5, 0x5d6
  *   - 10.3.1: -64 bytes (Cut 0x164, 64) -> 0x510, 0x511
  *   - 10.1.2: -65 bytes (Cut 0x29, 2; Cut 0x164, 64; Add 0x319, 1) -> 0x50f, 0x510
  */
@@ -77,6 +81,8 @@ int lwac_sysinfo_keep_ac_offset(enum lwac_profile p, int *off_550, int *off_551)
     case LWAC_PROF_ZD1051:
     case LWAC_PROF_UL20015:
         *off_550 = 0x550; *off_551 = 0x551; return 0;
+    case LWAC_PROF_UL20019:
+        *off_550 = 0x5d5; *off_551 = 0x5d6; return 0;
     case LWAC_PROF_ZD1031:
         *off_550 = 0x510; *off_551 = 0x511; return 0;
     case LWAC_PROF_ZD1012:
@@ -133,40 +139,42 @@ int lwac_patch_sysinfo_keep_ac(uint8_t *elems, size_t len, enum lwac_profile p)
     return patched;
 }
 
-void lwac_hash_cfg_resp(const uint8_t *elems, size_t len, uint8_t out_hash[32])
+/* SysInfo.Time, seconds since 1970: the AP sets its clock by it. NULL when there is none */
+static uint8_t *sysinfo_time(uint8_t *elems, size_t len, enum lwac_profile p)
 {
-    uint8_t *tmp = malloc(len ? len : 1);
-    size_t pos = 0;
+    static const uint8_t vendor[4] = { 0x00, 0x16, 0x81, 0x68 };
+    size_t time_at = p == LWAC_PROF_UL20019 ? 0x10 : 0x0c, pos, sp;
+    for (pos = 0; pos + 3 <= len && pos + 3 + lw_be16(elems + pos + 1) <= len; pos += 3 + (size_t)lw_be16(elems + pos + 1)) {
+        uint8_t *v = elems + pos + 3;
+        size_t elen = lw_be16(elems + pos + 1);
+        if (elems[pos] != LWAPP_EL_VENDOR || elen < 8 || memcmp(v, vendor, 4) != 0)
+            continue;
+        for (sp = 4; sp + 4 <= elen; sp += 4 + (size_t)lw_be16(v + sp + 2))
+            if (lw_be16(v + sp) == 0x000a && sp + time_at + 4 <= elen)
+                return v + sp + time_at;
+    }
+    return NULL;
+}
+
+/* Of the AP's clock and the time the controller sent once the later: the clock may not be set yet */
+void lwac_set_sysinfo_time(uint8_t *elems, size_t len, enum lwac_profile p, uint32_t now)
+{
+    uint8_t *t = sysinfo_time(elems, len, p);
+    if (t && now > lw_be32(t))
+        lw_put_be32(t, now);
+}
+
+void lwac_hash_cfg_resp(const uint8_t *elems, size_t len, enum lwac_profile p, uint8_t out_hash[32])
+{
+    uint8_t *tmp = malloc(len ? len : 1), *t;
     if (!tmp) {
         lwac_sha256(elems, len, out_hash);
         return;
     }
     if (len)
         memcpy(tmp, elems, len);
-    while (pos + 3 <= len) {
-        uint8_t etype = tmp[pos];
-        uint16_t elen = lw_be16(tmp + pos + 1);
-        if (pos + 3 + elen > len)
-            break;
-        if (etype == LWAPP_EL_VENDOR && elen >= 8) {
-            uint8_t *v = tmp + pos + 3;
-            if (v[0] == 0x00 && v[1] == 0x16 && v[2] == 0x81 && v[3] == 0x68) {
-                size_t sp = 4;
-                while (sp + 4 <= elen) {
-                    uint16_t sid = lw_be16(v + sp);
-                    uint16_t slen = lw_be16(v + sp + 2);
-                    if (sid == 0x000a && sp + 0x10 <= elen) {
-                        memset(v + sp + 0x0c, 0, 4); /* ignore SysInfo.Time on reconnect */
-                        break;
-                    }
-                    if (sp + 4 + slen > elen)
-                        break;
-                    sp += 4 + slen;
-                }
-            }
-        }
-        pos += 3 + elen;
-    }
+    if ((t = sysinfo_time(tmp, len, p)) != NULL)
+        memset(t, 0, 4); /* another at every join */
     lwac_sha256(tmp, len, out_hash);
     free(tmp);
 }
@@ -198,6 +206,71 @@ int lwac_cache_note_vlan_keys(struct lwac_cache *c, uint8_t msg_type, const uint
     k->len = (uint16_t)len;
     memcpy(k->data, payload, len);
     return 1;
+}
+
+/* 1 when it is another plan than before. Elements LWAC_EL_PLAN and LWAC_EL_PLANNED */
+int lwac_cache_note_plan(struct lwac_cache *c, const uint8_t *p, size_t len)
+{
+    struct lwac_plan n;
+    size_t at;
+    int more = 0;
+    memset(&n, 0, sizeof(n));
+    for (at = 0; at + 3 <= len && at + 3 + lw_be16(p + at + 1) <= len; at += 3 + (size_t)lw_be16(p + at + 1)) {
+        const uint8_t *v = p + at + 3;
+        size_t l = lw_be16(p + at + 1);
+        if (p[at] == LWAC_EL_PLAN && l == 32) {
+            memcpy(n.id, v, 32);
+            n.known = 1;
+        } else if (p[at] == LWAC_EL_PLANNED && (n.count == LWAC_MAX_WLANS || l != 36)) {
+            more = 1;
+        } else if (p[at] == LWAC_EL_PLANNED) {
+            n.net[n.count].radio = v[0];
+            n.net[n.count].wlan_id = lw_be16(v + 1);
+            n.net[n.count].flags = v[35];
+            memcpy(n.net[n.count++].plain, v + 3, 32);
+        }
+    }
+    /* Half a plan would take the networks that are not in it off the air */
+    if (more)
+        memset(&n, 0, sizeof(n));
+    if ((!n.known && !more) || memcmp(&n, &c->plan, sizeof(n)) == 0)
+        return 0;
+    memcpy(&c->plan, &n, sizeof(n));
+    return 1;
+}
+
+/*
+ * Whether an AP without the controller may have a network as payload adds it. Without a plan every one. One that has changed since
+ * is better than none, but not an open one that is not open any more.
+ */
+enum lwac_plan_use lwac_cache_planned(const struct lwac_cache *c, uint8_t radio, uint16_t wid, const uint8_t *payload, size_t len)
+{
+    uint8_t h[32], plain[32];
+    int i;
+    if (!c->plan.known)
+        return LWAC_PLANNED;
+    for (i = 0; i < c->plan.count && (c->plan.net[i].radio != radio || c->plan.net[i].wlan_id != wid); i++) ;
+    if (i == c->plan.count || (c->plan.net[i].flags & LWAC_NET_TUNNEL))
+        return LWAC_NOT_PLANNED;
+    lwac_hash_wlan(payload, len, h, plain);
+    if (memcmp(c->plan.net[i].plain, plain, 32) == 0)
+        return LWAC_PLANNED;
+    /* Bit 0x10 of its capabilities: with a key */
+    return len >= 6 && !(payload[5] & 0x10) && !(c->plan.net[i].flags & LWAC_NET_OPEN) ? LWAC_NOT_PLANNED : LWAC_PLANNED_OTHERWISE;
+}
+
+static size_t put_plan(const struct lwac_plan *n, uint8_t *o)
+{
+    size_t at = 35;
+    int i;
+    o[0] = LWAC_EL_PLAN; lw_put_be16(o + 1, 32); memcpy(o + 3, n->id, 32);
+    for (i = 0; i < n->count; i++, at += 39) {
+        o[at] = LWAC_EL_PLANNED; lw_put_be16(o + at + 1, 36);
+        o[at + 3] = n->net[i].radio; lw_put_be16(o + at + 4, n->net[i].wlan_id);
+        memcpy(o + at + 6, n->net[i].plain, 32);
+        o[at + 38] = n->net[i].flags;
+    }
+    return at;
 }
 
 int lwac_cache_load(struct lwac_cache *c, const char *path)
@@ -259,7 +332,7 @@ int lwac_cache_load(struct lwac_cache *c, const char *path)
     c->profile = (enum lwac_profile)h.profile;
     c->cfg_resp_len = h.cfg_resp_len;
     memcpy(c->cfg_resp, body, h.cfg_resp_len);
-    lwac_hash_cfg_resp(c->cfg_resp, c->cfg_resp_len, c->cfg_resp_hash);
+    lwac_hash_cfg_resp(c->cfg_resp, c->cfg_resp_len, c->profile, c->cfg_resp_hash);
     off = h.cfg_resp_len;
     for (i = 0; i < h.wlan_count; i++) {
         uint8_t radio;
@@ -290,6 +363,10 @@ int lwac_cache_load(struct lwac_cache *c, const char *path)
     /* Keys per VLAN: message type (1) length (2) message; a file of before has none */
     while (off + 3 <= body_len) {
         uint16_t dlen = lw_be16(body + off + 1);
+        if (body[off] == LWAC_MSG_STORED && off + 3 + dlen <= body_len) {
+            lwac_cache_note_plan(c, body + off + 3, dlen);
+            break;
+        }
         if (dlen > LWAC_MAX_VLAN_KEYS || off + 3 + dlen > body_len)
             break;
         lwac_cache_note_vlan_keys(c, body[off], body + off + 3, dlen);
@@ -322,6 +399,8 @@ int lwac_cache_save(const struct lwac_cache *c, const char *path)
         if (c->vkeys[i].used)
             body_len += 3 + (size_t)c->vkeys[i].len;
     }
+    if (c->plan.known)
+        body_len += 3 + 35 + 39 * (size_t)c->plan.count;
     body = malloc(body_len ? body_len : 1);
     if (!body)
         return -1;
@@ -343,6 +422,11 @@ int lwac_cache_save(const struct lwac_cache *c, const char *path)
         lw_put_be16(body + off + 1, c->vkeys[i].len);
         memcpy(body + off + 3, c->vkeys[i].data, c->vkeys[i].len);
         off += 3 + (size_t)c->vkeys[i].len;
+    }
+    /* Last: v0.1.19 stops reading here */
+    if (c->plan.known) {
+        body[off] = LWAC_MSG_STORED;
+        lw_put_be16(body + off + 1, (uint16_t)put_plan(&c->plan, body + off + 3));
     }
     memset(&h, 0, sizeof(h));
     h.magic = CACHE_MAGIC;
@@ -376,19 +460,85 @@ int lwac_cache_save(const struct lwac_cache *c, const char *path)
     return 0;
 }
 
+/* 1 when it is another, 2 when only its time is, by more than a day: not a write to the flash at every join */
 int lwac_cache_set_cfg_resp(struct lwac_cache *c, const uint8_t *payload, size_t len)
 {
-    uint8_t hash[32];
+    uint8_t hash[32], *was, *is;
     if (len == 0 || len > LWAC_MAX_CFG_RESP)
         return -1;
-    lwac_hash_cfg_resp(payload, len, hash);
-    if (c->cfg_resp_len == len && memcmp(c->cfg_resp_hash, hash, 32) == 0)
-        return 0; /* unchanged */
+    lwac_hash_cfg_resp(payload, len, c->profile, hash);
+    if (c->cfg_resp_len == len && memcmp(c->cfg_resp_hash, hash, 32) == 0) {
+        was = sysinfo_time(c->cfg_resp, len, c->profile);
+        is = sysinfo_time((uint8_t *)payload, len, c->profile);
+        if (!was || !is || llabs((long long)lw_be32(is) - (long long)lw_be32(was)) <= 86400)
+            return 0;
+        memcpy(was, is, 4);
+        return 2;
+    }
     memcpy(c->cfg_resp, payload, len);
     c->cfg_resp_len = (uint32_t)len;
     memcpy(c->cfg_resp_hash, hash, 32);
     c->valid = 1;
     return 1; /* changed */
+}
+
+/*
+ * A port set since the Configure Response would be as before at the next start without the controller. 1 when it was another, -1 when
+ * it does not fit. Its length changes with the mesh settings; the response has a short vendor element as well.
+ */
+int lwac_cache_note_settings(struct lwac_cache *c, const uint8_t *p, size_t len)
+{
+    uint8_t was[32], *r = c->cfg_resp;
+    size_t at, to, own = 0, old = 0;
+    for (at = 0; at + 3 <= len && at + 3 + lw_be16(p + at + 1) <= len; at += 3 + (size_t)lw_be16(p + at + 1)) {
+        uint16_t l = lw_be16(p + at + 1);
+        if (p[at] != LWAC_EL_SETTINGS)
+            continue;
+        for (to = 0; to + 3 <= c->cfg_resp_len && to + 3 + lw_be16(r + to + 1) <= c->cfg_resp_len; to += 3 + (size_t)lw_be16(r + to + 1))
+            if (r[to] == LWAPP_EL_VENDOR && lw_be16(r + to + 1) > old) {
+                own = to + 3;
+                old = lw_be16(r + to + 1);
+            }
+        if (!own || c->cfg_resp_len - old + l > LWAC_MAX_CFG_RESP)
+            return -1;
+        memcpy(was, c->cfg_resp_hash, 32);
+        memmove(r + own + l, r + own + old, c->cfg_resp_len - own - old);
+        lw_put_be16(r + own - 2, l);
+        memcpy(r + own, p + at + 3, l);
+        c->cfg_resp_len = (uint32_t)(c->cfg_resp_len - old + l);
+        lwac_patch_sysinfo_keep_ac(r, c->cfg_resp_len, c->profile);
+        lwac_hash_cfg_resp(r, c->cfg_resp_len, c->profile, c->cfg_resp_hash);
+        return memcmp(was, c->cfg_resp_hash, 32) != 0;
+    }
+    return 0;
+}
+
+void lwac_hash_wlan(const uint8_t *payload, size_t len, uint8_t hash[32], uint8_t plain[32])
+{
+    uint8_t *m = malloc(len ? len : 1);
+    size_t p = 0;
+    lwac_sha256(payload, len, hash);
+    memset(plain, 0, 32);
+    if (!m)
+        return;
+    memcpy(m, payload, len);
+    while (p + 3 <= len) {
+        uint16_t el = lw_be16(m + p + 1);
+        uint8_t *v = m + p + 3;
+        if (p + 3 + el > len)
+            break;
+        if (m[p] == LWAPP_EL_ADD_WLAN && el >= 42 && lw_be32(v + 5) == 4) {
+            memset(v + 9, 0, 16);
+            v[41] = 0;
+        }
+        if (m[p] == LWAPP_EL_ADD_WLAN && el >= 91 && lw_be32(v + 54) == 8) {
+            memset(v + 58, 0, 16);
+            v[90] = 0;
+        }
+        p += 3 + (size_t)el;
+    }
+    lwac_sha256(m, len, plain);
+    free(m);
 }
 
 static void extract_wlan_keys(const uint8_t *payload, size_t len,
@@ -635,6 +785,8 @@ int lwac_auth_load(struct lwac_auth_db *db, const char *path)
                 db->has_profile = 1;
             } else if (strcmp(k, "ac_mac") == 0) {
                 db->has_ac_mac = parse_mac_str(v, db->ac_mac) == 0;
+            } else if (strcmp(k, "group_rekey") == 0) {
+                db->group_rekey_s = (uint32_t)strtoul(v, NULL, 10);
             } else if (strcmp(k, "blocked") == 0) {
                 if (db->mac_count < LWAC_MAX_MACS && parse_mac_str(v, db->macs[db->mac_count]) == 0)
                     db->blocked_count = ++db->mac_count;
@@ -816,13 +968,21 @@ int lwac_auth_load(struct lwac_auth_db *db, const char *path)
     return 0;
 }
 
-/* 0 for a blocked device, and for one that a network with an approved list does not name */
-int lwac_auth_admits(const struct lwac_auth_db *db, const struct lwac_wlan_auth *w, const uint8_t mac[6])
+int lwac_auth_blocked(const struct lwac_auth_db *db, const uint8_t mac[6])
 {
     int i;
     for (i = 0; i < db->blocked_count; i++)
         if (memcmp(db->macs[i], mac, 6) == 0)
-            return 0;
+            return 1;
+    return 0;
+}
+
+/* 0 for a blocked device, and for one that a network with an approved list does not name */
+int lwac_auth_admits(const struct lwac_auth_db *db, const struct lwac_wlan_auth *w, const uint8_t mac[6])
+{
+    int i;
+    if (lwac_auth_blocked(db, mac))
+        return 0;
     if (!w->approved_only)
         return 1;
     for (i = 0; i < w->approved_count; i++)

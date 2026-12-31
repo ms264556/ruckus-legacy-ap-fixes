@@ -55,6 +55,10 @@ jobs:
           ARCH=ppc  ./scripts/build.sh
           ARCH=arm  ./scripts/build.sh
           ARCH=arm44 ./scripts/build.sh
+          sh ./scripts/build-rxrate.sh mips ppc
+
+      - name: Test the receive-rate reader
+        run: sh ./tests/rxrate/run.sh
 
       - name: Test the mesh-gari hooks
         run: ./tests/mesh-gari/run.sh
@@ -88,6 +92,22 @@ jobs:
           ARCH=mips ./scripts/build-urlfilter.sh
           ARCH=ppc  ./scripts/build-urlfilter.sh
           ARCH=arm  ./scripts/build-urlfilter.sh
+
+      - name: Build the traffic engine for ZoneDirector 9.12.3
+        run: sh ./scripts/build-dpi.sh
+
+      - name: Test the traffic engine
+        run: sh ./tests/dpi/run.sh
+
+      - name: Build static iptables and dnsmasq
+        run: |
+          for arch in mips ppc; do
+            ARCH=$arch ./scripts/build-iptables.sh
+            ARCH=$arch ./scripts/build-dnsmasq.sh
+          done
+
+      - name: Test iptables and dnsmasq
+        run: sudo sh ./tests/gateway/run.sh
 
       - name: Build static rmc-radiusd
         env:
@@ -153,7 +173,15 @@ jobs:
           Each \`rmc-urlfilter-<arch>\` is a static stand-in for the URL filter agent
           that some SmartZone 3.6 images lack (src/urlfilter, musl, built here), and
           each \`rmc-dpi-shim-<arch>.so\` lets avpd run its web filter on 3.6 APs with
-          200 MB of RAM or less (src/urlfilter, no libc, built here). Each
+          200 MB of RAM or less (src/urlfilter, no libc, built here).
+          \`iptables-<arch>\` and \`dnsmasq-<arch>\` let an AP route whose firmware has
+          neither (GPL, musl, built here; \`iptables-src.tar.xz\` and
+          \`dnsmasq-src.tar.xz\` are their source, \`COPYING.iptables\` and
+          \`COPYING.dnsmasq\` their licences).
+          \`rmc_dpi-mips.ko\` and \`rmc-traffic-mips\` block content, count usage by
+          application and put calls and games first on ZoneDirector 9.12.3, whose
+          firmware has no engine for that (src/dpi, musl, built here). Each
+          \`rmc_rxrate-<arch>.ko\` tells what clients send at (src/common/rxrate.c). Each
           \`rmc-radiusd-<arch>\` is hostapd 2.11's RADIUS/EAP server, statically linked
           with wolfSSL 5.7 and musl, for checking WPA2/WPA3-Enterprise sign-ins on the
           AP itself (src/radiusd, built here). wolfSSL makes it GPL-2.0-or-later as a

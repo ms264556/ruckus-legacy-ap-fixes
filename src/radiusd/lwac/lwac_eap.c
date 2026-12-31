@@ -203,6 +203,16 @@ void lwac_eap_rx(struct lwac_app *app, const struct lwac_wlan_auth *w, struct lw
         ask_radius(app, w, s, eap, n);
 }
 
+/* Empty when there is none, or it does not fit */
+static void text_attr(struct radius_msg *m, uint8_t type, char *out, size_t cap)
+{
+    uint8_t *v = NULL;
+    size_t n = 0;
+    memset(out, 0, cap);
+    if (radius_msg_get_attr_ptr(m, type, &v, &n, NULL) == 0 && n < cap && !memchr(v, 0, n))
+        memcpy(out, v, n);
+}
+
 void lwac_eap_from_server(struct lwac_app *app, const uint8_t *buf, size_t len)
 {
     const uint8_t *secret = (const uint8_t *)app->auth.radius_secret;
@@ -244,6 +254,9 @@ void lwac_eap_from_server(struct lwac_app *app, const uint8_t *buf, size_t len)
         int vlan = 0, ok = w && k && k->recv && k->recv_len >= 32 && (!ft || (k->send && k->send_len >= 32));
         if (ok) {
             memcpy(s->pmk, ft ? k->send : k->recv, 32);
+            /* Under which account and as which state of it: the controller goes on with the client only while both are so */
+            text_attr(m, RADIUS_ATTR_USER_NAME, s->user, sizeof(s->user));
+            text_attr(m, RADIUS_ATTR_CLASS, s->cls, sizeof(s->cls));
             if (radius_msg_get_vlanid(m, &vlan, 0, NULL) > 0 && vlan != w->vlan) {
                 /* Another VLAN than the network's only where it has a group key, as the controller does */
                 int i;

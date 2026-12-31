@@ -129,6 +129,8 @@ for tool in cc ar ranlib; do
 done
 export ZIG_GLOBAL_CACHE_DIR=$WORK/zig-cache ZIG_LOCAL_CACHE_DIR=$WORK/zig-cache
 SIZE_FLAGS="-Os -ffunction-sections -fdata-sections"
+# Clang gives MIPS an unwind table for every function, which C does not use: 6 % of the packed file.
+[ "$ARCH" != mips ] || SIZE_FLAGS="$SIZE_FLAGS -fno-unwind-tables -fno-asynchronous-unwind-tables"
 
 # wolfSSL: static only, its hostapd profile, single-threaded (hostapd is; it also keeps out the 64-bit atomics 32-bit
 # MIPS and PowerPC lack), portable C, no tests or examples. PEAP and TTLS run TLS 1.2 (as the controller's own EAP server
@@ -156,6 +158,11 @@ cp -f hostapd/hostapd "$OUT/rmc-radiusd-$ARCH"
 # The same, gzipped as tightly as gzip allows (zopfli, deterministic): what an AP keeps on flash when the binary itself
 # does not fit, unpacked with gunzip or zlib's minigzip.
 zopfli -c --i100 "$OUT/rmc-radiusd-$ARCH" > "$OUT/rmc-radiusd-$ARCH.gz"
+# A ZF7962 has three free erase blocks of 256 kB behind its images: two are the program's, the third the kept list's (docs/dpi.md).
+if [ "$ARCH" = mips ] && [ "$(wc -c < "$OUT/rmc-radiusd-$ARCH.gz")" -gt 524288 ]; then
+    echo "error: rmc-radiusd-$ARCH.gz is $(wc -c < "$OUT/rmc-radiusd-$ARCH.gz") bytes, over the two flash blocks (524288) it has on a ZF7962" >&2
+    exit 1
+fi
 cp -f COPYING "$OUT/COPYING.hostapd"
 cp -f "$WORK/wolfssl-$WOLFSSL_VERSION-stable/COPYING" "$OUT/COPYING.wolfssl"
 cp -f "$(dirname "$ZIG")/lib/libc/musl/COPYRIGHT" "$OUT/COPYRIGHT.musl"

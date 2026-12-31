@@ -7,7 +7,11 @@
 #   ruckus-legacy-ap-fixes-<arch>-<ver>.tar.gz     module + hook.sh + manifest.env
 #   iperf3-<arch>, LICENSE.iperf3, COPYRIGHT.musl    static iperf3 (scripts/build-iperf3.sh), when built
 #   rmc-urlfilter-<arch>                           the uf_agent stand-in (scripts/build-urlfilter.sh), when built
+#   rmc_rxrate-<arch>.ko                           the receive-rate module, also in the tarball (scripts/build-rxrate.sh), where it is packaged
+#   rmc_dpi-mips.ko, rmc-traffic-mips              the traffic engine of ZoneDirector 9.12.3 (scripts/build-dpi.sh), when built
 #   rmc-dpi-shim-<arch>.so                         avpd's DPI memory-gate shim (scripts/build-urlfilter.sh), when built
+#   iptables-<arch>, dnsmasq-<arch>, their -src.tar.xz and COPYING files
+#                                                  what an AP needs to route (scripts/build-iptables.sh, build-dnsmasq.sh), when built
 #   rmc-radiusd-<arch>[.gz], rmc-radiusd-src.tar.xz, COPYING.hostapd, COPYING.wolfssl
 #                                                  hostapd's RADIUS server and its source (scripts/build-radiusd.sh), when built
 # plus a single release/SHA256SUMS over all of them. CI uploads release/,
@@ -36,6 +40,8 @@ emit() {
     ko=$DIST/$arch/wlanpatch-$arch.ko
     [ -f "$ko" ] || return 0
     cp -f "$ko" "$REL/wlanpatch-$arch.ko"
+    # The receive-rate module, where the bundle has it.
+    [ ! -f "$DIST/$arch/rmc_rxrate-$arch.ko" ] || cp -f "$DIST/$arch/rmc_rxrate-$arch.ko" "$REL/rmc_rxrate-$arch.ko"
     # Deterministic tarball of the install bundle.
     tar --sort=name --mtime="@$EPOCH" --owner=0 --group=0 --numeric-owner \
         -C "$DIST/$arch" -czf "$REL/ruckus-legacy-ap-fixes-$arch-$VER.tar.gz" .
@@ -60,6 +66,21 @@ for f in rmc-urlfilter-mips rmc-urlfilter-ppc rmc-urlfilter-arm rmc-dpi-shim-mip
     [ -f "$BASE/out/urlfilter/$f" ] || continue
     cp -f "$BASE/out/urlfilter/$f" "$REL/$f"
     echo "release asset: $f"
+done
+
+# The traffic engine for ZoneDirector 9.12.3 (scripts/build-dpi.sh), loose: the kernel module and its program, which links musl.
+for f in rmc_dpi-mips.ko rmc-traffic-mips; do
+    [ -f "$BASE/out/dpi/$f" ] || continue
+    cp -f "$BASE/out/dpi/$f" "$REL/$f"
+    echo "release asset: $f"
+done
+
+# iptables and dnsmasq for an AP that routes, loose, with their source (GPL) and licences; both link musl.
+for f in iptables/iptables-mips iptables/iptables-ppc iptables/iptables-src.tar.xz iptables/COPYING.iptables \
+         dnsmasq/dnsmasq-mips dnsmasq/dnsmasq-ppc dnsmasq/dnsmasq-src.tar.xz dnsmasq/COPYING.dnsmasq; do
+    [ -f "$BASE/out/$f" ] || continue
+    cp -f "$BASE/out/$f" "$REL/${f#*/}"
+    echo "release asset: ${f#*/}"
 done
 
 # hostapd's RADIUS server (scripts/build-radiusd.sh), loose, with its corresponding source (wolfSSL is GPL) and the

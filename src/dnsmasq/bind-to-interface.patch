@@ -1,0 +1,20 @@
+Changed for ruckus-legacy-ap-fixes, 2026-12-31. dnsmasq is GPL-2.0-only OR
+GPL-3.0-only, and so is this change.
+
+A socket on an interface's address takes what comes in on that interface only.
+Without it a host at the AP's cable reaches DNS on the LAN's address too, and
+kernel 2.6.32 cannot refuse that by a route.
+
+--- a/src/network.c
++++ b/src/network.c
+@@ -1193,6 +1193,10 @@
+ 	else if ((new = create_listeners(&iface->addr, iface->tftp_ok, dienow)))
+ 	  {
+ 	    new->iface = iface;
++	    { int *fd, *fds[] = { &new->fd, &new->tcpfd }; unsigned int i;
++	      for (i = 0; i < 2; i++)
++		if (*(fd = fds[i]) != -1 && setsockopt(*fd, SOL_SOCKET, SO_BINDTODEVICE, iface->name, strlen(iface->name) + 1) == -1)
++		  die(_("cannot bind to %s: %s"), iface->name, EC_BADNET); }
+ 	    new->next = daemon->listeners;
+ 	    daemon->listeners = new;
+ 	    iface->done = 1;

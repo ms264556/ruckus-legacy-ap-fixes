@@ -37,6 +37,7 @@ static void load_auth_and_sync_keys(struct lwac_app *app)
         if (w && wb->have_gtk) { w->has_gtk = 1; w->gtk_id = wb->gtk_id; memcpy(w->gtk, wb->gtk, 16); }
         if (w && wb->have_igtk) { w->has_igtk = 1; w->igtk_id = wb->igtk_id; memcpy(w->igtk, wb->igtk, 16); }
     }
+    lwac_group_sync(app, lwac_mono_ms());
 }
 
 int64_t lwac_mono_ms(void)
@@ -46,17 +47,44 @@ int64_t lwac_mono_ms(void)
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* The last events, for a look at what went on without the controller. In memory: LOG_BYTES and as much of the file before. */
+#define LOG_BYTES (32 * 1024)
+static FILE *g_log;
+static char g_log_path[64], g_log_old[68];
+
+int lwac_log_open(const char *path)
+{
+    int fd;
+    if (g_log)
+        fclose(g_log);
+    if (path != g_log_path)
+        snprintf(g_log_path, sizeof(g_log_path), "%s", path);
+    snprintf(g_log_old, sizeof(g_log_old), "%s.1", g_log_path);
+    rename(g_log_path, g_log_old);
+    fd = open(g_log_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    g_log = fd < 0 ? NULL : fdopen(fd, "w");
+    return g_log ? 0 : -1;
+}
+
 void lwac_log(int lvl, const char *fmt, ...)
 {
-    va_list ap;
+    FILE *out[2] = { stderr, g_log };
+    int64_t now;
+    int i;
     if (lvl > g_log_level)
         return;
-    fprintf(stderr, "lwac: ");
-    va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
-    va_end(ap);
-    fputc('\n', stderr);
-    fflush(stderr);
+    now = lwac_mono_ms();
+    for (i = 0; i < 2 && out[i]; i++) {
+        va_list ap;
+        fprintf(out[i], "%ld.%03d lwac: ", (long)(now / 1000), (int)(now % 1000)); /* as /proc/uptime: the clock may still be wrong */
+        va_start(ap, fmt);
+        vfprintf(out[i], fmt, ap);
+        va_end(ap);
+        fputc('\n', out[i]);
+        fflush(out[i]);
+    }
+    if (g_log && ftell(g_log) >= LOG_BYTES)
+        lwac_log_open(g_log_path);
 }
 
 void lwac_rand(uint8_t *buf, size_t len)
@@ -176,6 +204,7 @@ int rmc_lwac_main(int argc, char *argv[])
     signal(SIGHUP, on_hup);
     signal(SIGPIPE, SIG_IGN);
 
+    lwac_log_open(LWAC_DEF_LOG_PATH);
     lwac_cache_load(&app.cache, app.cache_path);
     load_auth_and_sync_keys(&app);
     if (app.upstream_ip && lwac_nb_open(&app.nb, app.upstream_ip) != 0)
@@ -184,11 +213,13 @@ int rmc_lwac_main(int argc, char *argv[])
         lwac_nb_close(&app.nb);
         return 1;
     }
+    if (app.nb.enabled && lwac_pass_open(&app.tr) == 0)
+        lwac_log(2, "the AP's uploads go on to %s:443", app.upstream_ip);
     write_pidfile(pidfile);
 
     while (!g_stop) {
-        struct pollfd fds[5];
-        int nfds = 0, idx_rad = -1, idx_sb0 = -1, idx_sb1 = -1, idx_nb0 = -1, idx_nb1 = -1, r;
+        struct pollfd fds[5 + LWAC_PASS_FDS];
+        int nfds = 0, npass, first, idx_rad = -1, idx_sb0 = -1, idx_sb1 = -1, idx_nb0 = -1, idx_nb1 = -1, r;
         int fd;
         fd = lwac_transport_fd(&app.tr, 0);
         if (fd >= 0) { idx_sb0 = nfds; fds[nfds].fd = fd; fds[nfds].events = POLLIN; nfds++; }
@@ -199,7 +230,15 @@ int rmc_lwac_main(int argc, char *argv[])
 
         if (app.radius_fd > 0) { idx_rad = nfds; fds[nfds].fd = app.radius_fd; fds[nfds].events = POLLIN; nfds++; }
 
+        first = nfds;
+        npass = lwac_pass_poll(&app.tr, fds + first);
+        nfds += npass;
+
         r = poll(fds, (nfds_t)nfds, 250);
+        if (r <= 0)
+            for (i = 0; i < nfds; i++)
+                fds[i].revents = 0;
+        lwac_pass_run(&app.tr, fds + first, npass, app.nb.online ? &app.nb.up_ctrl : NULL, lwac_mono_ms());
         if (g_reload) {
             g_reload = 0;
             load_auth_and_sync_keys(&app);
@@ -213,12 +252,16 @@ int rmc_lwac_main(int argc, char *argv[])
             if (idx_sb1 >= 0 && (fds[idx_sb1].revents & POLLIN))
                 lwac_transport_read(&app.tr, 1, on_sb_rx, &app);
             if (idx_nb0 >= 0 && (fds[idx_nb0].revents & POLLIN)) {
-                ssize_t n = recvfrom(app.nb.fd_ctrl, nb_buf, sizeof(nb_buf), 0, NULL, NULL);
-                if (n > 0) lwac_nb_handle_ctrl(&app, nb_buf, (size_t)n);
+                struct sockaddr_in src;
+                socklen_t sl = sizeof(src);
+                ssize_t n = recvfrom(app.nb.fd_ctrl, nb_buf, sizeof(nb_buf), 0, (struct sockaddr *)&src, &sl);
+                if (n > 0 && lwac_nb_is_from(&app.nb, &app.nb.up_ctrl, &src)) lwac_nb_handle_ctrl(&app, nb_buf, (size_t)n);
             }
             if (idx_nb1 >= 0 && (fds[idx_nb1].revents & POLLIN)) {
-                ssize_t n = recvfrom(app.nb.fd_data, nb_buf, sizeof(nb_buf), 0, NULL, NULL);
-                if (n > 0) lwac_nb_handle_data(&app, nb_buf, (size_t)n);
+                struct sockaddr_in src;
+                socklen_t sl = sizeof(src);
+                ssize_t n = recvfrom(app.nb.fd_data, nb_buf, sizeof(nb_buf), 0, (struct sockaddr *)&src, &sl);
+                if (n > 0 && lwac_nb_is_from(&app.nb, &app.nb.up_data, &src)) lwac_nb_handle_data(&app, nb_buf, (size_t)n);
             }
         }
         {
@@ -227,6 +270,7 @@ int rmc_lwac_main(int argc, char *argv[])
             lwac_nb_tick(&app, now);
             lwac_store_tick(&app, now);
             lwac_sta_tick(&app, now);
+            lwac_group_tick(&app, now);
         }
     }
 

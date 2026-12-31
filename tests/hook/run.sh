@@ -14,7 +14,7 @@ echo mips > "$T/machine"
 printf '#!/bin/sh\nkill $PPID\n' > "$T/bin/sleep"
 chmod 755 "$T/bin/"*
 echo module > "$T/base/m.ko"
-sed -e "s|^BASE=.*|BASE=$T/base|" -e "s|^VERSION=.*|VERSION=$T/version|" -e "s|^BSP=.*|BSP=$T/bsp|" -e "s|^RESTARTS=.*|RESTARTS=$T/restarts|" -e "s|^COUNTED=.*|COUNTED=$T/counted|" -e "s|^UPTIME=.*|UPTIME=$T/uptime|" -e "s|^MODULES=.*|MODULES=$T/modules|" -e "s|^DRIVER=.*|DRIVER=$T/wlan.ko|" "$HERE/../../deploy/hook.sh" > "$T/hook.body"
+sed -e "s|^BASE=.*|BASE=$T/base|" -e "s|^VERSION=.*|VERSION=$T/version|" -e "s|^BSP=.*|BSP=$T/bsp|" -e "s|^RESTARTS=.*|RESTARTS=$T/restarts|" -e "s|^COUNTED=.*|COUNTED=$T/counted|" -e "s|^UPTIME=.*|UPTIME=$T/uptime|" -e "s|^MODULES=.*|MODULES=$T/modules|" -e "s|^DRIVER=.*|DRIVER=$T/wlan.ko|" -e "s|^ATH=.*|ATH=$T/ath.ko|" -e "s|^RX_TRIED=.*|RX_TRIED=$T/rx.tried|" "$HERE/../../deploy/hook.sh" > "$T/hook.body"
 # Functions, because busybox ash runs its own applets before anything in PATH.
 { for c in insmod lsmod uname sleep; do echo "$c() { $T/bin/$c \"\$@\"; }"; done
   # "$T/driver.sha" stands for the hash of a vendor's driver, which is not in this repository.
@@ -94,7 +94,7 @@ sae "WPA3 on the second of a list"            "$LIST" 9.12.3.0.166 sae=1
 sae "WPA3 on a release's second driver"       "$LIST" 10.1.2.0.318 sae=1
 sae "no WPA3 on a build not in the list"      "$LIST" 9.12.3.0.170
 # The release's own SAE line against the five drivers that hold the words the module looks for.
-SHIPPED=$(sed -n 's/^emit mips .* \(9[^ ]*:[0-9a-f.,:]*\) 1$/\1/p' "$HERE/../../scripts/package.sh")
+SHIPPED=$(sed -n 's/^emit mips .* \(9[^ ]*:[0-9a-f.,:]*\) 1 \\$/\1/p' "$HERE/../../scripts/package.sh")
 echo ad4392d0ab5b67605fcd7b9ceaba30b5f80be6df0f6ffa0bb942a90923b64a25 > "$T/driver.sha"
 sae "shipped line: WPA3 on the ZF7962's 9.12.3 driver" "$SHIPPED" 9.12.3.0.166 sae=1
 echo d8595bbcaec78798053367a7866d795d8e456df63de7e3bbae72bb1affbab8ff > "$T/driver.sha"
@@ -320,4 +320,48 @@ start lasts "unknown" 1;             page "another module starts with it"       
 [ ! -e "$OFF" ] && echo "ok   without the old mark" || { echo "FAIL the old mark is still there"; fails=$((fails + 1)); }
 sed -i '$d' "$T/base/manifest.env"; echo 1 > "$OFF"
 start cut "kernel panic" 12;         page "a module without one gets no such word" yes yes
+
+# The rate module: after wlanpatch, on the named release and driver only, and out after a start that did not last.
+fresh; echo 10.1.2.0.318 > "$T/version"; echo rates > "$T/base/rx.ko"; echo ath > "$T/ath.ko"
+RXSHA=$(sha256sum "$T/base/rx.ko" | cut -d' ' -f1)
+{ echo "MODULE=m.ko"; echo "EXPECTED_SHA=$SHA"; echo "EXPECTED_KERNEL=2.6.32.24"; echo "WLAN=0"; echo "FIRMWARE=10.1.2.0.318,9.12.3.0.166"
+  echo "RXRATE_MODULE=rx.ko"; echo "RXRATE_SHA=$RXSHA"; echo "RXRATE=10.1.2.0.318:$(sha256sum "$T/ath.ko" | cut -d' ' -f1)"; } > "$T/base/manifest.env"
+# rate <name> <lasts|cut> <reason> <boot> <rate module loads: yes|no> [what the firmware noted]
+rate() {
+    rm -f "$T/rx.tried"
+    start "$2" "$3" "$4" "${6:-}"
+    n=0
+    while [ "$2" = lasts ] && [ -e "$T/base/rxrate.running" ] && [ $n -lt 50 ]; do /bin/sleep 0.1; n=$((n + 1)); done
+    has=no; grep -q rx.ko "$T/loaded" 2>/dev/null && has=yes
+    if [ "$has" = "$5" ]; then echo "ok   $1"; else echo "FAIL $1: rate module loaded=$has"; fails=$((fails + 1)); fi
+}
+rm -f "$T/base/rxrate.off" "$T/base/rxrate.running"
+rate "the rate module loads on its release and driver" lasts "user reboot" 5 yes
+echo other > "$T/ath.ko"
+rate "not on another driver of that release"  lasts "user reboot" 6 no
+echo ath > "$T/ath.ko"; echo 9.12.3.0.166 > "$T/version"
+rate "nor on a release it does not name"      lasts "user reboot" 7 no
+echo 10.1.2.0.318 > "$T/version"; echo other > "$T/base/rx.ko"
+rate "nor a file with another hash"           lasts "user reboot" 8 no
+echo rates > "$T/base/rx.ko"
+echo 10.3.1.0.45 > "$T/version"; cp "$T/base/manifest.env" "$T/m.env"; mv "$T/ath.ko" "$T/ath_pci.ko"
+sed -i 's/^FIRMWARE=.*/FIRMWARE=10.3.1.0.45,10.3.1.0.46/; s/^RXRATE=10.1.2.0.318/RXRATE=10.3.1.0.45/' "$T/base/manifest.env"
+rate "PowerPC's driver has another name"      lasts "user reboot" 8 yes
+echo 10.3.1.0.46 > "$T/version"
+rate "and another build of 10.3.1 is not it"  lasts "user reboot" 8 no
+mv "$T/ath_pci.ko" "$T/ath.ko"; mv "$T/m.env" "$T/base/manifest.env"; echo 10.1.2.0.318 > "$T/version"
+rate "a start that does not last"             cut "user reboot" 9 yes
+rate "is not followed by another load"        lasts "kernel panic" 10 no
+rate "nor is the one after"                   lasts "user reboot" 11 no
+rate "until a restart is ordered"             lasts "user reboot" 12 yes "$CLI"
+rate "a start cut short by an ordered restart" cut "user reboot" 13 yes
+rate "does not keep it out"                   lasts "user reboot" 14 yes "$CLI"
+rate "a failed start again"                   cut "user reboot" 15 yes
+echo newer > "$T/base/rx.ko"
+sed -i "s/^RXRATE_SHA=.*/RXRATE_SHA=$(sha256sum "$T/base/rx.ko" | cut -d' ' -f1)/" "$T/base/manifest.env"
+rate "another rate module is loaded anew"     lasts "kernel panic" 16 yes
+printf '#!/bin/sh\necho insmod "$@" >> "%s/loaded"\ncase "$1" in *rx.ko) exit 1 ;; esac\n' "$T" > "$T/bin/insmod"
+rate "a rate module that does not load"       lasts "user reboot" 17 yes
+is "leaves wlanpatch as it is" yes 0
+[ ! -e "$T/base/rxrate.running" ] && grep -q "did not load" "$T/base/hook.log" && echo "ok   and leaves no mark" || { echo "FAIL the mark of a failed load stayed"; fails=$((fails + 1)); }
 [ "$fails" = 0 ]

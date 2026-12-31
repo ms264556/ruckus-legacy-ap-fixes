@@ -35,7 +35,7 @@ check() {   # name path
 }
 
 for f in "$DIST"/*/hook.sh; do [ -f "$f" ] && check hook.sh "$f"; done
-for f in "$REL"/wlanpatch-*.ko "$REL"/iperf3-* "$REL"/rmc-*; do
+for f in "$REL"/wlanpatch-*.ko "$REL"/iperf3-* "$REL"/iptables-* "$REL"/dnsmasq-* "$REL"/rmc-* "$REL"/rmc_*; do
     [ -f "$f" ] || continue
     case "$f" in
         *.tar.xz) continue ;;

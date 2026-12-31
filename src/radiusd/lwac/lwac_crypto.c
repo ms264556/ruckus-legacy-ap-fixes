@@ -468,13 +468,12 @@ static void ft_kdf(const uint8_t key[32], const char *label, const uint8_t *ctx,
     }
 }
 
-/* 802.11r, FT-PSK and FT-SAE (ZdFtKeys.cs): PMK-R0, PMK-R1 and the PTK of the first association */
-int lwac_ft_ptk(const uint8_t xxkey[32], const uint8_t *ssid, size_t ssid_len, const uint8_t mdid[2],
-                const uint8_t *r0kh, size_t r0kh_len, const uint8_t r1kh[6], const uint8_t bssid[6], const uint8_t sta[6],
-                const uint8_t anonce[32], const uint8_t snonce[32],
-                uint8_t kck[16], uint8_t kek[16], uint8_t tk[16], uint8_t r1_name[16])
+/* 802.11r (ZdFtKeys.cs): PMKR0Name, PMK-R1 and PMKR1Name from the key the hierarchy starts from */
+int lwac_ft_r1(const uint8_t xxkey[32], const uint8_t *ssid, size_t ssid_len, const uint8_t mdid[2],
+               const uint8_t *r0kh, size_t r0kh_len, const uint8_t r1kh[6], const uint8_t sta[6],
+               uint8_t r0_name[16], uint8_t r1[32], uint8_t r1_name[16])
 {
-    uint8_t ctx[128], r0[48], r1[32], ptk[48], h[32];
+    uint8_t ctx[128], r0[48], h[32];
     size_t n = 0;
     if (ssid_len == 0 || ssid_len > 32 || r0kh_len == 0 || r0kh_len > 48)
         return -1;
@@ -487,7 +486,8 @@ int lwac_ft_ptk(const uint8_t xxkey[32], const uint8_t *ssid, size_t ssid_len, c
     ft_kdf(xxkey, "FT-R0", ctx, n, r0, 48);
     memcpy(ctx, "FT-R0N", 6);
     memcpy(ctx + 6, r0 + 32, 16);
-    lwac_sha256(ctx, 22, h);                       /* PMKR0Name */
+    lwac_sha256(ctx, 22, h);
+    memcpy(r0_name, h, 16);
     memcpy(ctx, "FT-R1N", 6);
     memcpy(ctx + 6, h, 16);
     memcpy(ctx + 22, r1kh, 6);
@@ -495,6 +495,17 @@ int lwac_ft_ptk(const uint8_t xxkey[32], const uint8_t *ssid, size_t ssid_len, c
     lwac_sha256(ctx, 34, h);
     memcpy(r1_name, h, 16);
     ft_kdf(r0, "FT-R1", ctx + 22, 12, r1, 32);     /* R1KH-ID, S1KH-ID */
+    forced_memzero(r0, sizeof(r0));
+    forced_memzero(ctx, sizeof(ctx));
+    return 0;
+}
+
+/* The PTK of a first association and of a fast transition alike */
+void lwac_ft_ptk_of_r1(const uint8_t r1[32], const uint8_t bssid[6], const uint8_t sta[6],
+                       const uint8_t anonce[32], const uint8_t snonce[32],
+                       uint8_t kck[16], uint8_t kek[16], uint8_t tk[16])
+{
+    uint8_t ctx[76], ptk[48];
     memcpy(ctx, snonce, 32);
     memcpy(ctx + 32, anonce, 32);
     memcpy(ctx + 64, bssid, 6);
@@ -503,10 +514,58 @@ int lwac_ft_ptk(const uint8_t xxkey[32], const uint8_t *ssid, size_t ssid_len, c
     memcpy(kck, ptk, 16);
     memcpy(kek, ptk + 16, 16);
     memcpy(tk, ptk + 32, 16);
-    forced_memzero(r0, sizeof(r0));
-    forced_memzero(r1, sizeof(r1));
     forced_memzero(ptk, sizeof(ptk));
+}
+
+int lwac_ft_ptk(const uint8_t xxkey[32], const uint8_t *ssid, size_t ssid_len, const uint8_t mdid[2],
+                const uint8_t *r0kh, size_t r0kh_len, const uint8_t r1kh[6], const uint8_t bssid[6], const uint8_t sta[6],
+                const uint8_t anonce[32], const uint8_t snonce[32],
+                uint8_t kck[16], uint8_t kek[16], uint8_t tk[16], uint8_t r1_name[16])
+{
+    uint8_t r0_name[16], r1[32];
+    if (lwac_ft_r1(xxkey, ssid, ssid_len, mdid, r0kh, r0kh_len, r1kh, sta, r0_name, r1, r1_name) != 0)
+        return -1;
+    lwac_ft_ptk_of_r1(r1, bssid, sta, anonce, snonce, kck, kek, tk);
+    forced_memzero(r1, sizeof(r1));
     return 0;
+}
+
+/* The MIC of an FT element, whose own MIC field counts as zero. seq: 5 in the Reassociation Request, 6 in the Response. */
+int lwac_ft_mic(const uint8_t kck[16], const uint8_t sta[6], const uint8_t bssid[6], uint8_t seq,
+                const uint8_t *rsne, size_t rsne_len, const uint8_t *mde, size_t mde_len,
+                const uint8_t *fte, size_t fte_len, const uint8_t *rsnxe, size_t rsnxe_len, uint8_t out[16])
+{
+    uint8_t m[13 + 4 * 257];
+    size_t n = 13;
+    if (fte_len < 84 || rsne_len > 257 || mde_len > 257 || fte_len > 257 || rsnxe_len > 257)
+        return -1;
+    memcpy(m, sta, 6);
+    memcpy(m + 6, bssid, 6);
+    m[12] = seq;
+    if (rsne_len) memcpy(m + n, rsne, rsne_len);
+    n += rsne_len;
+    if (mde_len) memcpy(m + n, mde, mde_len);
+    n += mde_len;
+    memcpy(m + n, fte, fte_len);
+    memset(m + n + 4, 0, 16);
+    n += fte_len;
+    if (rsnxe_len) memcpy(m + n, rsnxe, rsnxe_len);
+    n += rsnxe_len;
+    return lwac_aes_cmac128(kck, m, n, out);
+}
+
+/* The group key the AP makes for one VLAN (ZdVlanKeys.Gtk) */
+void lwac_vlan_gtk(const uint8_t master[32], const uint8_t nonce[32], const uint8_t vlan_key[32],
+                   const uint8_t bssid[6], uint16_t vlan, uint8_t gtk[16])
+{
+    char label[24];
+    uint8_t k[32], ctx[38];
+    snprintf(label, sizeof(label), "GMK for VLAN %u", (unsigned int)vlan);
+    lwapp_prf_sha1(master, 32, label, vlan_key, 32, k, 32);
+    memcpy(ctx, bssid, 6);
+    memcpy(ctx + 6, nonce, 32);
+    lwapp_prf_sha1(k, 32, "Group key expansion", ctx, sizeof(ctx), gtk, 16);
+    forced_memzero(k, sizeof(k));
 }
 
 int lwac_wpa_eapol_mic(enum lwac_akm akm, const uint8_t kck[16],

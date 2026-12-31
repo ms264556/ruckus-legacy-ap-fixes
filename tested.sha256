@@ -4,13 +4,17 @@
 # recorded; "not-run:<sha256>" holds for that build only.
 #
 # sha256 or not-run  file  where and when
-d33b10fd22962345ad57a720b833a67a81f43be7b98f9c9fe4a9e5bf6f705cc8  hook.sh  ZF7372 10.1.2, ZF7962 9.12.3 and 2.6, 2026-12-30
-799897ae4a0ed4fdb31f89a78fab3ed0541d1330a6d572d2cbe1084a7bb1ed6c  wlanpatch-mips.ko  ZF7962 9.12.3 with sae=1 and the guest page, ZF7372 10.1.2 with sae=1, ZF7962 2.6, 2026-12-30
-e74aad29426a8a5f46c21263ed29814a2d47e77e00af39097714df1f40f46ac1  rmc-radiusd-mips  ZF7962 9.12.3 and ZF7372 10.1.2, sign-in without the controller, 2026-12-31
+b264aa93e1f98893b1af650412249fd8b2bd03d8cfb80cf81767c4cb681786b8  hook.sh  ZF7962 9.12.3, ZF7372 10.1.2, R700 10.3.1, 2026-12-31
+deb4103d8fc0655c4479e3a07000065a38f0d13424c2744a01be03fd5cc35e90  wlanpatch-mips.ko  ZF7962 9.12.3 and ZF7372 10.1.2 with sae=1, WPA3 with 802.11r between the radios on 10.1.2, 2026-12-31
+52cae0044c831389d07fe42fed35bc4c5b834b9c3fecaca5d9a5783b860a75b7  rmc_rxrate-mips.ko  ZF7372 10.1.2, both radios, 2026-12-31
+1d21bbac9d72e7971e8af4a9cbd410a65509ddbc4e366bd845cc557486303317  rmc_dpi-mips.ko  ZF7962 9.12.3, blocking and counting, 2026-12-31
+51c917a0144897e38da25662fdd828f01fd1e0e17975a966db79948b5186682a  rmc-traffic-mips  ZF7962 9.12.3, blocking and counting, 2026-12-31
+f0691e191e1a8b0b2cc941100330d16d1b440fa22651a42b158edcf3e06047a8  rmc-radiusd-mips  ZF7962 9.12.3, sign-in and restart without the controller, 2026-12-31
 e92f8d0887c18907a92d4b83a6072bac2076c7804a217b3c8c6d65a294e54f11  rmc-urlfilter-mips  ZF7372 10.1.2, started by hand, 2026-12-28
-3adc03c9cf29d510f0170d65fa5155f9e5c73e832e90ea29042d2b5f2abbe99f  rmc-radiusd-arm  H510 10.5.1, R610 10.1.2 and Unleashed 200.15, sign-in without the controller, 2026-12-31
+b49a3c62cf49b53d0c6dd500ec68fd831073728f1617cb899a8e86683d66dd30  rmc-radiusd-arm  H510 10.5.1, sign-in and restart without the controller, 2026-12-31
 f4d6b79f4dfc534067547104c36c7300a024eaddc37830a56d7f53eb00271d38  wlanpatch-arm.ko  R510 5.2.2, 2026-12-28
-e36015a2853d52d254977da975f5f6331c462b70dd07a636a0848e2f434a6baa  wlanpatch-ppc.ko  R700 3.6.2, mesh-gari active, 2026-12-28
+4f9873a5ac1e26db727bd6ddca779168f061fb42540cc4eb760ba8213f27b24b  wlanpatch-ppc.ko  R700 10.3.1, WPA3 with 802.11r between its radios, 2026-12-31
+ada4c842b02778d66b4ba81d940727e42f1652b348fd65cad095e06cc5bc1c29  rmc_rxrate-ppc.ko  R700 10.3.1, both radios, 2026-12-31
 not-run  wlanpatch-arm44.ko  the controller installs no file for this architecture
 not-run:47a2118d0d6efd4f134f640fbd53ae6fca6b54311a2fc2d480c1940889ce693f  iperf3-arm  unchanged since v0.1.13
 not-run:2583dd6afbbd206ce48135cdbae0be6093ba1777e1731bd39c15b1ce9564b1ca  iperf3-mips  unchanged since v0.1.13
@@ -20,4 +24,8 @@ not-run:270fb500743f396d439db3a02f7737d543c4fc29f75032386e372b3ec67f3f24  rmc-dp
 not-run:1f1bf8583f2989b6d2376af0055294c28cc41b279a973e358722f637eab97c7e  rmc-dpi-shim-ppc.so  unchanged since v0.1.13
 575e26a88c615d6a3f19438b7e56943f5091da512723c6ec4cae1a67bf0662cb  rmc-urlfilter-ppc  R700 3.6.2, categories looked up on the AP, 2026-12-28
 9185fb03c1c98c7d03874f1dabaaff5a40d576439fdc61eaa92966ee71928d56  rmc-urlfilter-arm  R510 5.2.2, categories looked up on the AP, 2026-12-28
-cdf8c5afcf75a2eec1ce9994d5e1118b0d05e7744825906d196c3e70226f72f5  rmc-radiusd-ppc  R700 10.3.1, sign-in without the controller, 2026-12-31
+a0e1893c3527e5885fd62a5e3cc6adaa3eed68e3b9868576c8541907acbc2d3c  rmc-radiusd-ppc  R700 10.3.1, sign-in and restart without the controller, 2026-12-31
+f59f6f549042b307785624d1782882bcb40f16890a2179034d887230e9268a39  iptables-ppc  R700 10.3.1 as its Site's gateway, 2026-12-31
+55d22a4b7f2722f15e930a01ded9566bdf2c37f3dae69ae4ef4b662d6cf153ae  dnsmasq-ppc  R700 10.3.1 as its Site's gateway, 2026-12-31
+not-run:db04029c35500c538e09ad444da4296a2badc2640b8fdadc3a755b2d2e8f6dca  iptables-mips  under qemu only (tests/gateway); no controller uses it yet
+not-run:694c5eb8b83410644a1a28b1cac623fabc216f27a4098fb4ca583b13abc93f82  dnsmasq-mips  under qemu only (tests/gateway); no controller uses it yet

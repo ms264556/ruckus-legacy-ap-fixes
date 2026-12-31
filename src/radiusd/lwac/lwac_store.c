@@ -11,10 +11,12 @@
 #include "lwac.h"
 
 #define REC_HDR      13             /* time ms (8), length (4), message type (1) */
+#define HAND_WAIT_MS 10000
 #define MSG_BYTES    (4 * LWAC_FRAG_CHUNK)
 #define TICK_PACKETS 40             /* every TICK_MS: the controller takes some 250 a second from an AP */
 #define TICK_MS      200
 #define REC_MAX      (64 * 1024)
+#define REFUSAL_AGAIN_MS (600 * 1000LL)
 #define WORD_SCAN_AP 0x06000005u    /* neighbour networks: large, and of no use later */
 
 static size_t store_size(void)
@@ -115,6 +117,39 @@ void lwac_store_report(struct lwac_app *app, uint8_t type, const uint8_t *p, siz
     keep(app, type, p, len, now_ms);
 }
 
+/* A client refused while the controller is away, once per client and reason in ten minutes: one with a wrong password tries on. */
+void lwac_store_refusal(struct lwac_app *app, const struct lwac_wlan_auth *w, const uint8_t mac[6], enum lwac_refusal why, int64_t now_ms)
+{
+    struct lwac_refused *r = NULL;
+    uint8_t m[3 + 14 + LWAC_MAX_SSID];
+    size_t n = w->ssid_len <= LWAC_MAX_SSID ? w->ssid_len : 0;
+    int i;
+    for (i = 0; i < LWAC_REFUSED; i++) {
+        struct lwac_refused *k = &app->refused[i];
+        if (k->why == why && memcmp(k->mac, mac, 6) == 0) {
+            if (now_ms - k->at_ms < REFUSAL_AGAIN_MS)
+                return;
+            r = k;
+            break;
+        }
+        if (!r || (r->why && (!k->why || k->at_ms < r->at_ms)))
+            r = k;
+    }
+    r->why = (uint8_t)why;
+    memcpy(r->mac, mac, 6);
+    r->at_ms = now_ms;
+    m[0] = LWAC_EL_REFUSED;
+    lw_put_be16(m + 1, (uint16_t)(14 + n));
+    memcpy(m + 3, mac, 6);
+    memcpy(m + 9, w->bssid, 6);
+    m[15] = w->radio;
+    m[16] = (uint8_t)why;
+    memcpy(m + 17, w->ssid, n);
+    keep(app, LWAC_EL_REFUSED, m, 17 + n, now_ms);
+    lwac_log(2, "refused %02x:%02x:%02x:%02x:%02x:%02x wlan=%u radio=%u: %s", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], w->wlan_id, w->radio,
+             why == LWAC_REFUSED_PASSWORD ? "wrong password" : why == LWAC_REFUSED_BLOCKED ? "blocked" : "not approved");
+}
+
 /* The controller answered an echo sent at that time: it has what was sent before. */
 void lwac_store_confirmed(struct lwac_app *app, int64_t sent_ms)
 {
@@ -130,7 +165,8 @@ void lwac_store_confirmed(struct lwac_app *app, int64_t sent_ms)
 /* The controller is back. */
 void lwac_store_begin(struct lwac_app *app)
 {
-    app->store.state_held = 0;
+    app->store.state_held = app->store.hand_over = 0;
+    app->store.hand_by_ms = 0;
     app->store.sending = app->store.count > 0;
     app->store.next_ms = 0;
     if (app->store.sending)
@@ -138,8 +174,8 @@ void lwac_store_begin(struct lwac_app *app)
 }
 
 /*
- * The AP's Change State has the controller set its networks up anew, which signs the clients in again: the stored
- * reports are of the time before that, so they go first.
+ * The AP's Change State has the controller set its networks up anew, or go on with those the AP kept: the stored
+ * reports are of the time before that, so they go first, and then the hand-over.
  */
 void lwac_store_change_state(struct lwac_app *app)
 {
@@ -149,6 +185,20 @@ void lwac_store_change_state(struct lwac_app *app)
         app->store.state_held = 1;
         return;
     }
+    if (app->store.hand_over && lwac_group_changing(app)) {
+        /* Which keys the AP has is known once it answered: a second for ten networks */
+        int64_t now = lwac_mono_ms();
+        if (!app->store.hand_by_ms)
+            app->store.hand_by_ms = now + HAND_WAIT_MS;
+        if (now < app->store.hand_by_ms) {
+            app->store.state_held = 1;
+            return;
+        }
+    }
+    if (app->store.hand_over)
+        lwac_hand_over(app, lwac_mono_ms());
+    app->store.hand_by_ms = 0;
+    app->store.hand_over = 0;
     lwac_nb_send_encrypted(app, LWAPP_MSG_CHG_ST_REQ, app->nb.seq++, app->sb.chg_st_req, app->sb.chg_st_req_len);
 }
 
@@ -156,6 +206,10 @@ void lwac_store_tick(struct lwac_app *app, int64_t now_ms)
 {
     struct lwac_store *s = &app->store;
     size_t packets = 0;
+    if (app->nb.online && !s->sending && s->hand_by_ms && s->state_held) {
+        s->state_held = 0;
+        lwac_store_change_state(app);
+    }
     if (!app->nb.online || !s->sending || now_ms < s->next_ms)
         return;
     s->next_ms = now_ms + TICK_MS;

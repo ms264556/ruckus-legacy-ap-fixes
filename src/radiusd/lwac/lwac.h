@@ -20,6 +20,7 @@
 
 #include <net/if.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <time.h>
@@ -37,7 +38,7 @@
 #define LWAC_MAX_PAYLOAD      65536
 #define LWAC_MAX_CFG_RESP     32768
 #define LWAC_MAX_CFG_REQ      4096
-#define LWAC_MAX_WLANS        16
+#define LWAC_MAX_WLANS        32      /* the controller's 16 per radio */
 #define LWAC_MAX_WLAN_BLOB    4096
 #define LWAC_MAX_STAS         64
 #define LWAC_MAX_DPSK         256
@@ -47,7 +48,12 @@
 #define LWAC_DEF_SCRIPT_PATH  "/writable/rmc-radiusd/lwac.sh"
 #define LWAC_MAX_AID          512
 #define LWAC_MAX_VLAN_KEYS    160
-#define LWAC_MAX_EAPOL        448
+#define LWAC_MAX_EAPOL        512
+#define LWAC_MAX_PEERS        LWAC_MAX_AID
+#define LWAC_FT_PENDING       16
+#define LWAC_WATCH            16
+#define LWAC_REFUSED          32
+#define LWAC_DEF_LOG_PATH     "/tmp/rmc-lwac.log"
 #define LWAC_FTE_LEN          100
 #define LWAC_MAX_FRAGS        64
 #define LWAC_FRAG_CHUNK       985
@@ -62,7 +68,7 @@
 #define LWAC_MAX_PASS         64
 #define LWAC_MAX_RSN          64
 #define LWAC_MAX_HT_CAP       32
-#define LWAC_MAX_FT           128
+#define LWAC_MAX_FT           176
 #define LWAC_MAX_RATES        24
 
 /* LWAPP control flags & message types */
@@ -105,7 +111,31 @@
  */
 #define LWAC_MSG_STORED       0xf0
 #define LWAC_EL_STORED        0xf0
+#define LWAC_MSG_STORED_RSP   0xf1    /* to the controller: its plan came */
+#define LWAC_EL_PLAN          0xf5    /* empty: this program takes the plan. From the controller: a digest of the AP's settings (32) */
+#define LWAC_EL_PLANNED       0xf6    /* a network of it: radio (1), WLAN id (2), lwac_hash_wlan's plain (32), LWAC_NET_* (1) */
+#define LWAC_NET_OPEN         1
+#define LWAC_NET_TUNNEL       2       /* its traffic goes through the controller: without it there is none */
+#define LWAC_EL_SETTINGS      0xf7    /* with a plan: the vendor element of the Configure Response as it would be now, its ports changed since */
+#define LWAC_FILE_FOR         0xf1    /* first in lwac.replay: the digest of the settings it is for (32), the length of what follows (4) */
 #define LWAC_STORED_HDR       8
+/* Ours too, among the stored reports: a client refused meanwhile. MAC (6), BSSID (6), radio (1), why (1), SSID. */
+#define LWAC_EL_REFUSED       0xf1
+/*
+ * The hand-over, in messages of the same type right before the Change State: the AP kept its networks and its clients,
+ * and the controller goes on with them (ZdManagedApService.TakeOver.cs). The keys go the way the controller sends them.
+ * Network: radio (1), WLAN id (2), SHA-256 of its Add WLAN with the keys as zeros (32), GTK id (1) and GTK (16), IGTK id
+ * (1, 0 without) and IGTK (16), and where clients have VLANs of their own the number (1), key id (1) and keys (96) of them.
+ * Client: MAC (6), BSSID (6), association id (2), VLAN (2), AKM (1), flags (1: 1 signed in here, 2 with its keys, 4 with
+ * protected management frames), its age in ms (4), replay counter (8), KCK (16), KEK (16), the start of its passphrase
+ * key's SHA-256 (16), and the length (1) and text of its account's name and of the account's Class.
+ * End: how many networks (1) and clients (2) there were.
+ */
+#define LWAC_EL_NETWORK       0xf2
+#define LWAC_EL_CLIENT        0xf3
+#define LWAC_EL_HANDED        0xf4
+#define LWAC_MAX_USER         64
+#define LWAC_MAX_CLASS        32
 
 /* LWAPP elements */
 #define LWAPP_EL_RESULT       1
@@ -118,6 +148,7 @@
 #define LWAPP_EL_WLAN_RADIO   8
 #define LWAPP_EL_TX_POWER     12
 #define LWAPP_EL_CHG_STATE    26
+#define LWAPP_EL_ADMIN_STATE  27
 #define LWAPP_EL_ADD_MOBILE   29
 #define LWAPP_EL_DEL_MOBILE   30
 #define LWAPP_EL_AC_NAME      31
@@ -137,6 +168,7 @@
 #define LWAPP_EL_MGR_MGMT_V4  144
 #define LWAPP_EL_MGR_MGMT_V6  145
 #define LWAPP_EL_CFG_FRAG     252
+#define LWAPP_STATUS_DRIVER   0x4000 /* LWAPP header, bytes 4-5: the kernel handles the message before apmgr */
 #define LWAPP_EL_UPD_MOBILE   253
 
 /* WTP states */
@@ -164,6 +196,7 @@ enum lwac_profile {
     LWAC_PROF_ZD9123,
     LWAC_PROF_ZD983,
     LWAC_PROF_ZD983_EARLY,
+    LWAC_PROF_UL20019,
 };
 
 /* WLAN AKM / security modes */
@@ -190,6 +223,7 @@ enum lwac_wlan_sec {
 
 /* Monotonic clock helper (never wall clock - AP clock jumps on NTP/ZD sync) */
 int64_t lwac_mono_ms(void);
+int lwac_log_open(const char *path);
 void lwac_log(int lvl, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 void lwac_rand(uint8_t *buf, size_t len);
 uint32_t lwac_crc32(const uint8_t *buf, size_t len);
@@ -261,6 +295,17 @@ int lwac_ft_ptk(const uint8_t xxkey[32], const uint8_t *ssid, size_t ssid_len, c
                 const uint8_t *r0kh, size_t r0kh_len, const uint8_t r1kh[6], const uint8_t bssid[6], const uint8_t sta[6],
                 const uint8_t anonce[32], const uint8_t snonce[32],
                 uint8_t kck[16], uint8_t kek[16], uint8_t tk[16], uint8_t r1_name[16]);
+int lwac_ft_r1(const uint8_t xxkey[32], const uint8_t *ssid, size_t ssid_len, const uint8_t mdid[2],
+               const uint8_t *r0kh, size_t r0kh_len, const uint8_t r1kh[6], const uint8_t sta[6],
+               uint8_t r0_name[16], uint8_t r1[32], uint8_t r1_name[16]);
+void lwac_ft_ptk_of_r1(const uint8_t r1[32], const uint8_t bssid[6], const uint8_t sta[6],
+                       const uint8_t anonce[32], const uint8_t snonce[32],
+                       uint8_t kck[16], uint8_t kek[16], uint8_t tk[16]);
+int lwac_ft_mic(const uint8_t kck[16], const uint8_t sta[6], const uint8_t bssid[6], uint8_t seq,
+                const uint8_t *rsne, size_t rsne_len, const uint8_t *mde, size_t mde_len,
+                const uint8_t *fte, size_t fte_len, const uint8_t *rsnxe, size_t rsnxe_len, uint8_t out[16]);
+void lwac_vlan_gtk(const uint8_t master[32], const uint8_t nonce[32], const uint8_t vlan_key[32],
+                   const uint8_t bssid[6], uint16_t vlan, uint8_t gtk[16]);
 int lwac_wpa_eapol_mic(enum lwac_akm akm, const uint8_t kck[16],
                        const uint8_t *eapol, size_t len, uint8_t out[16]);
 int lwac_aes_key_wrap(const uint8_t kek[16], const uint8_t *plain, size_t plain_len, uint8_t *out);
@@ -299,6 +344,18 @@ struct lwac_ppp_ctx {
     int rx_esc, rx_in;
 };
 
+/* One connection of the AP to port 443, which goes on to the controller: [0] is the AP's end, [1] the controller's */
+#define LWAC_PASSES     8
+#define LWAC_PASS_BYTES 4096
+struct lwac_pass {
+    int used, connecting;
+    int fd[2];
+    uint8_t buf[2][LWAC_PASS_BYTES];    /* read from fd[i], for the other */
+    size_t at[2], len[2];
+    int eof[2], told[2];
+    int64_t moved_ms;
+};
+
 struct lwac_transport {
     enum lwac_mode mode;
     uint32_t local_ip_n;
@@ -315,6 +372,9 @@ struct lwac_transport {
     uint32_t last_ap_ip_n;
     uint16_t last_ap_cport;
     uint16_t last_ap_dport;
+    int pass_fd;                    /* takes the AP's connections to port 443 */
+    uint16_t pass_port;             /* in ppp mode the port it has on the AP's address, 0 without */
+    struct lwac_pass pass[LWAC_PASSES];
     /* Stats */
     unsigned long drop_fcs, drop_ip, icmp_echo, tx_err;
 };
@@ -326,6 +386,11 @@ int lwac_transport_fd(const struct lwac_transport *t, int which); /* 0=primary/c
 int lwac_transport_send(struct lwac_transport *t, int is_data, const uint8_t *buf, size_t len);
 typedef void (*lwac_rx_cb)(void *ctx, int is_data, const uint8_t *buf, size_t len);
 void lwac_transport_read(struct lwac_transport *t, int which, lwac_rx_cb cb, void *ctx);
+#define LWAC_PASS_FDS (1 + 2 * LWAC_PASSES)
+int lwac_pass_open(struct lwac_transport *t);
+int lwac_pass_turn(const struct lwac_transport *t, uint8_t *pkt, size_t len);
+int lwac_pass_poll(const struct lwac_transport *t, struct pollfd *fds);
+void lwac_pass_run(struct lwac_transport *t, const struct pollfd *fds, int n, const struct sockaddr_in *to, int64_t now_ms);
 
 /* Cache & auth config (lwac_cache.c) */
 struct lwac_wlan_blob {
@@ -354,6 +419,14 @@ struct lwac_vlan_keys {
     uint8_t data[LWAC_MAX_VLAN_KEYS];
 };
 
+/* What the controller is about to set on the AP: lwac.replay may be of before a change */
+#define LWAC_KEY_UPDATE (3 + 43 + 3 + 8)
+struct lwac_plan {
+    int known, count;
+    uint8_t id[32];
+    struct { uint8_t radio; uint16_t wlan_id; uint8_t plain[32], flags; } net[LWAC_MAX_WLANS];
+};
+
 struct lwac_cache {
     uint8_t valid;
     uint8_t ap_mac[6];
@@ -364,6 +437,7 @@ struct lwac_cache {
     uint8_t cfg_resp[LWAC_MAX_CFG_RESP];
     struct lwac_wlan_blob wlans[LWAC_MAX_WLANS];
     struct lwac_vlan_keys vkeys[LWAC_MAX_WLANS];
+    struct lwac_plan plan;
 };
 
 struct lwac_dpsk_entry {
@@ -424,6 +498,7 @@ struct lwac_auth_db {
     int has_profile;
     int has_ac_mac;
     uint8_t ac_mac[6];             /* the controller's: the AC address the AP knows, and 802.11r's key holder id */
+    uint32_t group_rekey_s;        /* how often the group keys are renewed; 0 = not on this release */
     uint32_t radius_ip_n;          /* the AP's own RADIUS server */
     uint16_t radius_port;
     char radius_secret[64];
@@ -432,19 +507,26 @@ struct lwac_auth_db {
     struct lwac_wlan_auth wlans[LWAC_MAX_WLANS];
 };
 
+int lwac_cache_note_plan(struct lwac_cache *c, const uint8_t *p, size_t len);
+enum lwac_plan_use { LWAC_NOT_PLANNED, LWAC_PLANNED_OTHERWISE, LWAC_PLANNED };
+enum lwac_plan_use lwac_cache_planned(const struct lwac_cache *c, uint8_t radio, uint16_t wid, const uint8_t *payload, size_t len);
 int lwac_cache_load(struct lwac_cache *c, const char *path);
 int lwac_cache_save(const struct lwac_cache *c, const char *path);
 int lwac_cache_set_cfg_resp(struct lwac_cache *c, const uint8_t *payload, size_t len);
+int lwac_cache_note_settings(struct lwac_cache *c, const uint8_t *payload, size_t len);
 int lwac_cache_upsert_wlan(struct lwac_cache *c, uint8_t radio, uint16_t wlan_id,
                            const uint8_t *payload, size_t len, int *out_changed, int *out_gtk_only);
 int lwac_cache_update_wlan_key(struct lwac_cache *c, uint8_t radio, uint16_t wlan_id,
                                const uint8_t *payload, size_t len, int *out_changed);
+/* SHA-256 of an Add WLAN, and the same with its group keys and their ids as zeros */
+void lwac_hash_wlan(const uint8_t *payload, size_t len, uint8_t hash[32], uint8_t plain[32]);
 int lwac_cache_note_vlan_keys(struct lwac_cache *c, uint8_t msg_type, const uint8_t *payload, size_t len);
 struct lwac_app;
 int lwac_cache_remove_wlan(struct lwac_cache *c, uint8_t radio, uint16_t wlan_id);
 void lwac_sync_wlan_keys(struct lwac_app *app, uint8_t radio, uint16_t wlan_id,
                          const uint8_t *payload, size_t len);
 int lwac_auth_load(struct lwac_auth_db *db, const char *path);
+int lwac_auth_blocked(const struct lwac_auth_db *db, const uint8_t mac[6]);
 int lwac_auth_admits(const struct lwac_auth_db *db, const struct lwac_wlan_auth *w, const uint8_t mac[6]);
 struct lwac_wlan_auth *lwac_auth_find_bssid(struct lwac_auth_db *db, const uint8_t bssid[6]);
 struct lwac_wlan_auth *lwac_auth_find_id(struct lwac_auth_db *db, uint8_t radio, uint16_t wlan_id);
@@ -457,7 +539,9 @@ int lwac_sysinfo_keep_ac_offset(enum lwac_profile p, int *off_550, int *off_551)
 /* Rewrites SysInfo 0x550=0, 0x551=1 in-place inside a 0x0b/0x0c element block (returns 1 if patched). */
 int lwac_patch_sysinfo_keep_ac(uint8_t *elems, size_t len, enum lwac_profile p);
 /* SHA-256 of 0x0b Configure Response with the 4-byte SysInfo.Time (sp+0x0c) masked out. */
-void lwac_hash_cfg_resp(const uint8_t *elems, size_t len, uint8_t out_hash[32]);
+void lwac_set_sysinfo_time(uint8_t *elems, size_t len, enum lwac_profile p, uint32_t now);
+void lwac_hash_cfg_resp(const uint8_t *elems, size_t len, enum lwac_profile p, uint8_t out_hash[32]);
+const uint8_t *lwac_ipc_body(const uint8_t *payload, size_t len, uint32_t *word, size_t *body_len);
 
 /* Station authenticator (lwac_sta.c) */
 enum lwac_sta_state {
@@ -467,6 +551,8 @@ enum lwac_sta_state {
     LWAC_STA_EAP,
     LWAC_STA_M1_SENT,
     LWAC_STA_M3_SENT,
+    LWAC_STA_FT_ADD,               /* moved here by a fast transition: Add Mobile is out, then its key */
+    LWAC_STA_FT_KEY,
     LWAC_STA_JOINED,
 };
 
@@ -508,6 +594,14 @@ struct lwac_sta_entry {
     uint8_t sta_rsn_len;
     uint8_t sta_rsn[LWAC_MAX_RSN];
     uint8_t ft_r1_name[16];
+    /* 802.11r keys that only this AP has (WPA3, 802.1X): the AKM the client joined with, for moves between its networks */
+    enum lwac_akm ft_akm;
+    int64_t ft_until_ms;
+    char user[LWAC_MAX_USER + 1], cls[LWAC_MAX_CLASS + 1]; /* 802.1X: the account the server named */
+    uint16_t m3_gen;               /* of the group keys message 3 or the fast transition gave it */
+    uint8_t mob_seq;               /* fast transition: of the message the AP has to answer */
+    uint8_t from_set, from_radio;  /* and the network it left on this AP */
+    uint16_t from_wlan, from_aid;
     uint8_t last_m3[LWAC_MAX_EAPOL];
     size_t last_m3_len;
     uint8_t last_m1[160];
@@ -515,6 +609,88 @@ struct lwac_sta_entry {
 };
 
 struct lwac_app;
+
+/*
+ * A client the AP has, whoever signed it in. With the keys of its EAPOL messages it can get new group keys: those of the
+ * clients that joined here, and of the ones the controller let in with a password that this AP has too.
+ */
+struct lwac_peer {
+    uint8_t used, radio, keyed;
+    uint8_t ours;                  /* not the controller's: it gets every new key from here */
+    uint8_t pmf, tries, silent;
+    uint8_t mac[6];
+    uint16_t wlan_id, aid, vlan;
+    uint16_t have, offer;          /* generation of the group keys it has, and of those it is asked to take */
+    enum lwac_akm akm;
+    uint8_t kck[16], kek[16];
+    uint64_t replay, from;
+    int64_t since_ms, next_ms;
+    uint8_t here;                  /* signed in by this program */
+    uint8_t pmk_hash[16];          /* which passphrase, on a passphrase network */
+    char user[LWAC_MAX_USER + 1], cls[LWAC_MAX_CLASS + 1];
+};
+
+struct lwac_gkeys {
+    uint8_t gtk_id, igtk_id, has_igtk;
+    uint8_t gtk[16], igtk[16];
+    uint16_t vk_len;               /* the message with the keys per VLAN, 0 without */
+    uint8_t vk[LWAC_MAX_VLAN_KEYS];
+};
+
+/* The group keys of one network, and their renewal: first its clients get the next keys, then the AP */
+enum lwac_net_phase { LWAC_NET_IDLE = 0, LWAC_NET_ASKING, LWAC_NET_CHANGING };
+struct lwac_net {
+    uint8_t used, radio;
+    enum lwac_net_phase phase;
+    uint8_t vk_number;             /* the controller's last number of the keys per VLAN */
+    uint16_t wlan_id, gen, next_gen;
+    struct lwac_gkeys cur, next;
+    int64_t since_ms, retry_ms;
+};
+
+struct lwac_rekey {
+    uint8_t step;                  /* on its way to the AP for nets[net]: 1 IGTK, 2 GTK, 3 keys per VLAN; 0 none */
+    uint8_t net, type, seq, tries;
+    uint8_t was_online;
+    uint16_t gen, renewed, kept;
+    int64_t sent_ms;
+};
+
+/* An answered 802.11r Authentication: its keys wait for the Reassociation Request on that BSS */
+struct lwac_ft_wait {
+    uint8_t used, mac[6], bssid[6];
+    enum lwac_akm akm;
+    uint8_t xxkey[32], r1_name[16], anonce[32], snonce[32], kck[16], kek[16], tk[16];
+    uint16_t vlan;
+    int64_t until_ms, ft_until_ms;
+};
+
+/* A sign-in the controller answers, as it passes through */
+struct lwac_watch {
+    uint8_t used, mac[6], bssid[6];
+    enum lwac_akm akm;
+    uint8_t pmf, have_anonce, have_keys, ft;
+    uint8_t anonce[32], kck[16], kek[16];
+    uint16_t vlan;
+    int64_t at_ms;
+};
+
+/* Why a client was refused, as the controller reads it */
+enum lwac_refusal { LWAC_REFUSED_PASSWORD = 1, LWAC_REFUSED_BLOCKED = 2, LWAC_REFUSED_NOT_APPROVED = 3 };
+struct lwac_refused {
+    uint8_t why, mac[6];           /* why 0: free */
+    int64_t at_ms;
+};
+
+struct lwac_peer *lwac_peer_find(struct lwac_app *app, const uint8_t mac[6]);
+void lwac_sta_watch(struct lwac_app *app, const uint8_t *dg, size_t len, int down);
+void lwac_sta_note_report(struct lwac_app *app, const uint8_t *payload, size_t len);
+void lwac_sta_mob_answer(struct lwac_app *app, uint8_t seq, const uint8_t *payload, size_t len);
+void lwac_group_sync(struct lwac_app *app, int64_t now_ms);
+void lwac_group_tick(struct lwac_app *app, int64_t now_ms);
+int lwac_group_changing(const struct lwac_app *app);
+void lwac_hand_over(struct lwac_app *app, int64_t now_ms);
+int lwac_group_answer(struct lwac_app *app, uint8_t msg_type, uint8_t seq, const uint8_t *payload, size_t len);
 
 void lwac_sta_note_mobile(struct lwac_app *app, const uint8_t *payload, size_t len);
 void lwac_sta_handle_data(struct lwac_app *app, const uint8_t *dgram, size_t len);
@@ -538,11 +714,14 @@ void lwac_eap_free(struct lwac_sta_entry *s);
 
 /* The controller's messages and commands of a join, after a restart without it (lwac_replay.c) */
 int lwac_replay_start(struct lwac_app *app);
-int lwac_replay_answer(struct lwac_app *app, uint8_t msg_type, uint8_t seq);
+void lwac_replay_finish(struct lwac_app *app);
+void lwac_replay_stop(struct lwac_app *app);
+int lwac_replay_answer(struct lwac_app *app, uint8_t msg_type, uint8_t seq, const uint8_t *payload, size_t len);
 void lwac_replay_tick(struct lwac_app *app, int64_t now_ms);
 
 /* The AP's reports while the controller is away (lwac_store.c) */
 void lwac_store_report(struct lwac_app *app, uint8_t type, const uint8_t *p, size_t len, int64_t now_ms);
+void lwac_store_refusal(struct lwac_app *app, const struct lwac_wlan_auth *w, const uint8_t mac[6], enum lwac_refusal why, int64_t now_ms);
 void lwac_store_confirmed(struct lwac_app *app, int64_t sent_ms);
 void lwac_store_begin(struct lwac_app *app);
 void lwac_store_change_state(struct lwac_app *app);
@@ -573,9 +752,12 @@ struct lwac_sb {
     uint32_t sid_u32;
     uint8_t auto_psk[32];
     uint8_t sec_info[38];
+    uint8_t join_sid[4];           /* of the keys: element 45 of the Join Request, on 200.19 another than the header's */
     uint8_t anonce[16];
     uint8_t xnonce[16];
     int have_xnonce;
+    uint8_t offer_ver[8];          /* firmware the controller offers the AP, told in its next join */
+    int offered;                   /* until the AP asks for that image */
     int keyed;
     struct lwac_keys keys;
     uint8_t out_seq;
@@ -598,23 +780,32 @@ struct lwac_sb {
     uint8_t applied_wlan_radio[LWAC_MAX_WLANS];
     uint16_t applied_wlan_id[LWAC_MAX_WLANS];
     uint8_t applied_wlan_hash[LWAC_MAX_WLANS][32];
+    uint8_t applied_wlan_plain[LWAC_MAX_WLANS][32];   /* with the keys as zeros */
+    int applied_wlan_sent[LWAC_MAX_WLANS];            /* 1 + the number of its message while that is not answered */
     /* In-flight Add WLAN waiting for southbound 0x26 Result=0 before committing */
     int pend_wlan_valid;
     uint8_t pend_wlan_seq;
     uint8_t pend_wlan_radio;
     uint16_t pend_wlan_id;
-    uint8_t pend_wlan_hash[32];
+    uint8_t pend_wlan_hash[32], pend_wlan_plain[32];
     int offline_replayed;
+    uint32_t radios_off;            /* bit per radio the last Configure Update took off the air */
+    uint8_t *off_upd;               /* the controller's message that did */
+    size_t off_upd_len;
 };
 
 int lwac_sb_send_encrypted(struct lwac_app *app, uint8_t msg_type, uint8_t seq,
                            const uint8_t *payload, size_t payload_len);
 int lwac_sb_send_mob_req(struct lwac_app *app, const uint8_t *elems, size_t elems_len);
+void lwac_sb_radio_states(const uint8_t *el, size_t len, uint32_t *off);
+int lwac_result_of(const uint8_t *payload, size_t len);
 void lwac_sb_handle_ctrl(struct lwac_app *app, const uint8_t *dgram, size_t len);
 void lwac_sb_handle_data(struct lwac_app *app, const uint8_t *dgram, size_t len);
+size_t lwac_cached_key(const struct lwac_app *app, const struct lwac_wlan_blob *wb, int nth, uint8_t upd[LWAC_KEY_UPDATE]);
 void lwac_sb_replay_offline_config(struct lwac_app *app);
 void lwac_sb_commit_applied_wlan(struct lwac_sb *sb, uint8_t radio, uint16_t wid,
-                                 const uint8_t hash[32]);
+                                 const uint8_t hash[32], const uint8_t plain[32]);
+void lwac_sb_leave(struct lwac_app *app);
 int lwac_build_disc_resp(const struct lwac_sb *sb, uint8_t seq, const uint8_t sid[4],
                          uint32_t peer_ip_n, uint8_t *out, size_t cap, size_t *out_len);
 
@@ -640,6 +831,10 @@ struct lwac_nb {
     uint8_t seq;
     int online;                     /* 1 when upstream is in RUN and answering Echo */
     int missed_echo;
+    int asked;                      /* a client waits for the controller, which has sent nothing since */
+    int probing;
+    int plan_came;                  /* on this session; an older controller sends none */
+    int told_other;
     int64_t next_action_ms;
     int64_t last_rx_ms;
     int64_t last_echo_sent_ms;
@@ -650,6 +845,7 @@ struct lwac_nb {
 int lwac_nb_open(struct lwac_nb *nb, const char *upstream_ip);
 void lwac_nb_close(struct lwac_nb *nb);
 void lwac_nb_reset(struct lwac_nb *nb);
+int lwac_nb_is_from(struct lwac_nb *nb, const struct sockaddr_in *want, const struct sockaddr_in *from);
 void lwac_nb_kick(struct lwac_nb *nb);
 void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dgram, size_t len);
 void lwac_nb_handle_data(struct lwac_app *app, const uint8_t *dgram, size_t len);
@@ -663,6 +859,8 @@ struct lwac_store {                 /* lwac_store.c */
     uint8_t *buf;
     size_t size, head, used, count;
     int sending, state_held;
+    int hand_over;                 /* the AP went on as it was: the controller is told before its Change State */
+    int64_t hand_by_ms;            /* no later than this, when the AP is changing its group keys; 0 while that is not so */
     int64_t next_ms;
 };
 
@@ -672,6 +870,7 @@ struct lwac_app {
     const char *peer_ip;
     const char *upstream_ip;
     const char *cache_path;
+    int unsaved;                    /* the controller was told that its settings are not kept */
     const char *auth_path;
     const char *replay_path;
     const char *script_path;
@@ -696,8 +895,14 @@ struct lwac_app {
     struct lwac_store store;
     int script_runs, script_pid;
     int64_t script_at_ms;
-    /* Association ids of the clients the controller let in: a client let in offline must not get one of theirs. */
-    struct { uint8_t mac[6]; uint8_t radio; } aids[LWAC_MAX_AID + 1];
+    struct lwac_peer peers[LWAC_MAX_PEERS];
+    int peer_top;                   /* none is used from here on */
+    int peers_lost;                 /* the table was full once: not every client is in it */
+    struct lwac_net nets[LWAC_MAX_WLANS];
+    struct lwac_rekey rekey;
+    struct lwac_ft_wait ft[LWAC_FT_PENDING];
+    struct lwac_watch watch[LWAC_WATCH];
+    struct lwac_refused refused[LWAC_REFUSED];
     /* Optional test hook: if non-NULL, overrides southbound/northbound packet sends in unit tests */
     int (*test_sb_send)(void *ctx, int is_data, const uint8_t *buf, size_t len);
     int (*test_nb_send)(void *ctx, int is_data, const uint8_t *buf, size_t len);

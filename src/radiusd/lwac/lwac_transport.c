@@ -42,6 +42,9 @@ struct rmc_npioctl { int protocol; int mode; };
 #endif
 #define RMC_PPP_IP      0x0021
 #define RMC_NPMODE_PASS 0
+#define PASS_PORT       443
+#define PASS_CONNECT_MS 5000
+#define PASS_IDLE_MS    60000
 
 static uint16_t ppp_fcs16(const uint8_t *buf, size_t len)
 {
@@ -340,6 +343,194 @@ static int open_udp_sock(const char *ip, uint16_t port)
     return s;
 }
 
+/* ---- The AP's connections to port 443 ---- */
+
+static void pass_end(struct lwac_pass *p, int reset)
+{
+    static const struct linger now = { 1, 0 };
+    if (!p->used)
+        return;
+    if (reset)
+        setsockopt(p->fd[0], SOL_SOCKET, SO_LINGER, &now, sizeof(now));
+    close(p->fd[0]);
+    close(p->fd[1]);
+    p->used = 0;
+}
+
+/*
+ * The AP's own firmware sends the output of its commands and its reports to port 443 of the address it is joined to. In
+ * ppp mode the AP's kernel ends the connection for us: see lwac_pass_turn.
+ */
+int lwac_pass_open(struct lwac_transport *t)
+{
+    struct sockaddr_in a;
+    socklen_t al = sizeof(a);
+    int one = 1, s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0)
+        return -1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = t->local_ip_n;
+    if (t->mode == LWAC_MODE_UDP) {
+        a.sin_addr.s_addr = t->peer_ip_n;
+        a.sin_port = htons(PASS_PORT);
+    }
+    if (bind(s, (struct sockaddr *)&a, sizeof(a)) < 0 || listen(s, LWAC_PASSES) < 0 ||
+        getsockname(s, (struct sockaddr *)&a, &al) < 0 || fcntl(s, F_SETFL, O_NONBLOCK) < 0) {
+        lwac_log(1, "port 443 is not passed on: %s", strerror(errno));
+        close(s);
+        return -1;
+    }
+    t->pass_fd = s;
+    t->pass_port = t->mode == LWAC_MODE_UDP ? 0 : ntohs(a.sin_port);
+    return 0;
+}
+
+/*
+ * A TCP packet of the AP for port 443 of our address goes back to the AP as one from our address to pass_port of its own,
+ * and the answer of that port as one from our port 443. 0 when the packet was one of these.
+ */
+int lwac_pass_turn(const struct lwac_transport *t, uint8_t *pkt, size_t len)
+{
+    size_t ihl = (size_t)(pkt[0] & 0x0f) * 4;
+    uint32_t from, to;
+    uint8_t *tcp = pkt + ihl;
+    if (!t->pass_port || lw_be16(pkt + 2) > len || lw_be16(pkt + 2) < ihl + 20 || (lw_be16(pkt + 6) & 0x3fff))
+        return -1;
+    len = lw_be16(pkt + 2);
+    memcpy(&from, pkt + 12, 4);
+    memcpy(&to, pkt + 16, 4);
+    if (from != t->local_ip_n || to != t->peer_ip_n)
+        return -1;
+    if (lw_be16(tcp + 2) == PASS_PORT)
+        lw_put_be16(tcp + 2, t->pass_port);
+    else if (lw_be16(tcp) == t->pass_port)
+        lw_put_be16(tcp, PASS_PORT);
+    else
+        return -1;
+    memcpy(pkt + 12, &to, 4);
+    memcpy(pkt + 16, &from, 4);
+    lw_put_be16(tcp + 16, 0);
+    lw_put_be16(tcp + 16, l4_csum(to, from, 6, tcp, len - ihl));
+    return 0;
+}
+
+int lwac_pass_poll(const struct lwac_transport *t, struct pollfd *fds)
+{
+    int i, k, n = 0;
+    if (t->pass_fd < 0)
+        return 0;
+    fds[n].fd = t->pass_fd;
+    fds[n++].events = POLLIN;
+    for (i = 0; i < LWAC_PASSES; i++)
+        for (k = 0; k < 2; k++) {
+            const struct lwac_pass *p = &t->pass[i];
+            short ev = 0;
+            if (p->used && p->connecting)
+                ev = k ? POLLOUT : 0;
+            else if (p->used)
+                ev = (short)((!p->eof[k] && !p->len[k] ? POLLIN : 0) | (p->len[!k] ? POLLOUT : 0));
+            /* An end with nothing to do is left out: its hang-up would be told in every round */
+            fds[n].fd = ev ? p->fd[k] : -1;
+            fds[n++].events = ev;
+        }
+    return n;
+}
+
+static void pass_accept(struct lwac_transport *t, const struct sockaddr_in *to, int64_t now_ms)
+{
+    struct sockaddr_in a, up;
+    socklen_t al = sizeof(a);
+    struct lwac_pass *p = NULL;
+    int i, s = accept(t->pass_fd, (struct sockaddr *)&a, &al);
+    if (s < 0)
+        return;
+    for (i = 0; i < LWAC_PASSES && !p; i++)
+        if (!t->pass[i].used)
+            p = &t->pass[i];
+    if (p) {
+        memset(p, 0, sizeof(*p));
+        p->used = 1;
+        p->fd[0] = s;
+        p->fd[1] = -1;
+        p->moved_ms = now_ms;
+        /* In ppp mode every connection of the AP comes from our address, and nobody else's does */
+        if (to && (t->mode == LWAC_MODE_UDP || a.sin_addr.s_addr == t->peer_ip_n) &&
+            (p->fd[1] = socket(AF_INET, SOCK_STREAM, 0)) >= 0 &&
+            fcntl(s, F_SETFL, O_NONBLOCK) == 0 && fcntl(p->fd[1], F_SETFL, O_NONBLOCK) == 0) {
+            up = *to;
+            up.sin_port = htons(PASS_PORT);
+            p->connecting = 1;
+            if (connect(p->fd[1], (struct sockaddr *)&up, sizeof(up)) == 0 || errno == EINPROGRESS)
+                return;
+        }
+        pass_end(p, 1);
+        return;
+    }
+    close(s);
+}
+
+/* False when the connection is over */
+static int pass_move(struct lwac_pass *p, const struct pollfd *fds, int64_t now_ms)
+{
+    int k;
+    if (p->connecting) {
+        int err = 0;
+        socklen_t el = sizeof(err);
+        if (!fds[1].revents)
+            return now_ms - p->moved_ms < PASS_CONNECT_MS;
+        if (getsockopt(p->fd[1], SOL_SOCKET, SO_ERROR, &err, &el) < 0 || err)
+            return 0;
+        p->connecting = 0;
+        p->moved_ms = now_ms;
+        return 1;
+    }
+    for (k = 0; k < 2; k++) {
+        if (!p->len[k] && !p->eof[k] && fds[k].revents) {
+            ssize_t n = read(p->fd[k], p->buf[k], sizeof(p->buf[k]));
+            if (n < 0 && errno != EAGAIN && errno != EINTR)
+                return 0;
+            if (n == 0)
+                p->eof[k] = 1;
+            if (n >= 0)
+                p->moved_ms = now_ms;
+            if (n > 0) {
+                p->at[k] = 0;
+                p->len[k] = (size_t)n;
+            }
+        }
+        if (p->len[k]) {
+            ssize_t n = write(p->fd[!k], p->buf[k] + p->at[k], p->len[k]);
+            if (n < 0 && errno != EAGAIN && errno != EINTR)
+                return 0;
+            if (n > 0) {
+                p->at[k] += (size_t)n;
+                p->len[k] -= (size_t)n;
+                p->moved_ms = now_ms;
+            }
+        }
+        if (p->eof[k] && !p->len[k] && !p->told[k]) {
+            shutdown(p->fd[!k], SHUT_WR);
+            p->told[k] = 1;
+        }
+    }
+    return !(p->told[0] && p->told[1]) && now_ms - p->moved_ms < PASS_IDLE_MS;
+}
+
+/* to: the controller, NULL while it is away: the AP is then refused at once instead of waiting for it */
+void lwac_pass_run(struct lwac_transport *t, const struct pollfd *fds, int n, const struct sockaddr_in *to, int64_t now_ms)
+{
+    int i;
+    if (n != LWAC_PASS_FDS)
+        return;
+    for (i = 0; i < LWAC_PASSES; i++)
+        if (t->pass[i].used && (!to || !pass_move(&t->pass[i], fds + 1 + 2 * i, now_ms)))
+            pass_end(&t->pass[i], !(t->pass[i].told[0] && t->pass[i].told[1]));
+    if (fds[0].revents)
+        pass_accept(t, to, now_ms);
+}
+
 int lwac_transport_open(struct lwac_transport *t, enum lwac_mode mode,
                         const char *local_ip, const char *peer_ip)
 {
@@ -350,6 +541,7 @@ int lwac_transport_open(struct lwac_transport *t, enum lwac_mode mode,
     if (inet_pton(AF_INET, local_ip, &t->local_ip_n) != 1 ||
         inet_pton(AF_INET, peer_ip, &t->peer_ip_n) != 1)
         return -1;
+    t->pass_fd = -1;
     t->last_ap_ip_n = t->local_ip_n;
     t->last_ap_cport = LWAC_CTRL_PORT;
     t->last_ap_dport = LWAC_DATA_PORT;
@@ -369,6 +561,11 @@ int lwac_transport_open(struct lwac_transport *t, enum lwac_mode mode,
 
 void lwac_transport_close(struct lwac_transport *t)
 {
+    int i;
+    for (i = 0; i < LWAC_PASSES; i++)
+        pass_end(&t->pass[i], 1);
+    if (t->pass_fd >= 0) { close(t->pass_fd); t->pass_fd = -1; }
+    t->pass_port = 0;
     if (t->fd_ctrl >= 0) { close(t->fd_ctrl); t->fd_ctrl = -1; }
     if (t->fd_data >= 0) { close(t->fd_data); t->fd_data = -1; }
     if (t->ppp.unit_fd >= 0) { close(t->ppp.unit_fd); t->ppp.unit_fd = -1; }
@@ -576,6 +773,14 @@ static void handle_ip_pkt(struct lwac_transport *t, const uint8_t *pkt, size_t l
         return;
     }
     if (pkt[9] == 6 && ihl + 20 <= len) {
+        static uint8_t turned[2048];
+        if (len <= sizeof(turned)) {
+            memcpy(turned, pkt, len);
+            if (lwac_pass_turn(t, turned, len) == 0) {
+                ppp_send_ip(&t->ppp, turned, len);
+                return;
+            }
+        }
         ppp_send_tcp_rst(&t->ppp, saddr, daddr, pkt, len, ihl);
         return;
     }

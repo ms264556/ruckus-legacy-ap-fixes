@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <string.h>
 
 #include "lwac.h"
@@ -92,6 +93,23 @@ int lwac_reasm_add(struct lwac_reasm *r, uint8_t msg_type, uint8_t seq,
     return 1;
 }
 
+/*
+ * The body of a Remote IPC message: vendor id, u16 5, u16 tag, u16 0, the module word at 10, the body's length, the body.
+ * Unleashed 200.19 has one more u32, 0, ahead of the length (an R650 on 200.19.7.112.382).
+ */
+const uint8_t *lwac_ipc_body(const uint8_t *payload, size_t len, uint32_t *word, size_t *body_len)
+{
+    const uint8_t *v = payload + 3;
+    size_t n, head = 18;
+    if (len < 3 + 18 || payload[0] != LWAPP_EL_VENDOR || (n = lw_be16(payload + 1)) < 18 || 3 + n > len)
+        return NULL;
+    if (n >= 22 && lw_be32(v + 14) != n - 18 && lw_be32(v + 18) == n - 22)
+        head = 22;
+    *word = lw_be32(v + 10);
+    *body_len = n - head;
+    return v + head;
+}
+
 /* ---- Southbound raw/encrypted senders ---- */
 
 static int sb_send_raw(struct lwac_app *app, const uint8_t *buf, size_t len)
@@ -101,7 +119,7 @@ static int sb_send_raw(struct lwac_app *app, const uint8_t *buf, size_t len)
         : lwac_transport_send(&app->tr, 0, buf, len);
 }
 
-static int sb_send_one_frag(struct lwac_app *app, uint8_t msg_type, uint8_t seq,
+static int sb_send_one_frag(struct lwac_app *app, uint8_t msg_type, uint8_t seq, uint16_t status,
                             const uint8_t *blk, size_t blk_len)
 {
     uint8_t dgram[2048], aad[8];
@@ -112,7 +130,7 @@ static int sb_send_one_frag(struct lwac_app *app, uint8_t msg_type, uint8_t seq,
     dgram[0] = LWAPP_CTRL_FLAGS;
     dgram[1] = 0;
     lw_put_be16(dgram + 2, (uint16_t)(total - 6));
-    dgram[4] = 0; dgram[5] = 0;
+    lw_put_be16(dgram + 4, status);
     dgram[6] = msg_type;
     dgram[7] = seq;
     lw_put_be16(dgram + 8, (uint16_t)enc_len);
@@ -127,6 +145,20 @@ static int sb_send_one_frag(struct lwac_app *app, uint8_t msg_type, uint8_t seq,
     return sb_send_raw(app, dgram, total);
 }
 
+/* The controller takes a radio off the air while its networks are being set */
+void lwac_sb_radio_states(const uint8_t *el, size_t len, uint32_t *off)
+{
+    size_t p;
+    for (p = 0; p + 3 <= len && p + 3 + lw_be16(el + p + 1) <= len; p += 3 + (size_t)lw_be16(el + p + 1)) {
+        if (el[p] != LWAPP_EL_ADMIN_STATE || lw_be16(el + p + 1) < 2 || el[p + 3] > 31)
+            continue;
+        if (el[p + 4] == 2)
+            *off |= 1u << el[p + 3];
+        else
+            *off &= ~(1u << el[p + 3]);
+    }
+}
+
 int lwac_sb_send_encrypted(struct lwac_app *app, uint8_t msg_type, uint8_t seq,
                            const uint8_t *payload, size_t payload_len)
 {
@@ -134,6 +166,12 @@ int lwac_sb_send_encrypted(struct lwac_app *app, uint8_t msg_type, uint8_t seq,
     size_t i;
     if (cnt > 255)
         return -1;
+    if (msg_type == LWAPP_MSG_CFG_UPD_REQ)
+        lwac_sb_radio_states(payload, payload_len, &app->sb.radios_off);
+    /* The AP's kernel takes a client's key and limits only from a message with this status and no fragment header, as the
+     * controller sends it; without them apmgr sets the key itself and never hands the speed limit to the shaper. */
+    if (msg_type == LWAPP_MSG_MOB_REQ && payload_len > 0 && cnt == 1)
+        return sb_send_one_frag(app, msg_type, seq, LWAPP_STATUS_DRIVER, payload, payload_len);
     for (i = 0; i < cnt; i++) {
         uint8_t blk[LWAC_FRAG_HDR_LEN + LWAC_FRAG_CHUNK];
         size_t off = i * LWAC_FRAG_CHUNK;
@@ -147,10 +185,20 @@ int lwac_sb_send_encrypted(struct lwac_app *app, uint8_t msg_type, uint8_t seq,
         blk[8] = (uint8_t)cnt;
         lw_put_le16(blk + 9, (uint16_t)(i == cnt - 1 ? 1 : 0)); /* LE 01 00 */
         if (flen) memcpy(blk + LWAC_FRAG_HDR_LEN, payload + off, flen);
-        if (sb_send_one_frag(app, msg_type, seq, blk, LWAC_FRAG_HDR_LEN + flen) != 0)
+        if (sb_send_one_frag(app, msg_type, seq, 0, blk, LWAC_FRAG_HDR_LEN + flen) != 0)
             return -1;
     }
     return 0;
+}
+
+/* On 200.19 the header has an id of its own, not the join's: an answer goes back under the one it was asked with */
+static void sb_answer_empty(struct lwac_app *app, uint8_t msg_type, uint8_t seq, const uint8_t sid[4])
+{
+    uint8_t own[4];
+    memcpy(own, app->sb.sid, 4);
+    memcpy(app->sb.sid, sid, 4);
+    lwac_sb_send_encrypted(app, msg_type, seq, NULL, 0);
+    memcpy(app->sb.sid, own, 4);
 }
 
 int lwac_sb_send_mob_req(struct lwac_app *app, const uint8_t *elems, size_t elems_len)
@@ -162,6 +210,21 @@ int lwac_sb_send_mob_req(struct lwac_app *app, const uint8_t *elems, size_t elem
     return lwac_sb_send_encrypted(app, LWAPP_MSG_MOB_REQ, seq, elems, elems_len);
 }
 
+/* The result code (element 1) of an answer; 0 when it has none */
+int lwac_result_of(const uint8_t *payload, size_t len)
+{
+    size_t p = 0;
+    while (p + 3 <= len) {
+        uint16_t l = lw_be16(payload + p + 1);
+        if (p + 3 + l > len)
+            break;
+        if (payload[p] == LWAPP_EL_RESULT && l == 4)
+            return lw_be32(payload + p + 3) != 0;
+        p += 3 + l;
+    }
+    return 0;
+}
+
 /* ---- Discovery Response builder (matching LwappAccessController.Join.cs) ---- */
 
 static size_t put_el(uint8_t *out, uint8_t type, const uint8_t *val, size_t len)
@@ -170,6 +233,12 @@ static size_t put_el(uint8_t *out, uint8_t type, const uint8_t *val, size_t len)
     lw_put_be16(out + 1, (uint16_t)len);
     memcpy(out + 3, val, len);
     return 3 + len;
+}
+
+/* The version the AP reads in its Discovery and Join Response: with another than its own it asks for that image */
+static const uint8_t *told_ver(const struct lwac_sb *sb)
+{
+    return sb->offered ? sb->offer_ver : sb->ap_ver;
 }
 
 int lwac_build_disc_resp(const struct lwac_sb *sb, uint8_t seq, const uint8_t sid[4],
@@ -207,7 +276,7 @@ int lwac_build_disc_resp(const struct lwac_sb *sb, uint8_t seq, const uint8_t si
     }
 
     memset(wtp_desc, 0, sizeof(wtp_desc));
-    memcpy(wtp_desc + 4, sb->ap_ver, 8);
+    memcpy(wtp_desc + 4, told_ver(sb), 8);
 
     out[0] = LWAPP_CTRL_FLAGS;
     out[1] = 0;
@@ -234,7 +303,7 @@ int lwac_build_disc_resp(const struct lwac_sb *sb, uint8_t seq, const uint8_t si
 }
 
 void lwac_sb_commit_applied_wlan(struct lwac_sb *sb, uint8_t radio, uint16_t wid,
-                                 const uint8_t hash[32])
+                                 const uint8_t hash[32], const uint8_t plain[32])
 {
     int i, slot = -1;
     for (i = 0; i < LWAC_MAX_WLANS; i++) {
@@ -251,21 +320,48 @@ void lwac_sb_commit_applied_wlan(struct lwac_sb *sb, uint8_t radio, uint16_t wid
         sb->applied_wlan_radio[slot] = radio;
         sb->applied_wlan_id[slot] = wid;
         memcpy(sb->applied_wlan_hash[slot], hash, 32);
+        memcpy(sb->applied_wlan_plain[slot], plain, 32);
     }
 }
 
-static void record_applied_wlan(struct lwac_sb *sb, uint8_t radio, uint16_t wid,
-                                const uint8_t *payload, size_t len)
+/* The answers to those networks: one that the AP refused it does not have */
+static void sent_answered(struct lwac_sb *sb, uint8_t seq, int refused)
 {
-    uint8_t h[32];
-    lwac_sha256(payload, len, h);
-    lwac_sb_commit_applied_wlan(sb, radio, wid, h);
+    int i;
+    for (i = 0; i < LWAC_MAX_WLANS; i++)
+        if (sb->applied_wlan_sent[i] == 1 + seq) {
+            sb->applied_wlan_sent[i] = 0;
+            if (refused) {
+                lwac_log(1, "the AP refused the network radio=%u id=%u", sb->applied_wlan_radio[i], sb->applied_wlan_id[i]);
+                sb->applied_wlan_valid[i] = 0;
+            }
+        }
+}
+
+/* The Update WLAN with a cached network's first or second key; 0 when it has none */
+size_t lwac_cached_key(const struct lwac_app *app, const struct lwac_wlan_blob *wb, int nth, uint8_t upd[LWAC_KEY_UPDATE])
+{
+    static const uint8_t cfg_cmp[8] = { 0x00, 0x16, 0x81, 0x68, 0x00, 0x03, 0x01, 0x00 };
+    uint8_t val[43];
+    /* The 9.12.3 AP numbers the group keys of clients' VLANs by the last key it got: that has to be the GTK */
+    int igtk = nth != (lwac_profile_from_ver(app->sb.ap_ver) == LWAC_PROF_ZD9123);
+    if (!(igtk ? wb->have_igtk : wb->have_gtk))
+        return 0;
+    memset(val, 0, sizeof(val));
+    val[0] = wb->radio;
+    lw_put_be16(val + 1, wb->wlan_id);
+    lw_put_be32(val + 3, igtk ? 8 : 4); /* BIP, CCMP */
+    memcpy(val + 7, igtk ? wb->igtk : wb->gtk, 16);
+    val[39] = igtk ? wb->igtk_id : wb->gtk_id;
+    lw_put_be16(val + 41, (uint16_t)((wb->radio == 0 ? 0x0421 : 0x0001) | 0x0010));
+    put_el(upd, LWAPP_EL_UPD_WLAN, val, sizeof(val));
+    put_el(upd + 3 + 43, LWAPP_EL_VENDOR, cfg_cmp, sizeof(cfg_cmp));
+    return LWAC_KEY_UPDATE;
 }
 
 void lwac_sb_replay_offline_config(struct lwac_app *app)
 {
     struct lwac_sb *sb = &app->sb;
-    int i;
     if (!app->cache.valid) {
         /* Minimal accepted Configure Response with Result Code 0 + bookkeeping */
         uint8_t min_cfg[4 + 3 + 4 + 3 + 8];
@@ -287,8 +383,9 @@ void lwac_sb_replay_offline_config(struct lwac_app *app)
         if (!cfg) return;
         memcpy(cfg, app->cache.cfg_resp, app->cache.cfg_resp_len);
         lwac_patch_sysinfo_keep_ac(cfg, app->cache.cfg_resp_len, app->cache.profile);
+        lwac_set_sysinfo_time(cfg, app->cache.cfg_resp_len, app->cache.profile, (uint32_t)time(NULL));
         lwac_sb_send_encrypted(app, LWAPP_MSG_CFG_RESP, app->pending_cfg_seq, cfg, app->cache.cfg_resp_len);
-        lwac_hash_cfg_resp(cfg, app->cache.cfg_resp_len, sb->applied_cfg_hash);
+        lwac_hash_cfg_resp(cfg, app->cache.cfg_resp_len, app->cache.profile, sb->applied_cfg_hash);
         sb->applied_cfg_valid = 1;
         free(cfg);
     }
@@ -297,52 +394,29 @@ void lwac_sb_replay_offline_config(struct lwac_app *app)
     sb->out_seq = 0;
     sb->offline_replayed = 1;
     if (lwac_replay_start(app) == 0) {
-        lwac_log(2, "southbound RUN (offline, with the controller's messages of a join)");
+        lwac_log(2, "southbound RUN (offline)");
         return;
     }
-    /* Replay cached 0x25 WLAN Configure Requests (+ Update WLAN for GTK/IGTK on ZD 10.1.2/9.x) */
-    for (i = 0; i < LWAC_MAX_WLANS; i++) {
-        struct lwac_wlan_blob *wb = &app->cache.wlans[i];
-        if (!wb->used) continue;
-        lwac_sb_send_encrypted(app, LWAPP_MSG_WLAN_REQ, sb->out_seq++, wb->data, wb->len);
-        record_applied_wlan(sb, wb->radio, wb->wlan_id, wb->data, wb->len);
-        if (wb->have_gtk || wb->have_igtk) {
-            static const uint8_t cfg_cmp[8] = { 0x00, 0x16, 0x81, 0x68, 0x00, 0x03, 0x01, 0x00 };
-            uint8_t upd[3 + 43 + 3 + 8], val[43];
-            if (wb->have_gtk) {
-                memset(val, 0, sizeof(val));
-                val[0] = wb->radio;
-                lw_put_be16(val + 1, wb->wlan_id);
-                lw_put_be32(val + 3, 4); /* CCMP */
-                memcpy(val + 7, wb->gtk, 16);
-                val[39] = wb->gtk_id;
-                lw_put_be16(val + 41, (uint16_t)((wb->radio == 0 ? 0x0421 : 0x0001) | 0x0010));
-                put_el(upd, LWAPP_EL_UPD_WLAN, val, sizeof(val));
-                put_el(upd + 3 + 43, LWAPP_EL_VENDOR, cfg_cmp, sizeof(cfg_cmp));
-                lwac_sb_send_encrypted(app, LWAPP_MSG_WLAN_REQ, sb->out_seq++, upd, sizeof(upd));
-            }
-            if (wb->have_igtk) {
-                memset(val, 0, sizeof(val));
-                val[0] = wb->radio;
-                lw_put_be16(val + 1, wb->wlan_id);
-                lw_put_be32(val + 3, 8); /* BIP */
-                memcpy(val + 7, wb->igtk, 16);
-                val[39] = wb->igtk_id;
-                lw_put_be16(val + 41, (uint16_t)((wb->radio == 0 ? 0x0421 : 0x0001) | 0x0010));
-                put_el(upd, LWAPP_EL_UPD_WLAN, val, sizeof(val));
-                put_el(upd + 3 + 43, LWAPP_EL_VENDOR, cfg_cmp, sizeof(cfg_cmp));
-                lwac_sb_send_encrypted(app, LWAPP_MSG_WLAN_REQ, sb->out_seq++, upd, sizeof(upd));
-            }
-        }
-    }
-    for (i = 0; i < LWAC_MAX_WLANS; i++)
-        if (app->cache.vkeys[i].used)
-            lwac_sb_send_encrypted(app, app->cache.vkeys[i].msg_type, sb->out_seq++,
-                                   app->cache.vkeys[i].data, app->cache.vkeys[i].len);
-    lwac_log(2, "southbound RUN (replayed cached 0x0b + WLANs offline)");
+    lwac_log(2, "southbound RUN (offline, without networks)");
 }
 
 /* ---- Southbound control message handler ---- */
+
+/*
+ * No answer to the AP's session any more: apmgr joins again within a minute or so and takes what only a join brings,
+ * another configuration or the offer of other firmware.
+ */
+void lwac_sb_leave(struct lwac_app *app)
+{
+    struct lwac_sb *sb = &app->sb;
+    sb->keyed = 0;
+    sb->have_xnonce = 0;
+    sb->state = LWAC_ST_IDLE;
+    sb->applied_cfg_valid = 0;
+    sb->chg_st_req_len = 0;
+    app->pending_cfg_resp = 0;
+    lwac_replay_stop(app);
+}
 
 static void on_disc_req(struct lwac_app *app, const uint8_t *dg, size_t len, uint8_t seq, uint32_t sid)
 {
@@ -403,7 +477,7 @@ static void on_join_req(struct lwac_app *app, const uint8_t *dg, size_t len, uin
     struct lwac_sb *sb = &app->sb;
     const uint8_t *el = dg + LWAC_CTRL_HDR_LEN;
     size_t elen = len - LWAC_CTRL_HDR_LEN, p = 0;
-    uint8_t req_sid[4], xnonce[16], has_x = 0;
+    uint8_t req_sid[4], xnonce[16], has_x = 0, has_sid = 0;
     uint8_t rk0[32], wire_anonce[16], wtp_desc[16], resp[256];
     size_t pos = LWAC_CTRL_HDR_LEN, rlen = 0;
     static const uint8_t rc0[4] = {0};
@@ -421,6 +495,9 @@ static void on_join_req(struct lwac_app *app, const uint8_t *dg, size_t len, uin
             has_x = 1;
         } else if (t == LWAPP_EL_WTP_DESC && l >= 12) {
             memcpy(sb->ap_ver, el + p + 3 + 4, 8);
+        } else if (t == LWAPP_EL_SESSION_ID && l == 4) {
+            memcpy(sb->join_sid, el + p + 3, 4);
+            has_sid = 1;
         }
         p += 3 + l;
     }
@@ -431,16 +508,18 @@ static void on_join_req(struct lwac_app *app, const uint8_t *dg, size_t len, uin
         sb->have_xnonce = 1;
     }
     lw_put_be32(req_sid, sid);
-    lwac_compute_rk0(sb->auto_psk, 32, req_sid, sb->ap_mac, sb->ac_mac, rk0);
+    if (!has_sid)
+        memcpy(sb->join_sid, req_sid, 4);
+    lwac_compute_rk0(sb->auto_psk, 32, sb->join_sid, sb->ap_mac, sb->ac_mac, rk0);
     lwac_aes_ecb_enc16(rk0, sb->anonce, wire_anonce);
     memset(wtp_desc, 0, sizeof(wtp_desc));
-    memcpy(wtp_desc + 4, sb->ap_ver, 8);
+    memcpy(wtp_desc + 4, told_ver(sb), 8);
 
     resp[0] = LWAPP_CTRL_FLAGS; resp[1] = 0; resp[4] = 0; resp[5] = 0;
     resp[6] = LWAPP_MSG_JOIN_RESP; resp[7] = seq;
     memcpy(resp + 10, req_sid, 4);
     pos += put_el(resp + pos, LWAPP_EL_RESULT, rc0, 4);
-    pos += put_el(resp + pos, LWAPP_EL_SESSION_ID, req_sid, 4);
+    pos += put_el(resp + pos, LWAPP_EL_SESSION_ID, sb->join_sid, 4);
     pos += put_el(resp + pos, LWAPP_EL_MGR_DATA_V4, (const uint8_t *)&app->tr.peer_ip_n, 4);
     pos += put_el(resp + pos, LWAPP_EL_ANONCE, wire_anonce, 16);
     pos += put_el(resp + pos, LWAPP_EL_WTP_DESC, wtp_desc, 16);
@@ -478,7 +557,7 @@ static void on_join_ack(struct lwac_app *app, const uint8_t *dg, size_t len, uin
     }
     if (!has_w || !sb->have_xnonce) return;
     lw_put_be32(req_sid, sid);
-    if (lwac_derive_session_keys(sb->auto_psk, 32, req_sid, sb->ap_mac, sb->ac_mac,
+    if (lwac_derive_session_keys(sb->auto_psk, 32, sb->join_sid, sb->ap_mac, sb->ac_mac,
                                  sb->anonce, sb->xnonce, wnonce, &keys) != 0)
         return;
     if (!lwac_verify_psk_mic(dg, len, keys.mic_key)) {
@@ -495,11 +574,16 @@ static void on_join_ack(struct lwac_app *app, const uint8_t *dg, size_t len, uin
     sb->applied_cfg_valid = 0;
     memset(sb->applied_wlan_valid, 0, sizeof(sb->applied_wlan_valid));
     sb->pend_wlan_valid = 0;
+    memset(sb->applied_wlan_sent, 0, sizeof(sb->applied_wlan_sent));
+    sb->radios_off = 0;
+    free(sb->off_upd);
+    sb->off_upd = NULL;
+    lwac_replay_stop(app);
 
     resp[0] = LWAPP_CTRL_FLAGS; resp[1] = 0; resp[4] = 0; resp[5] = 0;
     resp[6] = LWAPP_MSG_JOIN_CFM; resp[7] = seq;
     memcpy(resp + 10, sb->sid, 4);
-    pos += put_el(resp + pos, LWAPP_EL_SESSION_ID, sb->sid, 4);
+    pos += put_el(resp + pos, LWAPP_EL_SESSION_ID, sb->join_sid, 4);
     if (lwac_append_psk_mic(resp, pos, sizeof(resp), keys.mic_key, &rlen) == 0)
         sb_send_raw(app, resp, rlen);
     lwac_log(2, "southbound JoinAck verified (sid=%08x)", sid);
@@ -525,7 +609,7 @@ void lwac_sb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
     body = dg + LWAC_CTRL_HDR_LEN;
     sb->last_rx_ms = lwac_mono_ms();
     if (msg_type != LWAPP_MSG_ECHO_REQ && msg_type != LWAPP_MSG_REMOTE_IPC)
-        lwac_log(2, "sb rx type=0x%02x seq=%u elen=%u sid=%08x", msg_type, seq, elen, sid);
+        lwac_log(app->nb.online ? 3 : 2, "sb rx type=0x%02x seq=%u elen=%u sid=%08x", msg_type, seq, elen, sid);
 
     if (msg_type == LWAPP_MSG_DISC_REQ) { on_disc_req(app, dg, len, seq, sid); return; }
     if (msg_type == LWAPP_MSG_JOIN_REQ) { on_join_req(app, dg, len, seq, sid); return; }
@@ -563,6 +647,8 @@ void lwac_sb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
                 app->sb_cfg_req_at_ms = lwac_mono_ms();
             app->pending_cfg_resp = 1;
             app->pending_cfg_seq = seq;
+            memcpy(sb->sid, dg + 10, 4);
+            sb->sid_u32 = sid;
             if (app->nb.online || (app->nb.keyed && app->nb.state == LWAC_ST_CONFIG)) {
                 lwac_nb_send_encrypted(app, LWAPP_MSG_CFG_REQ, app->nb.seq++, full, full_len);
             } else if (!app->nb.enabled) {
@@ -572,13 +658,13 @@ void lwac_sb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
             }
         } else if (msg_type == LWAPP_MSG_ECHO_REQ) {
             sb->last_echo_ms = lwac_mono_ms();
-            lwac_sb_send_encrypted(app, LWAPP_MSG_ECHO_RSP, seq, NULL, 0);
+            sb_answer_empty(app, LWAPP_MSG_ECHO_RSP, seq, dg + 10);
         } else if (msg_type == LWAPP_MSG_CHG_ST_REQ) {
             if (full_len <= sizeof(sb->chg_st_req)) {
                 memcpy(sb->chg_st_req, full, full_len);
                 sb->chg_st_req_len = full_len;
             }
-            lwac_sb_send_encrypted(app, LWAPP_MSG_CHG_ST_RSP, seq, NULL, 0);
+            sb_answer_empty(app, LWAPP_MSG_CHG_ST_RSP, seq, dg + 10);
             lwac_store_change_state(app);
         } else if (msg_type == LWAPP_MSG_WTP_EVT_REQ) {
             /* Real ZD 10.5.1 sends no 0x0f WTP Event Response */
@@ -589,10 +675,14 @@ void lwac_sb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
                    msg_type == LWAPP_MSG_CLI_LIM_RSP ||
                    msg_type == LWAPP_MSG_IMG_RSP ||
                    msg_type == LWAPP_MSG_RESET_RSP) {
-            if (lwac_replay_answer(app, msg_type, seq)) {
+            if (lwac_replay_answer(app, msg_type, seq, full, full_len) || lwac_group_answer(app, msg_type, seq, full, full_len)) {
                 free(full);
                 return;
             }
+            if (msg_type == LWAPP_MSG_MOB_RSP)
+                lwac_sta_mob_answer(app, seq, full, full_len);
+            if (msg_type == LWAPP_MSG_WLAN_RSP)
+                sent_answered(sb, seq, lwac_result_of(full, full_len));
             if (msg_type == LWAPP_MSG_WLAN_RSP && sb->pend_wlan_valid && sb->pend_wlan_seq == seq) {
                 size_t rp = 0;
                 uint32_t rc_val = 0;
@@ -607,15 +697,18 @@ void lwac_sb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
                     rp += 3 + rl;
                 }
                 if (rc_val == 0)
-                    lwac_sb_commit_applied_wlan(sb, sb->pend_wlan_radio, sb->pend_wlan_id, sb->pend_wlan_hash);
+                    lwac_sb_commit_applied_wlan(sb, sb->pend_wlan_radio, sb->pend_wlan_id, sb->pend_wlan_hash, sb->pend_wlan_plain);
                 sb->pend_wlan_valid = 0;
             }
             /* Preserve exact seq so upstream LwappAccessController correlates request/response */
             if (app->nb.online)
                 lwac_nb_send_encrypted(app, msg_type, seq, full, full_len);
         } else if (msg_type == LWAPP_MSG_REMOTE_IPC) {
+            lwac_sta_note_report(app, full, full_len);
             lwac_store_report(app, msg_type, full, full_len, lwac_mono_ms());
         } else if (msg_type == LWAPP_MSG_IMG_REQ) {
+            /* Told once: after a failed download the AP goes on with its own firmware */
+            sb->offered = 0;
             if (app->nb.online)
                 lwac_nb_send_encrypted(app, msg_type, app->nb.seq++, full, full_len);
         }
@@ -623,9 +716,26 @@ void lwac_sb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
     }
 }
 
+/* A client's sign-in: authentication, (re)association or EAPOL */
+static int wants_answer(const uint8_t *dg, size_t len)
+{
+    static const uint8_t eapol[8] = { 0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e };
+    const uint8_t *f = dg + LWAC_DATA_HDR_LEN;
+    size_t at;
+    if (len < LWAC_DATA_HDR_LEN + 24)
+        return 0;
+    if (f[0] == 0xb0 || f[0] == 0x00 || f[0] == 0x20)
+        return 1;
+    at = LWAC_DATA_HDR_LEN + 24 + ((f[0] & 0x80) ? 4u : 0u);
+    return (f[0] & 0x4c) == 0x08 && len >= at + 8 && memcmp(dg + at, eapol, 8) == 0;
+}
+
 void lwac_sb_handle_data(struct lwac_app *app, const uint8_t *dg, size_t len)
 {
     if (app->nb.online) {
+        lwac_sta_watch(app, dg, len, 0);
+        if (wants_answer(dg, len))
+            app->nb.asked = 1;
         lwac_nb_send_data(app, dg, len);
         return;
     }

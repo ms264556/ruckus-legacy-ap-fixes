@@ -100,6 +100,7 @@ class Emu:
         uc.mem_write(self.STUB, b"\x03\xe0\x00\x08\x00\x00\x00\x00")
         uc.mem_map(self.SCRATCH & ~0xFFFFF, 0x200000)
         self.rodata = None
+        self.own = range(0)                      # the module's own routines: these calls are made
         self._mapped = set()
 
     def _relocate(self, c, code):
@@ -130,6 +131,11 @@ class Emu:
         uc.reg_write(M.UC_MIPS_REG_SP, self.SCRATCH + 0x100000)
         uc.reg_write(M.UC_MIPS_REG_RA, self.STUB)
         self._mapped = set()
+        if self.own:                             # they read the selector themselves
+            for page in {ca & ~0xFFF, (ca + len(rb) - 1) & ~0xFFF}:
+                uc.mem_map(page, 0x1000)
+                self._mapped.add(page)
+            uc.mem_write(ca, rb)
         self._fault = []
         self._guard = guard
 
@@ -149,6 +155,8 @@ class Emu:
                 return
             word = struct.unpack(">I", uc.mem_read(address, 4))[0]
             op, funct = word >> 26, word & 0x3F
+            if op == 0 and funct == 9 and uc.reg_read(M.UC_MIPS_REG_0 + (word >> 21 & 31)) in self.own:
+                return
             if op == 3 or (op == 0 and funct == 9):     # jal / jalr
                 a0 = uc.reg_read(M.UC_MIPS_REG_A0)
                 a1 = uc.reg_read(M.UC_MIPS_REG_A1)

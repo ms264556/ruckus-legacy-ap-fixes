@@ -133,13 +133,13 @@ for arch in mips ppc arm arm44; do ARCH=$arch ./scripts/build.sh; done
 
 The same toolchain always produces the same bytes; another compiler version does
 not. The tools have their own scripts (`scripts/build-iperf3.sh`,
-`build-urlfilter.sh` and `build-radiusd.sh`), which download a pinned Zig.
+`build-urlfilter.sh`, `build-iptables.sh`, `build-dnsmasq.sh` and `build-radiusd.sh`), which download a pinned Zig.
 
 | Path | Contents |
 |---|---|
 | `src/mips`, `src/ppc`, `src/arm`, `src/arm44` | the module for each CPU and kernel |
 | `src/common` | the patching and the mesh-gari hooks they share |
-| `src/urlfilter`, `src/radiusd` | the tools' own sources and patches |
+| `src/urlfilter`, `src/radiusd`, `src/dnsmasq` | the tools' own sources and patches |
 | `deploy` | the start script and its manifest |
 | `docs` | one page for each fix and tool |
 | `tests` | tests for mesh-gari and the guest-pass roles |
@@ -164,7 +164,8 @@ other machine code from the same source, so a local build does not count.
 
 The kernel modules are GPL-2.0-only. The tools' sources, scripts and docs are
 MIT. The released `iperf3` and `rmc-radiusd` files include other projects' code
-under their own licences, which ship beside them; `rmc-radiusd` is
+under their own licences, which ship beside them. `iptables` and `dnsmasq` are
+GPL, with their source in `iptables-src.tar.xz` and `dnsmasq-src.tar.xz`; `rmc-radiusd` is
 GPL-2.0-or-later as a whole, with its source in `rmc-radiusd-src.tar.xz`. See
 [NOTICE.md](NOTICE.md) for the details.
 

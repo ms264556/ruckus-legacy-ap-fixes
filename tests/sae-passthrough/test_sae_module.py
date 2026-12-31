@@ -64,6 +64,18 @@ SITES_9123 = [(0x16FE0, 0x14600040, 0x00000000), (0x16FD8, 0x10400011, 0x9662004
               (0x16FDC, 0x00000000, 0x1000FFA3), (0x57138, 0x000FAC06, 0x000FAC08),
               (0x0AB8C, 0x3C0306AC, 0x3C0308AC)]
 
+# The module's routines are MIPS code: here only their addresses count, and the interrupts are not ours to stop.
+FT_HOST = r"""
+#define ft_sae_beacon_1012 ((const u8 *)0x87b69a5cUL)
+#define ft_sae_beacon_9123 ((const u8 *)0x87b612c4UL)
+#define ft_sae_parse_1012  ((const u8 *)0xc0337ffcUL)
+#define ft_sae_parse_9123  ((const u8 *)0x87b68000UL)
+static u32 ft_irq_off(void) { return 0; }
+static void ft_irq_back(u32 status) { }
+"""
+FT_AT = {"ft_sae_beacon_1012": 0x87B69A5C, "ft_sae_beacon_9123": 0x87B612C4,
+         "ft_sae_parse_1012": 0xC0337FFC, "ft_sae_parse_9123": 0x87B68000}
+
 MAIN = r"""
 #include <stdio.h>
 #include <stdlib.h>
@@ -138,7 +150,7 @@ def harness_source():
     part = part.replace("static const struct edit ", "static struct edit ")
     swaps = "\n    ".join("to_target(%s, sizeof(%s) / sizeof(%s[0]));" % (n, n, n)
                           for n in re.findall(r"static struct edit (\w+)\[\]", part))
-    return '#define LITTLE 0\n#include "patch_engine.h"\n' + part + MAIN.replace("SWAPS", swaps)
+    return '#define LITTLE 0\n#include "patch_engine.h"\n' + FT_HOST + part + MAIN.replace("SWAPS", swaps)
 
 
 # The whole module: its rules, init_module() and cleanup_module(), with the kernel's side left out.
@@ -162,7 +174,8 @@ def source(arch):
 
 def whole_source(arch):
     text = source(arch)
-    part = text[re.search(r"/\* ---- rules?: ", text).start():].replace("static const struct edit ", "static struct edit ")
+    part = re.sub(r"/\* ---- code: ft-sae.*?(?=/\* ---- rules: sae)", lambda m: FT_HOST, text, flags=re.S)
+    part = part[re.search(r"/\* ---- rules?: ", part).start():].replace("static const struct edit ", "static struct edit ")
     swaps = "\n    ".join("to_target(%s, sizeof(%s) / sizeof(%s[0]));" % (n, n, n)
                           for n in re.findall(r"static struct edit (\w+)\[\]", part))
     main = MAIN.replace("SWAPS", swaps).replace("argc != 4", "argc < 4")
@@ -256,6 +269,27 @@ class SaeModule(unittest.TestCase):
                 self.assertEqual(patched[at:at + 4] != image[at:at + 4], bool(written), "%s %s 0x%x" % (what, how[1:], at))
             self.assertEqual(reverted, image, what)
 
+    def assert_roams(self, image, build, what):
+        """With sae=1 the two places of 802.11r are written after the seven words, and put back"""
+        want = bytearray(self.load(image)[3])
+        order = []
+        for rule, code in (rules.FT_9123 if build == "9.12.3" else rules.FT_1012):
+            start = rule.find(image)
+            self.assertIsNotNone(start, "%s %s" % (what, rule.name))
+            for off, stock, word in rules.ft_words(rule, FT_AT[code]):
+                have = struct.unpack_from(">I", image, start + off)[0]
+                self.assertTrue(have == stock or have >> 16 == stock >> 16 and rule.name == "ft-sae-beacon", "%s %s+%d" % (what, rule.name, off))
+                struct.pack_into(">I", want, start + off, word)
+                order.append((start + off, word))
+        _, writes, back, patched, reverted = self.load(image, self.whole, "1")
+        self.assertEqual(writes[-len(order):], order, what)
+        self.assertEqual(back[:len(order)], [(at, struct.unpack_from(">I", image, at)[0]) for at, _ in reversed(order)], what)
+        for at, _ in self.load(image, self.whole, "0")[1]:              # the fixes beside WPA3
+            want[at:at + 4] = patched[at:at + 4]
+        self.assertEqual(patched, bytes(want), what)
+        self.assertEqual(reverted, image, what)
+        return [at for at, _ in order]
+
     # ---- made-up images ----------------------------------------------------
 
     @staticmethod
@@ -348,6 +382,22 @@ class SaeModule(unittest.TestCase):
             self.assertEqual((result[0], len(writes)), (-5, 2 * words), name)
             self.assertEqual(patched, bytes(image), name)
 
+    def test_802_11r_for_wpa3(self):
+        for name, recv, parse in self.builds():
+            build = name.split()[0]
+            ft = [r.sig for r, _ in (rules.FT_9123 if build == "9.12.3" else rules.FT_1012)]
+            seven = [recv.sig, rules.RODATA.sig, parse.sig]
+            image = self.image(*seven, *ft)
+            at = self.assert_roams(image, build, name)
+            for stuck in range(8, 8 + len(at)):                         # a word that does not take: WPA3 stays, 802.11r goes
+                result, _, _, patched, reverted = self.load(image, self.whole, "1", str(stuck))
+                self.assertEqual((result[0], patched, reverted), (0, self.load(image)[3], image), "%s %d" % (name, stuck))
+            for places in (seven + ft[:1], seven + ft[1:], seven + ft + ft[:1]):
+                image = self.image(*places)
+                self.assertEqual(self.load(image, self.whole, "1")[3], self.load(image)[3], name)
+            image = self.image(*seven[1:], *ft)                         # no WPA3, no 802.11r for it
+            self.assertEqual(self.load(image, self.whole, "1")[3], image, name)
+
     def test_mixed_and_incomplete_places_are_refused(self):
         r1, r912 = rules.RECV[1].sig, rules.RECV_9123.sig
         p1, p912 = rules.PARSE.sig, rules.PARSE_9123.sig
@@ -385,6 +435,8 @@ class SaeModule(unittest.TestCase):
             self.assert_off_by_default(image, what)
             if what.startswith("9.12.3"):
                 self.assertEqual([(at, struct.unpack_from(">I", image, at)[0], word) for at, word in writes], SITES_9123)
+            roams = self.assert_roams(image, what.split()[0], what)
+            sys.stderr.write("\n  %s %s: 802.11r at %s" % (sha, what, " ".join("0x%x" % at for at in roams)))
             sys.stderr.write("\n  %s %s: 7 written at %s, none without sae=1, stock after revert" % (
                 sha, what, " ".join("0x%x" % at for at, _ in writes)))
         sys.stderr.write("\n")

@@ -136,9 +136,75 @@ static const struct rule rules[] = {
 };
 #define N_RULES (sizeof(rules) / sizeof(rules[0]))
 
+/* ---- rules: ft-sae (802.11r with WPA3 on 10.3.1) -------------------------- *
+ * 10.3.1's driver has SAE at key management bit 0x400 and no FT/SAE at all.  Bit 0x20000, Suite B with 192 bits
+ * (00-0F-AC:0C), is one that neither apmgr nor the controller sets; it becomes FT/SAE (:09).  It comes after SAE in the
+ * beacon, the order the controller has in message 3 of the handshake, which a client compares.  The index is FT/PSK's
+ * because ieee80211_recv_mgmt() refuses a request with a mobility domain with status 43 unless it is 3 or 4.
+ * All three words or none; the beacon's last, so that no client is offered what the driver does not take yet.
+ * Until the bit is set on an interface nothing differs: `iwpriv <if> ft_mdid N`, `ft 1`, `keymgtalgs 132096` (0x20400,
+ * WPA3) or 132116 (0x20414, WPA2/WPA3).
+ */
+static const u8 sig_ft_parse_suite[] = {
+    0x61, 0x39, 0x0f, 0x00, 0x60, 0x18, 0x0f, 0x00, 0x3d, 0x20, 0x0c, 0xac,
+    0x3c, 0x00, 0x0e, 0xac, 0x61, 0x37, 0x0f, 0x00, 0x60, 0x16, 0x0f, 0x00,
+};
+static const u8 msk_ft_parse_suite[] = {
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+};
+static const struct edit edit_ft_parse_suite[] = {
+    { 8, 0x3d200cacu, 0x3d2009acu },   /* lis   r9,0x0cac -> 0x09ac: the selector looked for is 00-0F-AC:09 */
+};
+static const u8 sig_ft_parse_index[] = {
+    0x4b, 0xff, 0xfd, 0x4c, 0x74, 0x0b, 0x00, 0x02, 0x41, 0x82, 0x00, 0x10,
+    0x38, 0x00, 0x00, 0x0c, 0x98, 0x1d, 0x00, 0x10, 0x4b, 0xff, 0xfd, 0x38,
+    0x74, 0x09, 0x00, 0x04,
+};
+static const u8 msk_ft_parse_index[] = {
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1,
+};
+static const struct edit edit_ft_parse_index[] = {
+    { 12, 0x3800000cu, 0x38000004u },   /* li    r0,12 -> 4: the index of a client with it */
+};
+static const u8 sig_ft_beacon[] = {
+    0x00, 0x0f, 0xac, 0x05, 0x00, 0x0f, 0xac, 0x06, 0x00, 0x0f, 0xac, 0x08,
+    0x00, 0x0f, 0xac, 0x0c, 0x00, 0x0f, 0xac, 0x12, 0x00, 0x0f, 0xac, 0x0e,
+};
+static const u8 msk_ft_beacon[] = {
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+};
+static const struct edit edit_ft_beacon[] = {
+    { 12, 0x000fac0cu, 0x000fac09u },   /* bit 0x20000 advertises FT/SAE */
+};
+static const struct rule ft_rules[] = {
+    { "ft-sae-parse-suite", sig_ft_parse_suite, msk_ft_parse_suite, sizeof(sig_ft_parse_suite), edit_ft_parse_suite, 1 },
+    { "ft-sae-parse-index", sig_ft_parse_index, msk_ft_parse_index, sizeof(sig_ft_parse_index), edit_ft_parse_index, 1 },
+    { "ft-sae-beacon", sig_ft_beacon, msk_ft_beacon, sizeof(sig_ft_beacon), edit_ft_beacon, 1 },
+};
+#define N_FT_RULES (sizeof(ft_rules) / sizeof(ft_rules[0]))
+
+/* Each place found once, with its stock or its patched word */
+static int ft_present(void)
+{
+    u32 i;
+
+    for (i = 0; i < N_FT_RULES; i++) {
+        const u8 *w = mp_find(&ft_rules[i], (const u8 *)wlan_base, (u32)wlan_size);
+        const struct edit *e = ft_rules[i].edits;
+
+        if (!w || (*(const volatile u32 *)(w + e->off) != e->stock && *(const volatile u32 *)(w + e->off) != e->patched))
+            return 0;
+    }
+    return 1;
+}
+
 int init_module(void)
 {
-    struct mp_tally t;
+    struct mp_tally t, ft = { 0, 0, 0, 0 };
 
     if (!wlan_base || !wlan_size)
         return -22;
@@ -147,11 +213,17 @@ int init_module(void)
     printk("wlanpatch: matched=%d written=%d already=%d failed=%d\n",
            t.matched, t.written, t.already, t.failed);
 
-    if (t.failed) {
+    if (ft_present()) {
+        mp_apply(ft_rules, N_FT_RULES, wlan_base, wlan_size, &ft);
+        printk("wlanpatch: ft-sae matched=%d written=%d already=%d failed=%d\n",
+               ft.matched, ft.written, ft.already, ft.failed);
+    }
+
+    if (t.failed || ft.failed) {
         mp_undo();
         return -5;
     }
-    if (!mg_start() && !t.matched)
+    if (!mg_start() && !t.matched && !ft.matched)
         return -19;
     return 0;
 }
@@ -159,5 +231,7 @@ int init_module(void)
 void cleanup_module(void)
 {
     mg_stop();
+    if (ft_present())
+        mp_revert(ft_rules, N_FT_RULES, wlan_base, wlan_size);
     mp_revert(rules, N_RULES, wlan_base, wlan_size);
 }

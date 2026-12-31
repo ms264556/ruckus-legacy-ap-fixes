@@ -4,10 +4,39 @@ On ZoneDirector and Unleashed firmware the controller answers every client that 
 that restarts has no networks. `rmc-radiusd lwac` runs on the AP between its LWAPP client and the controller.
 
 - **Controller there:** it passes everything on, both ways, and keeps the AP's configuration and networks in `lwac.cache`.
-- **Controller away** (four echoes without an answer, about a minute): it answers the AP and signs clients in: open, WPA2, WPA3, private
-  passwords, a first association with 802.11r, and 802.1X at the RADIUS server on the AP ([radius-server.md](radius-server.md)). Blocked
-  devices and those not on a network's approved list are refused. No fast transition from one AP to the next.
-- **Controller back:** its clients stay on, and the AP's reports of the meantime follow with their age, the newest kept in a ring.
+- **Controller away:** four echoes without an answer. They go out every 15 seconds, and every two while a client signs in or the AP is
+  being set up and the controller is silent: then it takes eight to ten seconds, and a gap of five changes nothing. Whatever the
+  controller sends on the encrypted session starts the count anew. From there the program answers the AP and signs clients
+  in: open, WPA2, WPA3, private passwords, 802.11r, and 802.1X at the RADIUS server on the AP ([radius-server.md](radius-server.md)).
+  Blocked devices and those not on a network's approved list are refused, and the controller is told afterwards, as of a wrong password:
+  once per client and reason in ten minutes. It also renews the group keys. Networks whose traffic goes through the controller are left out: the AP does not have them
+  then.
+- **The controller stops while it sets the AP's networks:** its radios are off then. The program sets the networks that are missing from
+  `lwac.replay`, the messages of the last join, and puts the radios on. Radios that are on stay on, and networks that are set keep their
+  keys. A file that is cut short is not used.
+- **The file is of before a change:** the controller tells the program what the AP is to have, before it sets the AP up or changes it, in
+  a message of type 0xf0: a digest of the settings, and one per network. A file for other settings is not used, nor a network that is
+  gone or goes through the controller. One that has changed comes from the cache, or as it was when the change had not arrived: the old
+  password or name is better than no Wi-Fi. An open network that is not open any more stays out. Without such a message, from an older controller, the file is used as it is after a
+  start, and on a running AP only while its radios are off or it has no network. When no file can be used, the networks come from the
+  cache, again only those of the plan. After a changed Configure Response no file is used until the next message.
+- **Ethernet ports** are set in the Configure Response. Once the AP was reached with new port settings, the controller sends that part
+  again with the message above (element 0xf7) until the program has stored it, so that a start without the controller does not open a port that is closed since. Until
+  then, up to about 90 seconds after a change, such a start has the ports of before.
+- **A controller with several addresses** answers an AP from the address the AP asked. On Windows the system chooses the address, and
+  the program ignores an answer from another one: there the AP has to be given the address the system answers from.
+- **The clock** of an AP that starts without the controller is set to its own time or the last the controller sent, whichever is later.
+  The stored one is renewed at a join when it is more than a day off.
+- **Port 443** of the program's address goes on to the controller's: the AP's firmware sends the output of its commands and its reports
+  there. No other port does.
+- **Controller back:** the AP's reports of the meantime follow with their age, the newest kept in a ring. Then the program hands over
+  the networks and clients it has, in LWAPP messages of its own (type 0xf0) on the encrypted session: a hash of each network's
+  configuration, its group keys, and per client its association and the keys of its EAPOL messages. A controller that knows them and
+  would send the same configuration goes on with the clients. Otherwise it sets the networks up anew, with the radios off meanwhile.
+- **Another configuration than the AP runs, or other firmware on offer:** the program leaves the AP's session unanswered. The AP joins
+  again within about a minute and a half and takes it then. In v0.1.19 the AP is not told of the firmware.
+- **The AP joined the controller itself:** the program does not join for an AP it has not heard for 45 seconds, or the two take the
+  session from each other in turn.
 
 It needs one join with the controller first. An AP uses it from its first restart after it got it: it reads the controller's address
 at a start only, and that is the program's address then, with the controller's own as the second.
@@ -17,11 +46,100 @@ rmc-radiusd lwac --mode ppp --local-ip 169.254.18.1 --peer-ip 169.254.18.2 --ups
 rmc-radiusd lwac --mode udp --local-ip 127.0.0.2 --peer-ip 127.0.0.2 --upstream CONTROLLER --cache FILE --auth-conf FILE         Unleashed firmware
 ```
 
+- `/tmp/rmc-lwac.log`, and `.1` with what was before, 32 KB each: what went on, in seconds since the AP started. No keys or passwords.
 - `SIGHUP` reads the settings again. Never end it while `ppp0` is up: that kernel then waits for the interface forever.
 - The kernel of the R700 (PowerPC, 10.3.1) stops when a packet for the AP comes in on `ppp0`. There the program sends to the AP over a
   raw socket, and `ppp0` has the other direction only.
+
+## Firmware upgrades
+
+The AP fetches the image from the address it is joined to. That is the program, which serves none, so the controller has the AP join
+without it first: on ZoneDirector firmware (`ppp`) with one more restart, on Unleashed (`udp`) by ending the program.
+
+An AP asks the program and the controller, and joins the one it had last when both answer (`get director`, `[1]`). After one direct join
+it would pass the program by for good, restarts included. So the controller leaves the AP's own discoveries unanswered at first: for
+30 seconds where the program runs, for 90 after an upgrade. They come from UDP port 12223, on Unleashed 12225, the program's from any
+other. It does so only for a program later than v0.1.19.
+
+## 802.11r
+
+- **WPA2 passphrase:** a client moves to an AP from any other. Every AP makes the keys from the passphrase, and the key holder of all
+  APs is the controller's address.
+- **WPA3 and 802.1X:** a client moves between the networks of the AP that signed it in, for 12 hours. Another AP answers with status 53,
+  and the client signs in anew there, as one does that signed in at the controller. For moves between APs, the next AP needs the client's
+  PMK-R1 (key, name, client address, VLAN, age), which only the controller or the first AP can give it.
+- An answered authentication waits five seconds for the reassociation. The checks and their status codes are the controller's.
+
+## Group keys
+
+`group_rekey=7200` before the first `[wlan]` of the settings: the seconds between two renewals, the controller's interval. Without the
+line there is none. It counts from the last change, also one of the controller.
+
+- The clients get the new keys first, four tries a second apart, then the AP. A client that does not answer either then or after the change
+  is sent away (reason 16) and joins again. When nobody on the AP answers, or the AP refuses the key, the old one goes on. Next try after
+  ten minutes.
+- **Clients that signed in at the controller:** the program reads along when they sign in with a WPA2 passphrase or a private password,
+  and so has their keys. It has none for WPA3 and 802.1X, nor for clients that were there before it started. A network with such a client
+  keeps its group key until that client is gone.
+- **Keys per VLAN:** 9.12.3 and 10.1.2 have them in a message of 127 bytes, and the program sends the whole message back with the new keys.
+- **Controller back:** a key change that is under way is finished first, for at most ten seconds. The controller goes on with the keys
+  of the AP. One that does not take over sets the group key it had before, and clients that stayed on get that one from the program.
 
 ## Seen on APs, 2026-12-31
 
 ZF7962 9.12.3, ZF7372 and R610 10.1.2, R700 10.3.1, H510 10.5.1, R610 200.15: WPA2, WPA3 and 802.1X clients joined with the
 controller cut off, a wrong password was refused. The ZF7962 and the R610 (10.1.2 and 200.15) also after a loss of power in the meantime.
+
+H510 10.5.1, cut off:
+
+- 802.11r between its bands, WPA2, WPA3 and 802.1X: eleven moves, each done in 0.32 to 0.37 s, ten with traffic straight after.
+- Group keys with `group_rekey=60`: three clients on WPA2 and WPA3 got each new key, and the ARP requests between them were answered afterwards.
+- A blocked device, a wrong password and a device not approved were refused and stood in the controller's history after its return.
+- Controller back, configuration unchanged: WPA2, WPA3 and 802.1X clients stayed on, whether they had signed in at the controller or at
+  the AP, also when it came back in the middle of a key change. No gap over 0.7 s in pings five times a second.
+- Controller back with a network added meanwhile: set up anew, all three clients were sent away once.
+
+H510, upgrade from 10.5.1.0.255 to .282: 6 min 32 s with the start without the program, then joined through the program by itself,
+all ten networks on air a minute later.
+
+ZF7962 9.12.3, cut off for ten minutes with `group_rekey=60`: ten renewals on ten networks, two of the clients on a VLAN of their own.
+None of about 1,990 pings per client was lost.
+
+R700 10.3.1: a WPA2 client that joined at the AP stayed on when the controller came back, with 299 of 299 pings answered.
+
+The controller stopped, H510 10.5.1 and R700 10.3.1, once each:
+
+- A client that asked for the first time right after it joined at its second try, 7 and 8 s later. With the program before, five tries in 23 s
+  on the R700 failed.
+- Cut off seconds after the radios went off for the set-up: the program had all networks set 50 and 55 s later, and a client
+  joined. On the H510 without `lwac.replay` the network was not on the air. With the program below: 27 s on the H510.
+
+H510 10.5.1, the program of v0.1.20, restarted while cut off:
+
+- With `lwac.replay`: all networks set 27 s after the AP had its configuration, a client with a WiFi account joined 142 s after the
+  restart. A network deleted meanwhile was served until the controller was back, and off within a minute of that.
+- Without the file, from the cache, one network after the other: set after 23 s, a WPA2 client joined 125 s after the restart.
+- A LAN port with 802.1X was so again after each start.
+
+R700 10.3.1, the same program:
+
+- Cut off two seconds after the radios went off: both networks set about 20 s later on both radios.
+- Restarted while cut off: set 14 s after the AP had its configuration, a client joined 112 s after the restart; both networks handed
+  over unchanged.
+
+ZF7962 9.12.3:
+
+- 300 ms of delay, 2 % loss and four gaps of five seconds, with a client that signs in again and again: the controller was never given
+  up, seven of nine sign-ins worked.
+- The file of v0.1.19 replaced while the program runs: clients stay, the new one starts with the AP.
+- The program of v0.1.20, cut off two seconds after the radios went off: all networks set 33 s later, a client joined after 40 s.
+- Restarted while cut off, a network deleted meanwhile, the controller back as the last network went in: nine networks handed over, the
+  deleted one off a minute later.
+
+Port 443, H510: a GET and a POST through the program got the controller's own answer, port 80 was refused. An upload that the
+controller takes was not tried.
+
+H510, another configuration at the controller's return: the AP joined through the program again 100 s later, and its networks were set up anew.
+
+**Not tried on an AP:** Unleashed 200.19, keys per VLAN on 10.1.2, and clients staying on at the controller's
+return on 9.12.3, 10.1.2 and 200.15.

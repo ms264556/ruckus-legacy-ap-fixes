@@ -212,6 +212,124 @@ static const struct edit edit_mcs_b[] = {
     { 8, 0x34420020u, 0x34420001u },    /* 3 Tx streams: Tx MCS Set Defined */
 };
 
+/* ---- code: ft-sae -------------------------------------------------------- */
+/*
+ * What the driver's RSN code calls once the ft-sae rules (below) are in: FT/SAE,
+ * 00-0F-AC:09, as key management bit 0x800, the bit 10.5.1's driver has for it.
+ * Without that bit set on a BSS each routine does what the words it replaces did.
+ * A routine changes nothing but the registers named and $at.
+ *
+ * ft_sae_beacon_*   the RSN element's builder, at the selector of bit 0x100.
+ *     in: a0 where the selector goes, a1 the selector, s1 the count of
+ *     selectors, s0 the end of the element, the BSS in s2 (10.1.2) or s3
+ *     (9.12.3).  Copies the selector in the place of memcpy(); with 0x800 it
+ *     adds 00-0F-AC:09 behind it.  9.12.3's also counts the first selector.
+ * ft_sae_parse_*    ieee80211_parse_rsn(), at the comparisons with :05, :08 (the
+ *     driver's :06) and :04.  10.1.2: the suite in v1, answer a bit number in a2;
+ *     9.12.3: the suite in v0, answer a bit in v1.  :09 is bit 0x800 on a BSS that
+ *     has it, else unknown as before.  The driver keeps the client's key
+ *     management as an index and refuses (status 43) a request with a mobility
+ *     domain unless that is 3 or 4, FT/802.1X or FT/PSK.  No index belongs to
+ *     0x800, so 4 is stored here; the driver stores another only for a suite of
+ *     its own that the BSS allows too.
+ */
+__asm__(
+"   .text\n"
+"   .align 2\n"
+"   .set push\n"
+"   .set noreorder\n"
+"   .set noat\n"
+"   .macro ft_sae_selectors bss, keys\n"
+"   lbu   $1, 0($5)\n"
+"   sb    $1, 0($4)\n"
+"   lbu   $1, 1($5)\n"
+"   sb    $1, 1($4)\n"
+"   lbu   $1, 2($5)\n"
+"   sb    $1, 2($4)\n"
+"   lbu   $1, 3($5)\n"
+"   sb    $1, 3($4)\n"
+"   lhu   $1, \\keys(\\bss)\n"
+"   andi  $1, $1, 0x800\n"
+"   beq   $1, $0, 1f\n"
+"   nop\n"
+"   lbu   $1, 0($17)\n"
+"   addiu $1, $1, 1\n"
+"   sb    $1, 0($17)\n"
+"   sb    $0, 4($4)\n"
+"   addiu $1, $0, 0x0f\n"
+"   sb    $1, 5($4)\n"
+"   addiu $1, $0, 0xac\n"
+"   sb    $1, 6($4)\n"
+"   addiu $1, $0, 9\n"
+"   sb    $1, 7($4)\n"
+"   jr    $31\n"
+"   addiu $16, $16, 4\n"
+"1: jr    $31\n"
+"   nop\n"
+"   .endm\n"
+"ft_sae_beacon_1012:\n"
+"   ft_sae_selectors $18, 220\n"
+"ft_sae_beacon_9123:\n"
+"   lbu   $1, 0($17)\n"
+"   addiu $1, $1, 1\n"
+"   sb    $1, 0($17)\n"
+"   ft_sae_selectors $19, 212\n"
+"ft_sae_parse_1012:\n"
+"   beq   $3, $21, 1f\n"
+"   addiu $6, $0, 7\n"
+"   beq   $3, $19, 1f\n"
+"   addiu $6, $0, 8\n"
+"   beq   $3, $18, 1f\n"
+"   addiu $6, $0, 4\n"
+"   lui   $1, 0x09ac\n"
+"   ori   $1, $1, 0x0f00\n"
+"   bne   $3, $1, 1f\n"
+"   addu  $6, $0, $0\n"
+"   lhu   $1, 12($20)\n"
+"   andi  $1, $1, 0x800\n"
+"   beq   $1, $0, 1f\n"
+"   addiu $1, $0, 4\n"
+"   sb    $1, 14($20)\n"
+"   addiu $6, $0, 11\n"
+"1: jr    $31\n"
+"   nop\n"
+"ft_sae_parse_9123:\n"
+"   beq   $2, $15, 1f\n"
+"   addiu $3, $0, 0x80\n"
+"   beq   $2, $16, 1f\n"
+"   addiu $3, $0, 0x100\n"
+"   beq   $2, $17, 1f\n"
+"   addiu $3, $0, 0x10\n"
+"   lui   $1, 0x09ac\n"
+"   ori   $1, $1, 0x0f00\n"
+"   bne   $2, $1, 1f\n"
+"   addiu $3, $0, 1\n"
+"   lhu   $1, 12($19)\n"
+"   andi  $1, $1, 0x800\n"
+"   beq   $1, $0, 1f\n"
+"   addiu $1, $0, 4\n"
+"   sb    $1, 14($19)\n"
+"   addiu $3, $0, 0x800\n"
+"1: jr    $31\n"
+"   nop\n"
+"   .set pop\n"
+);
+extern const u8 ft_sae_beacon_1012[], ft_sae_beacon_9123[], ft_sae_parse_1012[], ft_sae_parse_9123[];
+
+/* No interrupt between two words of one place.  These kernels run one CPU and are
+ * not preemptible (vermagic), so then nothing runs the driver's code half written. */
+static u32 ft_irq_off(void)
+{
+    u32 status;
+    __asm__ __volatile__(".set push\n.set noreorder\n di %0\n ehb\n.set pop" : "=r"(status) :: "memory");
+    return status;
+}
+static void ft_irq_back(u32 status)
+{
+    if (status & 1)
+        __asm__ __volatile__(".set push\n.set noreorder\n ei\n ehb\n.set pop" ::: "memory");
+}
+
 /* ---- rules: sae-passthrough (WPA3-SAE on 10.1.2 / 200.7 MIPS) ------------- */
 /*
  * Seven edits across three sites turn a 10.1.2-era MIPS wlan.ko, which has no
@@ -247,6 +365,8 @@ static const struct edit edit_mcs_b[] = {
  * the same three sites in another form, so it has a receive rule and a parse
  * rule of its own.  Stages a and c are paired by build: nothing is written
  * unless the one receive site and the one parse site found belong together.
+ *
+ * With the seven in, ft-sae adds FT/SAE for 802.11r at key management bit 0x800.
  */
 
 /* stage a - the 24-byte Authentication-dispatch window, ni = s2 variant
@@ -395,14 +515,97 @@ static const struct rule sae_recv_9123 =
 static const struct rule sae_parse_9123 =
     { "sae-parse-9123", sig_sae_parse_9123, msk_sae_parse_9123, sizeof(sig_sae_parse_9123), edit_sae_parse_9123, 1 };
 
+/*
+ * ft-sae: 802.11r for WPA3.  Two places call the module's code above; the first
+ * two words of each rule's edits load its address (their low halves are filled in
+ * at load), and the rest call it and leave out what it does itself.
+ *   beacon  the selector of bit 0x100: 10.1.2 loads memcpy()'s address right
+ *           there; 9.12.3 has it in a register, so the count goes into the code.
+ *   parse   the comparisons with :05, :06 (now :08) and :04.
+ */
+static const u8 sig_ft_beacon[56] = {
+    0x30,0x42,0x01,0x00, 0x50,0x40,0x00,0x0d, 0x96,0x42,0x00,0xe0,
+    0x92,0x22,0x00,0x00,    /* lbu   v0,0(s1)                                     */
+    0x3c,0x05,0x00,0x00, 0x24,0x06,0x00,0x04, 0x24,0xa5,0x00,0x00,
+    0x24,0x42,0x00,0x01, 0x02,0x00,0x20,0x21, 0xa2,0x22,0x00,0x00,
+    0x3c,0x02,0x00,0x00,    /* lui   v0,%hi(memcpy)                               */
+    0x24,0x42,0x00,0x00,    /* addiu v0,v0,%lo(memcpy)                            */
+    0x00,0x40,0xf8,0x09, 0x26,0x10,0x00,0x04,
+};
+static const u8 msk_ft_beacon[56] = {
+    1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,0,0, 1,1,1,1, 1,1,0,0,
+    1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,0,0, 1,1,0,0, 1,1,1,1, 1,1,1,1,
+};
+static const struct edit edit_ft_beacon[] = {
+    { 40, 0x3c020000u, 0x3c020000u },   /* lui   v0,%hi(ft_sae_beacon_1012)        */
+    { 44, 0x24420000u, 0x24420000u },   /* addiu v0,v0,%lo(ft_sae_beacon_1012)     */
+};
+static const u8 sig_ft_parse[32] = {
+    0x10,0x75,0x00,0x06, 0x24,0x06,0x00,0x07, 0x10,0x73,0x00,0x04, 0x24,0x06,0x00,0x08,
+    0x10,0x72,0x00,0x02, 0x24,0x06,0x00,0x04, 0x00,0x00,0x30,0x21, 0x00,0xce,0x10,0x04,
+};
+static const u8 msk_ft_parse[32] = {
+    1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1,
+};
+static const struct edit edit_ft_parse[] = {
+    {  0, 0x10750006u, 0x3c020000u },   /* lui   v0,%hi(ft_sae_parse_1012)         */
+    {  4, 0x24060007u, 0x24420000u },   /* addiu v0,v0,%lo(ft_sae_parse_1012)      */
+    {  8, 0x10730004u, 0x0040f809u },   /* jalr  v0                                */
+    { 12, 0x24060008u, 0x00000000u },   /* nop                                     */
+    { 16, 0x10720002u, 0x10000002u },   /* b     past the "unknown" word           */
+    { 20, 0x24060004u, 0x00000000u },   /* nop                                     */
+};
+static const u8 sig_ft_beacon_9123[44] = {
+    0x08,0x00,0x00,0x00, 0x26,0x12,0x00,0x08,   /* j; addiu s2,s0,8: end of the block before */
+    0x92,0x22,0x00,0x00, 0x02,0x00,0x20,0x21, 0x24,0x42,0x00,0x01, 0x24,0xa5,0x00,0x00,
+    0xa2,0x22,0x00,0x00, 0x02,0x80,0xf8,0x09, 0x24,0x06,0x00,0x04, 0x08,0x00,0x00,0x00,
+    0x26,0x10,0x00,0x04,
+};
+static const u8 msk_ft_beacon_9123[44] = {
+    0,0,0,0, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,0,0,
+    1,1,1,1, 1,1,1,1, 1,1,1,1, 0,0,0,0, 1,1,1,1,
+};
+static const struct edit edit_ft_beacon_9123[] = {
+    {  8, 0x92220000u, 0x3c020000u },   /* lui   v0,%hi(ft_sae_beacon_9123)        */
+    { 16, 0x24420001u, 0x24420000u },   /* addiu v0,v0,%lo(ft_sae_beacon_9123)     */
+    { 24, 0xa2220000u, 0x00000000u },   /* nop                                     */
+    { 28, 0x0280f809u, 0x0040f809u },   /* jalr  v0                                */
+};
+static const u8 sig_ft_parse_9123[32] = {
+    0x10,0x4f,0xff,0xec, 0x24,0x03,0x00,0x80, 0x10,0x50,0xff,0xea, 0x24,0x03,0x01,0x00,
+    0x14,0x51,0xff,0xe7, 0x24,0x03,0x00,0x10, 0x08,0x00,0x00,0x00, 0x25,0x08,0x00,0x01,
+};
+static const u8 msk_ft_parse_9123[32] = {
+    1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 0,0,0,0, 1,1,1,1,
+};
+static const struct edit edit_ft_parse_9123[] = {
+    {  0, 0x104fffecu, 0x3c030000u },   /* lui   v1,%hi(ft_sae_parse_9123)         */
+    {  4, 0x24030080u, 0x24630000u },   /* addiu v1,v1,%lo(ft_sae_parse_9123)      */
+    {  8, 0x1050ffeau, 0x0060f809u },   /* jalr  v1                                */
+    { 12, 0x24030100u, 0x00000000u },   /* nop                                     */
+    { 16, 0x1451ffe7u, 0x00000000u },   /* nop                                     */
+    { 20, 0x24030010u, 0x00000000u },   /* nop                                     */
+};
+static const struct ft_place {
+    struct rule rule;
+    const u8 *code;
+} ft_1012[2] = {
+    { { "ft-sae-beacon", sig_ft_beacon, msk_ft_beacon, sizeof(sig_ft_beacon), edit_ft_beacon, 2 }, ft_sae_beacon_1012 },
+    { { "ft-sae-parse", sig_ft_parse, msk_ft_parse, sizeof(sig_ft_parse), edit_ft_parse, 6 }, ft_sae_parse_1012 },
+}, ft_9123[2] = {
+    { { "ft-sae-beacon-9123", sig_ft_beacon_9123, msk_ft_beacon_9123, sizeof(sig_ft_beacon_9123), edit_ft_beacon_9123, 4 }, ft_sae_beacon_9123 },
+    { { "ft-sae-parse-9123", sig_ft_parse_9123, msk_ft_parse_9123, sizeof(sig_ft_parse_9123), edit_ft_parse_9123, 6 }, ft_sae_parse_9123 },
+};
+
 /* Which receive rules go with which parse rule. */
 static const struct sae_build {
     const struct rule *recv;
     u32 n_recv;
     const struct rule *parse;
+    const struct ft_place *ft;
 } sae_builds[] = {
-    { sae_recv,       2, &sae_parse },          /* 10.1.2 */
-    { &sae_recv_9123, 1, &sae_parse_9123 },     /* 9.12.3 */
+    { sae_recv,       2, &sae_parse, ft_1012 },         /* 10.1.2 */
+    { &sae_recv_9123, 1, &sae_parse_9123, ft_9123 },    /* 9.12.3 */
 };
 #define N_SAE_BUILDS (sizeof(sae_builds) / sizeof(sae_builds[0]))
 
@@ -444,6 +647,7 @@ static int sae_check(const struct rule *r, const u8 *base, u32 size, const u8 **
 static const struct rule *sae_done_rule[3];
 static const u8 *sae_done_at[3];
 static u32 sae_done;
+static const struct sae_build *sae_applied;
 
 static void sae_write(const struct rule *r, const u8 *w, struct mp_tally *t)
 {
@@ -541,6 +745,7 @@ static int sae_apply(unsigned long base, unsigned long size, struct mp_tally *t)
         sae_write(recv, wrecv, t);
         sae_write(&sae_rodata, wro, t);
         sae_write(recv_of->parse, wparse, t);
+        sae_applied = recv_of;
         return 1;
     }
 
@@ -553,6 +758,74 @@ static int sae_apply(unsigned long base, unsigned long size, struct mp_tally *t)
         return -1;
     }
     return 0;
+}
+
+/* The words of both places as they were, in the order of the edits. */
+#define FT_WORDS 10
+static volatile u32 *ft_at[FT_WORDS];
+static u32 ft_was[FT_WORDS];
+static u32 ft_words;
+
+/* Put the driver's own words back; the module's code is not called afterwards. */
+static void ft_sae_revert(void)
+{
+    u32 irq;
+
+    if (!ft_words)
+        return;
+    irq = ft_irq_off();
+    while (ft_words) {
+        volatile u32 *p = ft_at[--ft_words];
+
+        *p = ft_was[ft_words];
+        wlanpatch_flush(p);
+    }
+    ft_irq_back(irq);
+}
+
+/*
+ * After sae_apply() has written its words: both places, or neither.  A driver
+ * without them, or a word that does not take, leaves WPA3 as it is without
+ * 802.11r and does not fail the load.
+ */
+static void ft_sae_apply(unsigned long base, unsigned long size, struct mp_tally *t)
+{
+    const struct ft_place *ft = sae_applied->ft;
+    const u8 *w[2];
+    u32 i, ei, irq;
+
+    t->matched = t->written = t->already = t->failed = 0;
+    for (i = 0; i < 2; i++) {
+        w[i] = mp_find(&ft[i].rule, (const u8 *)base, (u32)size);
+        if (w[i])
+            t->matched++;
+    }
+    if (t->matched != 2)
+        return;
+
+    irq = ft_irq_off();
+    for (i = 0; i < 2; i++) {
+        u32 code = (u32)(unsigned long)ft[i].code;
+
+        for (ei = 0; ei < ft[i].rule.n_edits; ei++) {
+            const struct edit *e = &ft[i].rule.edits[ei];
+            volatile u32 *p = (volatile u32 *)(w[i] + e->off);
+            u32 word = e->patched, half = ei ? code : (code + 0x8000) >> 16;
+
+            if (ei < 2) {                       /* the low half of a big-endian word */
+                ((u8 *)&word)[2] = (u8)(half >> 8);
+                ((u8 *)&word)[3] = (u8)half;
+            }
+            ft_at[ft_words] = p;
+            ft_was[ft_words++] = *p;
+            *p = word;
+            wlanpatch_flush(p);
+            if (*p == word) t->written++; else t->failed++;
+        }
+    }
+    ft_irq_back(irq);
+    if (t->failed)
+        ft_sae_revert();
 }
 
 /* ---- rule table ---------------------------------------------------------- */
@@ -593,6 +866,11 @@ int init_module(void)
             mp_undo();              /* the other rules' words too */
             return -5;              /* -EIO */
         }
+        if (sae_rc > 0) {           /* 802.11r for WPA3; a line of its own, the controller reads the one above */
+            ft_sae_apply(wlan_base, wlan_size, &st);
+            printk("wlanpatch: ft-sae matched=%d written=%d already=%d failed=%d\n",
+                   st.matched, st.written, st.already, st.failed);
+        }
     }
 
     if (!(mg_start() | (guest_page ? gp_start() : 0)) && !t.matched && sae_rc <= 0)
@@ -604,6 +882,7 @@ void cleanup_module(void)
 {
     gp_stop();
     mg_stop();
+    ft_sae_revert();
     sae_revert();
     mp_revert(rules, N_RULES, wlan_base, wlan_size);
 }

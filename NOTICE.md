@@ -6,8 +6,9 @@ This repository is dual-licensed by directory:
 
 | Path | Licence | Why |
 |---|---|---|
-| `src/mips`, `src/ppc`, `src/arm`, `src/arm44`, `src/common` (kernel modules) | **GPL-2.0-only** | The modules declare `MODULE_LICENSE("GPL")` and link Linux kernel symbols (some GPL-only), so they are derivative works of the kernel. |
-| everything else (`src/urlfilter`, `src/radiusd`, `scripts/`, `deploy/`, `docs/`, `tests/`, CI) | **MIT** | Userspace tools, scripts and documentation. |
+| `src/mips`, `src/ppc`, `src/arm`, `src/arm44`, `src/common`, `src/dpi/rmc_dpi_*.c` (kernel modules) | **GPL-2.0-only** | The modules declare `MODULE_LICENSE("GPL")` and link Linux kernel symbols (some GPL-only), so they are derivative works of the kernel. |
+| `src/dnsmasq` (a change to dnsmasq) | **GPL-2.0-only OR GPL-3.0-only** | As dnsmasq itself. |
+| everything else (`src/urlfilter`, `src/radiusd`, the rest of `src/dpi`, `scripts/`, `deploy/`, `docs/`, `tests/`, CI) | **MIT** | Userspace tools, scripts and documentation. |
 
 See [`LICENSE`](LICENSE) (MIT) and [`src/LICENSE`](src/LICENSE) (GPL-2.0-only).
 
@@ -27,6 +28,20 @@ repository's guest-pass roles (`src/radiusd/guest`, MIT) linked in, linked again
 musl. wolfSSL's licence makes each binary GPL-2.0-or-later as a whole; its
 complete corresponding source is published beside it as `rmc-radiusd-src.tar.xz`,
 with the licence texts `COPYING.hostapd`, `COPYING.wolfssl` and `COPYRIGHT.musl`.
+
+The `iptables-<arch>` release files are static builds of upstream
+[iptables](https://www.netfilter.org/projects/iptables/) 1.8.11
+(GPL-2.0-or-later, © the netfilter project), unchanged, linked against musl.
+The source is published beside them as `iptables-src.tar.xz`, the build script is
+`scripts/build-iptables.sh`, the licence text `COPYING.iptables`.
+
+The `dnsmasq-<arch>` release files are static builds of upstream
+[dnsmasq](https://thekelleys.org.uk/dnsmasq/doc.html) 2.93 (GPL-2.0-only OR
+GPL-3.0-only, © Simon Kelley), changed by
+`src/dnsmasq/bind-to-interface.patch`, linked against musl. The complete
+corresponding source, with the change and the build script, is published beside
+them as `dnsmasq-src.tar.xz`, the licence text as `COPYING.dnsmasq`.
+
 No other third-party code is distributed.
 
 ## No vendor code is redistributed

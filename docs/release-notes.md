@@ -1,2 +1,6 @@
-- `rmc-radiusd lwac`: an AP on ZoneDirector or Unleashed firmware signs clients in and restarts with its networks while the controller is away. See [offline-sign-in.md](https://github.com/ms264556/ruckus-legacy-ap-fixes/blob/main/docs/offline-sign-in.md).
-- The modules are those of v0.1.18.
+- ZoneDirector 9.12.3 (`rmc_dpi-mips.ko`, `rmc-traffic-mips`): blocks sites by category, counts usage by application, and puts calls and games first. See [dpi.md](https://github.com/ms264556/ruckus-legacy-ap-fixes/blob/main/docs/dpi.md).
+- WPA3 with 802.11r on ZoneDirector 9.12.3, 10.1.2 and 10.3.1: the MIPS and PowerPC modules add FT/SAE to the driver. See [sae-passthrough.md](https://github.com/ms264556/ruckus-legacy-ap-fixes/blob/main/docs/sae-passthrough.md).
+- `rmc_rxrate-<arch>.ko`: the rate clients send at, on 10.1.2 (MIPS) and 10.3.1 (PowerPC). `hook.sh` loads it after `wlanpatch`, and leaves it out when the AP does not stay up with it.
+- `rmc-radiusd lwac`: 802.11r, group keys, Ethernet ports and firmware upgrades with the controller away or back. See [offline-sign-in.md](https://github.com/ms264556/ruckus-legacy-ap-fixes/blob/main/docs/offline-sign-in.md).
+- `iptables` and `dnsmasq` for an AP that routes for its Site on ZoneDirector firmware without them.
+- The ARM modules are those of v0.1.16.
