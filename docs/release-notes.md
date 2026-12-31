@@ -1,4 +1,3 @@
-- `rmc-radiusd lwac`: pauses, bedtimes, daily limits and network schedules go on for 14 days with the controller away, and a radio with an automatic channel keeps it when the AP restarts then. A network set up again in another's place no longer looks changed at the controller's return, which sent its clients away once. See [offline-sign-in.md](https://github.com/ms264556/ruckus-legacy-ap-fixes/blob/main/docs/offline-sign-in.md).
-- `rmc-traffic-mips`: keeps its block list on APs with 32 MB of flash too (ZF7372). See [dpi.md](https://github.com/ms264556/ruckus-legacy-ap-fixes/blob/main/docs/dpi.md).
-- `rmc-arp-relay-<arch>`: lets clients find an AP that routes for its Site on ZoneDirector 10.1.2 and 10.3.1 when client isolation is on.
-- The kernel modules are those of v0.1.20.
+- `rmc-radiusd lwac`: a radio stays off radar channels after a restart without the controller until its driver listens for radar. A network changed while the controller was away, or right before, is the only one set up again at its return, and clients on the others stay on. After a restart, an AP that is told nothing about its settings asks for them after 2 minutes. See [offline-sign-in.md](https://github.com/ms264556/ruckus-legacy-ap-fixes/blob/main/docs/offline-sign-in.md).
+- `wlanpatch`: an isolated client reaches an allowed Wi-Fi device on the same AP. Off until the controller names the device; so far it does so on ZoneDirector 10.1.2. See [listed-wifi.md](https://github.com/ms264556/ruckus-legacy-ap-fixes/blob/main/docs/listed-wifi.md).
+- Everything else is that of v0.1.21.
