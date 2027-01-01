@@ -222,7 +222,7 @@ for name in GUEST_SOURCES:
     shutil.copyfile(here / "guest" / name, root / "hostapd" / name)
 
 LWAC_SOURCES = ["lwac.h", "lwac_transport.c", "lwac_crypto.c", "lwac_cache.c",
-                "lwac_proto.c", "lwac_sta.c", "lwac_eap.c", "lwac_replay.c", "lwac_times.c", "lwac_channel.c", "lwac_radar.c", "lwac_store.c", "lwac_proxy.c", "lwac_main.c"]
+                "lwac_proto.c", "lwac_sta.c", "lwac_eap.c", "lwac_ft_peer.c", "lwac_replay.c", "lwac_times.c", "lwac_channel.c", "lwac_radar.c", "lwac_store.c", "lwac_proxy.c", "lwac_main.c"]
 for name in LWAC_SOURCES:
     shutil.copyfile(here / "lwac" / name, root / "hostapd" / name)
 
@@ -231,7 +231,7 @@ replace("hostapd/Makefile",
 """,
 """OBJS += main.o
 OBJS += rmc-guest.o rmc-guestd.o rmc-portal.o rmc-station.o rmc-relay.o rmc-nat.o rmc-guest-crypto.o
-OBJS += lwac_transport.o lwac_crypto.o lwac_cache.o lwac_proto.o lwac_sta.o lwac_eap.o lwac_replay.o lwac_times.o lwac_channel.o lwac_radar.o lwac_store.o lwac_proxy.o lwac_main.o
+OBJS += lwac_transport.o lwac_crypto.o lwac_cache.o lwac_proto.o lwac_sta.o lwac_eap.o lwac_ft_peer.o lwac_replay.o lwac_times.o lwac_channel.o lwac_radar.o lwac_store.o lwac_proxy.o lwac_main.o
 CFLAGS += -DCONFIG_ECC
 """)
 

@@ -739,6 +739,19 @@ static uint16_t not_admitted(struct lwac_app *app, const struct lwac_wlan_auth *
 
 /* ---- SAE Auth handling (Commit / Confirm) ---- */
 
+/* The answer to an SAE commit */
+static void send_sae_commit(struct lwac_app *app, const struct lwac_wlan_auth *w, const struct lwac_sta_entry *s)
+{
+    uint8_t reply[104];
+    lw_put_le16(reply, 3);
+    lw_put_le16(reply + 2, 1);
+    lw_put_le16(reply + 4, s->h2e ? 126 : 0);
+    lw_put_le16(reply + 6, 19);
+    memcpy(reply + 8, s->sae_scalar, 32);
+    memcpy(reply + 40, s->sae_elem, 64);
+    send_mgmt_frame(app, w->radio, w->wlan_id, 11, s->mac, w->bssid, reply, sizeof(reply));
+}
+
 static void handle_sae_auth(struct lwac_app *app, struct lwac_wlan_auth *w,
                             const uint8_t sta_mac[6], const uint8_t *body, size_t body_len)
 {
@@ -769,6 +782,13 @@ static void handle_sae_auth(struct lwac_app *app, struct lwac_wlan_auth *w,
         }
         if (!lwac_sae_is_valid_scalar(body + 8) || !lwac_sae_is_valid_element(body + 40))
             return;
+        /* The same once more, as the answer was late: its confirm will be to the first one */
+        s = sta_find(app, sta_mac);
+        if (s && s->state == LWAC_STA_SAE_COMMITTED && s->h2e == h2e && memcmp(s->bssid, w->bssid, 6) == 0 &&
+            memcmp(s->sae_peer_scalar, body + 8, 32) == 0 && memcmp(s->sae_peer_elem, body + 40, 64) == 0) {
+            send_sae_commit(app, w, s);
+            return;
+        }
         s = sta_alloc(app, sta_mac);
         memcpy(s->bssid, w->bssid, 6);
         s->radio = w->radio;
@@ -802,13 +822,7 @@ static void handle_sae_auth(struct lwac_app *app, struct lwac_wlan_auth *w,
         s->sae_send_confirm = 0;
         s->state = LWAC_STA_SAE_COMMITTED;
 
-        lw_put_le16(reply, 3);
-        lw_put_le16(reply + 2, 1);
-        lw_put_le16(reply + 4, h2e ? 126 : 0);
-        lw_put_le16(reply + 6, 19);
-        memcpy(reply + 8, s->sae_scalar, 32);
-        memcpy(reply + 40, s->sae_elem, 64);
-        send_mgmt_frame(app, w->radio, w->wlan_id, 11, sta_mac, w->bssid, reply, 104);
+        send_sae_commit(app, w, s);
         lwac_log(2, "offline SAE commit sent (h2e=%u) wlan=%u", h2e, w->wlan_id);
     } else if (seq == 2) { /* SAE Confirm */
         uint8_t expect[32], own_cfm[32];
@@ -975,8 +989,15 @@ static int ft_key(struct lwac_app *app, const struct lwac_wlan_auth *w, const ui
         k->ft_until_ms = now + FT_LIFETIME_MS;
         return w->has_pmk ? 0 : -1;
     }
-    if (!s || s->state != LWAC_STA_JOINED || s->ft_akm != k->akm || now >= s->ft_until_ms)
-        return -1;
+    if (!s || s->state != LWAC_STA_JOINED || s->ft_akm != k->akm || now >= s->ft_until_ms) {
+        const struct lwac_ft_cache *c = lwac_ft_cache_find(app, w, sta, k->akm, now);
+        if (!c)
+            return -1;
+        memcpy(k->xxkey, c->xxkey, 32);
+        k->vlan = c->vlan;
+        k->ft_until_ms = c->until_ms;
+        return 0;
+    }
     at = lwac_auth_find_bssid(&app->auth, s->bssid);
     if (!at || !at->has_mdid || memcmp(at->mdid, w->mdid, 2) != 0 || at->ssid_len != w->ssid_len || memcmp(at->ssid, w->ssid, w->ssid_len) != 0)
         return -1;
@@ -1258,7 +1279,24 @@ int lwac_sta_send_away(struct lwac_app *app, const struct lwac_wlan_auth *w)
         if (!at || (w ? at != w : lwac_auth_admits(&app->auth, at, s->mac)))
             continue;
         lwac_sta_drop(app, at, s, 1);
+        lwac_ft_cache_drop_mac(app, s->mac);
         n++;
+    }
+    if (!w) {
+        for (i = 0; i < LWAC_MAX_STAS; i++) {
+            const struct lwac_ft_cache *c = &app->ft_cache[i];
+            int j;
+            if (!c->used)
+                continue;
+            for (j = 0; j < LWAC_MAX_WLANS; j++) {
+                const struct lwac_wlan_auth *at = &app->auth.wlans[j];
+                if (at->used && at->ssid_len == c->ssid_len && memcmp(at->ssid, c->ssid, c->ssid_len) == 0 &&
+                    !lwac_auth_admits(&app->auth, at, c->mac)) {
+                    memset(&app->ft_cache[i], 0, sizeof(app->ft_cache[i]));
+                    break;
+                }
+            }
+        }
     }
     for (i = app->peer_top - 1; i >= 0; i--) {
         const struct lwac_peer *p = &app->peers[i];
@@ -1274,6 +1312,34 @@ int lwac_sta_send_away(struct lwac_app *app, const struct lwac_wlan_auth *w)
         n++;
     }
     return n;
+}
+
+/* A peer AP reports that a client joined there: keep its FT key for a quick return and evict stale state here. */
+void lwac_sta_peer_left(struct lwac_app *app, const uint8_t mac[6], int64_t now_ms)
+{
+    struct lwac_sta_entry *s = sta_find(app, mac);
+    struct lwac_peer *p = lwac_peer_find(app, mac);
+    const struct lwac_wlan_auth *w;
+    uint8_t mob[64];
+    size_t len = 0;
+    if (s && s->state != LWAC_STA_JOINED)
+        return;
+    if (p && now_ms < p->since_ms + 250)
+        return;
+    if (s && (s->ft_akm == LWAC_AKM_FT_SAE || s->ft_akm == LWAC_AKM_FT_DOT1X) && s->ft_until_ms > now_ms) {
+        w = lwac_auth_find_id(&app->auth, s->radio, s->wlan_id);
+        if (w && w->has_mdid)
+            lwac_ft_cache_put(app, mac, w->mdid, (uint8_t)s->ft_akm, s->vlan, w->ssid, w->ssid_len, s->pmk, s->ft_until_ms);
+    }
+    if (p) {
+        w = lwac_auth_find_id(&app->auth, p->radio, p->wlan_id);
+        if (w && lwac_build_delete_mobile(w, mac, p->aid, 3, mob, sizeof(mob), &len) == 0)
+            lwac_sb_send_mob_req(app, mob, len);
+        lwac_log(2, "ft_peer: evicted client that moved to another AP wlan=%u aid=%u", p->wlan_id, p->aid);
+        peer_remove(app, mac);
+    }
+    if (s)
+        entry_clear(s);
 }
 
 /* The controller deletes the network: the AP has no client of it any more, and one that comes back does so anew */
@@ -1352,6 +1418,7 @@ static void associated(struct lwac_app *app, struct lwac_wlan_auth *w, struct lw
             lwac_sb_send_mob_req(app, mob, mob_len);
         }
         sta_joined(app, s);
+        lwac_ft_peer_push_left(app, s->mac);
         lwac_log(2, "offline OPEN client joined wlan=%u aid=%u", w->wlan_id, s->aid);
     }
 }
@@ -1738,6 +1805,14 @@ void lwac_sta_mob_answer(struct lwac_app *app, uint8_t seq, const uint8_t *paylo
         return;
     }
     sta_joined(app, s);
+    {
+        int64_t now = lwac_mono_ms();
+        lwac_ft_peer_push_left(app, s->mac);
+        if (s->ft_akm == LWAC_AKM_FT_SAE || s->ft_akm == LWAC_AKM_FT_DOT1X) {
+            lwac_ft_peer_push_key(app, w, s, now);
+            s->ft_push_ms = now + 150;
+        }
+    }
     lwac_log(2, "offline fast transition OK wlan=%u akm=%d aid=%u", w->wlan_id, (int)s->ft_akm, s->aid);
     from = s->from_set ? lwac_auth_find_id(&app->auth, s->from_radio, s->from_wlan) : NULL;
     s->from_set = 0;
@@ -1818,7 +1893,15 @@ static void handle_eapol(struct lwac_app *app, struct lwac_wlan_auth *w,
             memcmp(mic, eapol + 81, 16) != 0)
             return;
         sta_joined(app, s);
-        s->ft_until_ms = lwac_mono_ms() + FT_LIFETIME_MS;
+        {
+            int64_t now = lwac_mono_ms();
+            s->ft_until_ms = now + FT_LIFETIME_MS;
+            lwac_ft_peer_push_left(app, s->mac);
+            if (s->ft_akm == LWAC_AKM_FT_SAE || s->ft_akm == LWAC_AKM_FT_DOT1X) {
+                lwac_ft_peer_push_key(app, w, s, now);
+                s->ft_push_ms = now + 150;
+            }
+        }
         send_key(app, w, s);
         lwac_log(2, "offline 4-way OK wlan=%u akm=%d aid=%u", w->wlan_id, (int)s->akm, s->aid);
     }
@@ -1889,11 +1972,13 @@ void lwac_sta_handle_data(struct lwac_app *app, const uint8_t *dg, size_t len)
 /* Reads the settings again. The WPA3 and 802.11r keys kept for a client end with the password they came from. */
 int lwac_sta_reload_auth(struct lwac_app *app)
 {
-    struct { uint8_t bssid[6]; char pass[LWAC_MAX_PASS + 1]; } old[LWAC_MAX_WLANS];
+    struct { uint8_t bssid[6], ssid_len; char ssid[LWAC_MAX_SSID + 1]; char pass[LWAC_MAX_PASS + 1]; } old[LWAC_MAX_WLANS];
     uint32_t now;
     int i, j, rc;
     for (j = 0; j < LWAC_MAX_WLANS; j++) {
         memcpy(old[j].bssid, app->auth.wlans[j].bssid, 6);
+        old[j].ssid_len = app->auth.wlans[j].ssid_len;
+        memcpy(old[j].ssid, app->auth.wlans[j].ssid, sizeof(old[j].ssid));
         memcpy(old[j].pass, app->auth.wlans[j].pass, sizeof(old[j].pass));
     }
     now = app->auth.now;
@@ -1912,6 +1997,25 @@ int lwac_sta_reload_auth(struct lwac_app *app)
         s->ft_until_ms = 0;
         memset(s->sae_pmk, 0, sizeof(s->sae_pmk));
     }
+    for (i = 0; i < LWAC_MAX_STAS; i++) {
+        struct lwac_ft_cache *c = &app->ft_cache[i];
+        int same = 0;
+        if (!c->used)
+            continue;
+        for (j = 0; j < LWAC_MAX_WLANS && !same; j++) {
+            const struct lwac_wlan_auth *w = &app->auth.wlans[j];
+            int k;
+            if (!w->used || !w->has_mdid || w->ssid_len != c->ssid_len ||
+                memcmp(w->ssid, c->ssid, c->ssid_len) != 0 || memcmp(w->mdid, c->mdid, 2) != 0)
+                continue;
+            for (k = 0; k < LWAC_MAX_WLANS; k++)
+                if (old[k].ssid_len == c->ssid_len && memcmp(old[k].ssid, c->ssid, c->ssid_len) == 0 &&
+                    memcmp(old[k].pass, w->pass, sizeof(old[k].pass)) == 0)
+                    same = 1;
+        }
+        if (!same)
+            memset(c, 0, sizeof(*c));
+    }
     memset(app->ft, 0, sizeof(app->ft));
     memset(old, 0, sizeof(old));
     return rc;
@@ -1923,6 +2027,12 @@ void lwac_sta_tick(struct lwac_app *app, int64_t now_ms)
     for (i = 0; i < LWAC_MAX_STAS; i++) {
         struct lwac_sta_entry *s = &app->stas[i];
         struct lwac_wlan_auth *w;
+        if (s->state == LWAC_STA_JOINED && s->ft_push_ms && now_ms >= s->ft_push_ms) {
+            s->ft_push_ms = 0;
+            w = lwac_auth_find_id(&app->auth, s->radio, s->wlan_id);
+            if (w)
+                lwac_ft_peer_push_key(app, w, s, now_ms);
+        }
         if (s->state == LWAC_STA_EAP)
             lwac_eap_tick(app, s, now_ms);
         if ((s->state == LWAC_STA_ADD || s->state == LWAC_STA_FT_ADD || s->state == LWAC_STA_FT_KEY) && now_ms >= s->next_retry_ms)

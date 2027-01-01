@@ -527,6 +527,10 @@ struct lwac_auth_db {
     int radar_count;
     struct lwac_radar_part radar[LWAC_RADAR_PARTS];
     uint32_t group_rekey_s;        /* how often the group keys are renewed; 0 = not on this release */
+    uint8_t ft_secret[16];         /* AES-128-CCM key shared by APs of a site for FT peer sync */
+    int has_ft_secret;
+    uint32_t ft_peers[64];         /* peer AP IPv4 addresses (network byte order) */
+    int ft_peer_count;
     uint32_t radius_ip_n;          /* the AP's own RADIUS server */
     uint16_t radius_port;
     char radius_secret[64];
@@ -640,6 +644,7 @@ struct lwac_sta_entry {
     /* 802.11r keys that only this AP has (WPA3, 802.1X): the AKM the client joined with, for moves between its networks */
     enum lwac_akm ft_akm;
     int64_t ft_until_ms;
+    int64_t ft_push_ms;            /* single UDP retry timestamp for peer FT key push */
     char user[LWAC_MAX_USER + 1], cls[LWAC_MAX_CLASS + 1]; /* 802.1X: the account the server named */
     uint16_t m3_gen;               /* of the group keys message 3 or the fast transition gave it */
     uint8_t mob_seq;               /* fast transition: of the message the AP has to answer */
@@ -711,6 +716,19 @@ struct lwac_ft_wait {
     int64_t until_ms, ft_until_ms;
 };
 
+#define LWAC_FT_PEER_PORT 12239
+#define LWAC_MAX_FT_PEERS 64
+
+/* Cached FT key received from a peer AP (or preserved when a client roams away) */
+struct lwac_ft_cache {
+    int used;
+    uint8_t mac[6], mdid[2], ft_akm, ssid_len;
+    uint16_t vlan;
+    char ssid[32];
+    uint8_t xxkey[32];
+    int64_t until_ms;
+};
+
 /* A sign-in the controller answers, as it passes through */
 struct lwac_watch {
     uint8_t used, mac[6], bssid[6];
@@ -747,7 +765,25 @@ void lwac_sta_clear(struct lwac_app *app);
 int lwac_sta_reload_auth(struct lwac_app *app);
 void lwac_sta_start_4way(struct lwac_app *app, struct lwac_wlan_auth *w, struct lwac_sta_entry *s);
 void lwac_sta_drop(struct lwac_app *app, const struct lwac_wlan_auth *w, struct lwac_sta_entry *s, uint16_t reason);
+void lwac_sta_peer_left(struct lwac_app *app, const uint8_t mac[6], int64_t now_ms);
 int lwac_sta_send_away(struct lwac_app *app, const struct lwac_wlan_auth *w);
+
+/* AP-to-AP encrypted FT peer sync (lwac_ft_peer.c) */
+int lwac_ft_peer_open(struct lwac_app *app);
+void lwac_ft_peer_close(struct lwac_app *app);
+void lwac_ft_peer_reload(struct lwac_app *app);
+void lwac_ft_peer_read(struct lwac_app *app);
+void lwac_ft_peer_ingest(struct lwac_app *app, uint32_t src_ip_n, const uint8_t *pkt, size_t len, int64_t now_ms);
+void lwac_ft_peer_push_key(struct lwac_app *app, const struct lwac_wlan_auth *w, const struct lwac_sta_entry *s, int64_t now_ms);
+void lwac_ft_peer_push_left(struct lwac_app *app, const uint8_t mac[6]);
+void lwac_ft_peer_request_sync(struct lwac_app *app);
+void lwac_ft_cache_put(struct lwac_app *app, const uint8_t mac[6], const uint8_t mdid[2],
+                       uint8_t ft_akm, uint16_t vlan, const char *ssid, uint8_t ssid_len,
+                       const uint8_t xxkey[32], int64_t until_ms);
+const struct lwac_ft_cache *lwac_ft_cache_find(const struct lwac_app *app, const struct lwac_wlan_auth *w,
+                                               const uint8_t mac[6], enum lwac_akm akm, int64_t now_ms);
+void lwac_ft_cache_drop_mac(struct lwac_app *app, const uint8_t mac[6]);
+void lwac_ft_cache_prune(struct lwac_app *app);
 int lwac_send_eapol(struct lwac_app *app, uint8_t radio, uint16_t wlan_id, const uint8_t dst[6], const uint8_t bssid[6],
                     const uint8_t *eapol, size_t eapol_len);
 int lwac_build_restriction(enum lwac_profile prof, const struct lwac_wlan_auth *w, const uint8_t sta_mac[6],
@@ -986,12 +1022,17 @@ struct lwac_app {
     struct lwac_net nets[LWAC_MAX_WLANS];
     struct lwac_rekey rekey;
     struct lwac_ft_wait ft[LWAC_FT_PENDING];
+    struct lwac_ft_cache ft_cache[LWAC_MAX_STAS];
+    int ft_fd;
+    uint8_t ft_bound_secret[16];
+    int ft_bound;
     struct lwac_watch watch[LWAC_WATCH];
     struct lwac_refused refused[LWAC_REFUSED];
     /* Optional test hook: if non-NULL, overrides southbound/northbound packet sends in unit tests */
     int (*test_sb_send)(void *ctx, int is_data, const uint8_t *buf, size_t len);
     int (*test_nb_send)(void *ctx, int is_data, const uint8_t *buf, size_t len);
     int (*test_radius_send)(void *ctx, const uint8_t *buf, size_t len);
+    void (*test_ft_send)(void *ctx, uint32_t dst_ip_n, const uint8_t *buf, size_t len);
     void *test_ctx;
 };
 

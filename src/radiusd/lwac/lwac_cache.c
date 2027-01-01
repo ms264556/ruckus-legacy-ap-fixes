@@ -929,6 +929,14 @@ int lwac_auth_load(struct lwac_auth_db *db, const char *path)
                 }
             } else if (strcmp(k, "group_rekey") == 0) {
                 db->group_rekey_s = (uint32_t)strtoul(v, NULL, 10);
+            } else if (strcmp(k, "ft_secret") == 0) {
+                size_t n = 0;
+                if (parse_hex(v, db->ft_secret, sizeof(db->ft_secret), &n) == 0 && n == sizeof(db->ft_secret))
+                    db->has_ft_secret = 1;
+            } else if (strcmp(k, "ft_peer") == 0) {
+                struct in_addr addr;
+                if (db->ft_peer_count < LWAC_MAX_FT_PEERS && inet_pton(AF_INET, v, &addr) == 1)
+                    db->ft_peers[db->ft_peer_count++] = addr.s_addr;
             } else if (strcmp(k, "blocked") == 0) {
                 if (db->mac_count < LWAC_MAX_MACS && parse_mac_str(v, db->macs[db->mac_count]) == 0)
                     db->blocked_count = ++db->mac_count;

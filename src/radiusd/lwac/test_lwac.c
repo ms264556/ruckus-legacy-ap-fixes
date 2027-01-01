@@ -3474,11 +3474,180 @@ static void test_offline_first_online(void)
     printf("PASS test_offline_first_online\n");
 }
 
+struct ft_cap {
+    int count;
+    uint32_t dst[8];
+    size_t len[8];
+    uint8_t pkt[8][256];
+};
+
+static void ft_cap_send(void *ctx, uint32_t dst_ip_n, const uint8_t *buf, size_t len)
+{
+    struct ft_cap *c = ctx;
+    if (c->count < 8 && len <= sizeof(c->pkt[0])) {
+        c->dst[c->count] = dst_ip_n;
+        c->len[c->count] = len;
+        memcpy(c->pkt[c->count], buf, len);
+        c->count++;
+    }
+}
+
+static void test_sae_repeat(void)
+{
+    static const uint8_t sta[6] = { 0xaa, 0xbb, 0xcc, 0x10, 0x20, 0x30 };
+    uint8_t pwe[64], rs[32], mk[32], cs[32], ce[64], commit[6 + 2 + 96], first_reply[128];
+    size_t first_len = 0;
+
+    g_start("sae-repeat-pass", LWAC_SEC_SAE);
+    g.auth.wlans[0].pmf = 2;
+    strcpy(g.auth.wlans[0].pass, "sae-repeat-pass");
+    g.auth.wlans[0].pass_len = 15;
+    assert(lwac_sae_hunt_and_peck(g.auth.wlans[0].bssid, sta, (const uint8_t *)"sae-repeat-pass", 15, pwe) == 0);
+    assert(lwac_sae_rand_scalar(rs) == 0 && lwac_sae_rand_scalar(mk) == 0);
+    assert(lwac_sae_commit(pwe, rs, mk, cs, ce) == 0);
+    lw_put_le16(commit, 3); lw_put_le16(commit + 2, 1); lw_put_le16(commit + 4, 0); lw_put_le16(commit + 6, 19);
+    memcpy(commit + 8, cs, 32); memcpy(commit + 40, ce, 64);
+
+    g_none();
+    g_frame(0, sta, 0xb0, commit, sizeof(commit), 0);
+    assert(g_ndat == 1 && g_dat[0].len >= 30 + 104);
+    first_len = g_dat[0].len - 30;
+    memcpy(first_reply, g_dat[0].f + 30, first_len);
+
+    /* Duplicate SAE commit receives the exact same scalar+element answer */
+    g_none();
+    g_frame(0, sta, 0xb0, commit, sizeof(commit), 0);
+    assert(g_ndat == 1 && g_dat[0].len - 30 == first_len);
+    assert(memcmp(g_dat[0].f + 30, first_reply, first_len) == 0);
+    assert(g.stas[0].state == LWAC_STA_SAE_COMMITTED);
+    printf("PASS test_sae_repeat\n");
+}
+
+static void test_ft_peer_sync(void)
+{
+    static const uint8_t cl[6] = { 0x02, 0x00, 0x00, 0xaa, 0xbb, 0x55 };
+    static const uint8_t sec[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+    struct lwac_app ap1, ap2;
+    struct sim_ctx s1, s2;
+    struct ft_cap c1, c2;
+    uint32_t ip1 = htonl(0x0ade0175u), ip2 = htonl(0x0ade01a4u), ip_bad = htonl(0x0ade01f0u);
+    uint8_t n0[16], r1[32], n1[16], sn[32], b[256], dg[256];
+    size_t n;
+    int a, j;
+    int64_t now = lwac_mono_ms();
+
+    for (a = 0; a < 2; a++) {
+        enum lwac_akm akm = a ? LWAC_AKM_FT_DOT1X : LWAC_AKM_FT_SAE;
+        struct lwac_app *aps[2] = { &ap1, &ap2 };
+        struct sim_ctx *scs[2] = { &s1, &s2 };
+        struct ft_cap *caps[2] = { &c1, &c2 };
+        uint32_t peers[2] = { ip2, ip1 };
+        int k;
+
+        memset(&ap1, 0, sizeof(ap1)); memset(&ap2, 0, sizeof(ap2));
+        memset(&s1, 0, sizeof(s1)); memset(&s2, 0, sizeof(s2));
+        memset(&c1, 0, sizeof(c1)); memset(&c2, 0, sizeof(c2));
+        for (k = 0; k < 2; k++) {
+            struct lwac_wlan_auth *w = &aps[k]->auth.wlans[0];
+            aps[k]->ft_fd = -1;
+            aps[k]->test_sb_send = sim_sb_send;
+            aps[k]->test_ft_send = ft_cap_send;
+            aps[k]->test_ctx = scs[k];
+            aps[k]->sb.state = LWAC_ST_RUN; aps[k]->sb.keyed = 1;
+            memset(aps[k]->sb.keys.mic_key, 0x11 + k, 16);
+            aps[k]->sb.ac_mac[0] = 0x02; aps[k]->sb.ac_mac[4] = 0x01; aps[k]->sb.ac_mac[5] = 0x00;
+            aps[k]->auth.has_ft_secret = 1; memcpy(aps[k]->auth.ft_secret, sec, 16);
+            aps[k]->auth.ft_peer_count = 1; aps[k]->auth.ft_peers[0] = peers[k];
+            w->used = 1; w->radio = 0; w->wlan_id = 3; w->vlan = a ? 30 : 1;
+            w->sec = a ? LWAC_SEC_DOT1X : LWAC_SEC_SAE;
+            w->bssid[0] = 0xc8; w->bssid[4] = (uint8_t)(k + 1); w->bssid[5] = 0x08;
+            w->ssid_len = 14; memcpy(w->ssid, "ft-vector-ssid", 14);
+            w->has_mdid = 1; w->mdid[0] = 0xa1; w->mdid[1] = 0xb2;
+            w->has_gtk = 1; w->gtk_id = 1; memset(w->gtk, 0x80, 16);
+            w->pmf = a ? 0 : 2; w->has_igtk = 1; w->igtk_id = 4; memset(w->igtk, 0xb0, 16);
+            w->rsn_len = (uint8_t)hex_to_bin("30180100000fac040100000fac040200000fac00000fac000000", w->rsn, sizeof(w->rsn));
+            w->rsn[19] = a ? 1 : 8; w->rsn[23] = a ? 3 : 9;
+            if (!a) w->rsn[24] = 0xc0;
+        }
+        /* Switch test_ctx for ft_cap separately via wrapper fields */
+        ap1.test_ft_send = NULL; ap2.test_ft_send = NULL;
+        (void)caps;
+
+        /* Client joined on AP1 */
+        {
+            struct lwac_sta_entry *st = &ap1.stas[0];
+            st->state = LWAC_STA_JOINED;
+            memcpy(st->mac, cl, 6); memcpy(st->bssid, ap1.auth.wlans[0].bssid, 6);
+            st->radio = 0; st->wlan_id = 3; st->aid = 7; st->vlan = a ? 30 : 1;
+            st->akm = a ? LWAC_AKM_FT_PSK : akm;
+            st->ft_akm = akm; st->ft_until_ms = now + 60000;
+            for (j = 0; j < 32; j++) st->pmk[j] = (uint8_t)(0xa0 + j);
+            /* Put peer entry on AP1 so FT_MSG_LEFT triggers DeleteMobile */
+            ap1.peers[0].used = 1; ap1.peers[0].radio = 0; ap1.peers[0].wlan_id = 3;
+            ap1.peers[0].aid = 7; ap1.peers[0].since_ms = now - 1000;
+            memcpy(ap1.peers[0].mac, cl, 6);
+            ap1.peer_top = 1;
+        }
+        /* Capture encrypted FT_MSG_KEY directly using ft_cap */
+        {
+            struct lwac_app tmp = ap1;
+            tmp.test_ft_send = ft_cap_send; tmp.test_ctx = &c1;
+            lwac_ft_peer_push_key(&tmp, &ap1.auth.wlans[0], &ap1.stas[0], now);
+            assert(c1.count == 1 && c1.dst[0] == ip2);
+            /* Reject unauthorized source IP and tampered ciphertext */
+            lwac_ft_peer_ingest(&ap2, ip_bad, c1.pkt[0], c1.len[0], now);
+            assert(lwac_ft_cache_find(&ap2, &ap2.auth.wlans[0], cl, akm, now) == NULL);
+            c1.pkt[0][c1.len[0] - 1] ^= 1;
+            lwac_ft_peer_ingest(&ap2, ip1, c1.pkt[0], c1.len[0], now);
+            assert(lwac_ft_cache_find(&ap2, &ap2.auth.wlans[0], cl, akm, now) == NULL);
+            c1.pkt[0][c1.len[0] - 1] ^= 1;
+            /* Valid packet populates AP2 ft_cache */
+            lwac_ft_peer_ingest(&ap2, ip1, c1.pkt[0], c1.len[0], now);
+            assert(lwac_ft_cache_find(&ap2, &ap2.auth.wlans[0], cl, akm, now) != NULL);
+        }
+        /* FT Authentication on AP2 succeeds using cached peer key (no local joined entry!) */
+        memset(sn, 0x51, 32);
+        assert(lwac_ft_r1(ap1.stas[0].pmk, (const uint8_t *)"ft-vector-ssid", 14, ap1.auth.wlans[0].mdid,
+                          ap1.sb.ac_mac, 6, ap1.sb.ac_mac, cl, n0, r1, n1) == 0);
+        n = g_ft_auth(b, "00", sn, "3603a1b200", "020000000100");
+        memmove(b + 6 + 40, b + 6 + 25, n - 31); n += 15;
+        memcpy(b + 6 + 24, n0, 16);
+        b[6 + 19] = (uint8_t)akm; b[6 + 20] = a ? 0 : 0xc0;
+        memset(dg, 0, 30);
+        lw_put_be16(dg + 2, (uint16_t)(24 + n)); lw_put_be16(dg + 4, 0x2000 | 3);
+        dg[6] = 0xb0;
+        memcpy(dg + 10, ap2.auth.wlans[0].bssid, 6); memcpy(dg + 16, cl, 6); memcpy(dg + 22, ap2.auth.wlans[0].bssid, 6);
+        memcpy(dg + 30, b, n);
+        s2.sb_data_cnt = 0;
+        lwac_sta_handle_data(&ap2, dg, 30 + n);
+        assert(s2.sb_data_cnt == 1 && lw_le16(s2.last_sb_data + 34) == 0);
+
+        /* AP2 sends FT_MSG_LEFT -> AP1 sends DeleteMobile AND keeps key in ft_cache for return roam */
+        {
+            struct lwac_app tmp = ap2;
+            tmp.test_ft_send = ft_cap_send; tmp.test_ctx = &c2;
+            lwac_ft_peer_push_left(&tmp, cl);
+            assert(c2.count == 1 && c2.dst[0] == ip1);
+            s1.sb_ctrl_cnt = 0;
+            lwac_ft_peer_ingest(&ap1, ip2, c2.pkt[0], c2.len[0], now);
+            assert(s1.sb_ctrl_cnt == 1 && lwac_peer_find(&ap1, cl) == NULL);
+            assert(lwac_ft_cache_find(&ap1, &ap1.auth.wlans[0], cl, akm, now) != NULL);
+        }
+        /* Return FT Authentication on AP1 succeeds using preserved ft_cache key */
+        memcpy(dg + 10, ap1.auth.wlans[0].bssid, 6); memcpy(dg + 22, ap1.auth.wlans[0].bssid, 6);
+        s1.sb_data_cnt = 0;
+        lwac_sta_handle_data(&ap1, dg, 30 + n);
+        assert(s1.sb_data_cnt == 1 && lw_le16(s1.last_sb_data + 34) == 0);
+    }
+    printf("PASS test_ft_peer_sync\n");
+}
+
 int main(void)
 {
     test_lwapp_join();
     test_lwapp_ccm();
     test_sae_vectors();
+    test_sae_repeat();
     test_framing_and_cache();
     test_ft_vectors();
     test_admission();
@@ -3486,6 +3655,7 @@ int main(void)
     test_store();
     test_ft_roam();
     test_ft_own_keys();
+    test_ft_peer_sync();
     test_group_keys();
     test_e2e_proxy_and_offline();
     test_offline_first_online();

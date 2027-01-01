@@ -174,6 +174,7 @@ int rmc_lwac_main(int argc, char *argv[])
     app.offline_grace_ms = 5000;
     app.log_level = 2;
     app.nb.fd_ctrl = app.nb.fd_data = -1;
+    app.ft_fd = -1;
 
     for (i = inv; i < argc; i++) {
         if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
@@ -210,6 +211,7 @@ int rmc_lwac_main(int argc, char *argv[])
     lwac_cache_load(&app.cache, app.cache_path);
     lwac_channel_load(&app);
     load_auth_and_sync_keys(&app);
+    (void)lwac_ft_peer_open(&app);
     if (app.upstream_ip && lwac_nb_open(&app.nb, app.upstream_ip) != 0)
         lwac_log(1, "failed to open upstream sockets for %s; running offline", app.upstream_ip);
     if (lwac_transport_open(&app.tr, app.mode, app.local_ip, app.peer_ip) != 0) {
@@ -221,8 +223,8 @@ int rmc_lwac_main(int argc, char *argv[])
     write_pidfile(pidfile);
 
     while (!g_stop) {
-        struct pollfd fds[6 + LWAC_PASS_FDS];
-        int nfds = 0, npass, first, idx_rad = -1, idx_sb0 = -1, idx_sb1 = -1, idx_sb2 = -1, idx_nb0 = -1, idx_nb1 = -1, r;
+        struct pollfd fds[7 + LWAC_PASS_FDS];
+        int nfds = 0, npass, first, idx_rad = -1, idx_ft = -1, idx_sb0 = -1, idx_sb1 = -1, idx_sb2 = -1, idx_nb0 = -1, idx_nb1 = -1, r;
         int fd;
         fd = lwac_transport_fd(&app.tr, 0);
         if (fd >= 0) { idx_sb0 = nfds; fds[nfds].fd = fd; fds[nfds].events = POLLIN; nfds++; }
@@ -234,6 +236,7 @@ int rmc_lwac_main(int argc, char *argv[])
         if (app.nb.fd_data >= 0) { idx_nb1 = nfds; fds[nfds].fd = app.nb.fd_data; fds[nfds].events = POLLIN; nfds++; }
 
         if (app.radius_fd > 0) { idx_rad = nfds; fds[nfds].fd = app.radius_fd; fds[nfds].events = POLLIN; nfds++; }
+        if (app.ft_fd >= 0) { idx_ft = nfds; fds[nfds].fd = app.ft_fd; fds[nfds].events = POLLIN; nfds++; }
 
         first = nfds;
         npass = lwac_pass_poll(&app.tr, fds + first);
@@ -247,6 +250,7 @@ int rmc_lwac_main(int argc, char *argv[])
         if (g_reload) {
             g_reload = 0;
             load_auth_and_sync_keys(&app);
+            lwac_ft_peer_reload(&app);
             if (app.sb.state == LWAC_ST_RUN)
                 lwac_sta_send_away(&app, NULL);
             lwac_log(2, "reloaded auth config %s", app.auth_path);
@@ -254,6 +258,8 @@ int rmc_lwac_main(int argc, char *argv[])
         if (r > 0) {
             if (idx_rad >= 0 && fds[idx_rad].revents)
                 lwac_eap_read(&app);
+            if (idx_ft >= 0 && (fds[idx_ft].revents & POLLIN))
+                lwac_ft_peer_read(&app);
             if (idx_sb0 >= 0 && (fds[idx_sb0].revents & POLLIN))
                 lwac_transport_read(&app.tr, 0, on_sb_rx, &app);
             if (idx_sb1 >= 0 && (fds[idx_sb1].revents & POLLIN))
@@ -286,6 +292,7 @@ int rmc_lwac_main(int argc, char *argv[])
         }
     }
 
+    lwac_ft_peer_close(&app);
     lwac_transport_close(&app.tr);
     lwac_nb_close(&app.nb);
     if (pidfile) unlink(pidfile);
