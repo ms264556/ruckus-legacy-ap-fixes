@@ -24,6 +24,9 @@
 #ifndef SIOCGIFHWADDR
 #define SIOCGIFHWADDR 0x8927
 #endif
+#ifndef SKF_AD_PROTOCOL
+#define SKF_AD_PROTOCOL 0
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -336,8 +339,8 @@ static int open_bridge(struct lwac_transport *t, const char *local_ip, const cha
     struct sock_filter code[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)(SKF_AD_OFF + SKF_AD_PKTTYPE)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PACKET_OUTGOING, 0, 3),
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 16),                 /* IPv4 dst == peer_ip */
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ntohl(t->peer_ip_n), 0, 1),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)(SKF_AD_OFF + SKF_AD_PROTOCOL)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ETH_P_IP, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, 0xffff),
         BPF_STMT(BPF_RET | BPF_K, 0),
     };
@@ -427,7 +430,8 @@ static int open_bridge(struct lwac_transport *t, const char *local_ip, const cha
         lwac_log(2, "BPF filter on %s skipped: %s", brname, strerror(errno));
     memset(&ll, 0, sizeof(ll));
     ll.sll_family = AF_PACKET;
-    ll.sll_protocol = htons(ETH_P_IP);
+    /* dev_queue_xmit_nit() only delivers PACKET_OUTGOING frames to ptype_all (ETH_P_ALL). */
+    ll.sll_protocol = htons(ETH_P_ALL);
     ll.sll_ifindex = (int)if_nametoindex(brname);
     if (!ll.sll_ifindex || bind(t->br_fd, (struct sockaddr *)&ll, sizeof(ll)) != 0 ||
         fcntl(t->br_fd, F_SETFL, O_NONBLOCK) != 0) {
@@ -1055,7 +1059,7 @@ void lwac_transport_read(struct lwac_transport *t, int which, lwac_rx_cb cb, voi
             ssize_t n = recvfrom(t->br_fd, buf, sizeof(buf), 0, (struct sockaddr *)&ll, &lll);
             if (n <= 0)
                 break;
-            if (ll.sll_pkttype != PACKET_OUTGOING)
+            if (ll.sll_pkttype != PACKET_OUTGOING || ll.sll_protocol != htons(ETH_P_IP))
                 continue;
             handle_ip_pkt(t, buf, (size_t)n, cb, ctx);
         }
