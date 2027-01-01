@@ -21,37 +21,29 @@
 #define NB_PROBE_MS         2000    /* between echoes while something waits for a controller that is silent */
 #define SB_GONE_MS          45000
 
-static int nb_send_raw(struct lwac_app *app, int is_data, const uint8_t *buf, size_t len)
+static int nb_send_ctrl(struct lwac_app *app, const uint8_t *buf, size_t len)
 {
-    int fd;
-    struct sockaddr_in *dst;
     if (app->test_nb_send)
-        return app->test_nb_send(app->test_ctx, is_data, buf, len);
-    fd = is_data ? app->nb.fd_data : app->nb.fd_ctrl;
-    dst = is_data ? &app->nb.up_data : &app->nb.up_ctrl;
-    if (fd < 0)
+        return app->test_nb_send(app->test_ctx, 0, buf, len);
+    if (app->nb.fd_ctrl < 0)
         return -1;
-    return sendto(fd, buf, len, 0, (struct sockaddr *)dst, sizeof(*dst)) == (ssize_t)len ? 0 : -1;
+    return sendto(app->nb.fd_ctrl, buf, len, 0, (struct sockaddr *)&app->nb.up_ctrl, sizeof(app->nb.up_ctrl)) == (ssize_t)len ? 0 : -1;
 }
 
 int lwac_nb_open(struct lwac_nb *nb, const char *upstream_ip)
 {
     memset(nb, 0, sizeof(*nb));
-    nb->fd_ctrl = nb->fd_data = -1;
+    nb->fd_ctrl = -1;
     if (!upstream_ip || !*upstream_ip)
         return 0;
     nb->fd_ctrl = socket(AF_INET, SOCK_DGRAM, 0);
-    nb->fd_data = socket(AF_INET, SOCK_DGRAM, 0);
-    if (nb->fd_ctrl < 0 || nb->fd_data < 0) {
+    if (nb->fd_ctrl < 0) {
         lwac_nb_close(nb);
         return -1;
     }
     nb->up_ctrl.sin_family = AF_INET;
     nb->up_ctrl.sin_port = htons(LWAC_CTRL_PORT);
-    nb->up_data.sin_family = AF_INET;
-    nb->up_data.sin_port = htons(LWAC_DATA_PORT);
-    if (inet_pton(AF_INET, upstream_ip, &nb->up_ctrl.sin_addr) != 1 ||
-        inet_pton(AF_INET, upstream_ip, &nb->up_data.sin_addr) != 1) {
+    if (inet_pton(AF_INET, upstream_ip, &nb->up_ctrl.sin_addr) != 1) {
         lwac_nb_close(nb);
         return -1;
     }
@@ -64,7 +56,6 @@ void lwac_nb_close(struct lwac_nb *nb)
 {
     lwac_reasm_reset(&nb->reasm);
     if (nb->fd_ctrl >= 0) { close(nb->fd_ctrl); nb->fd_ctrl = -1; }
-    if (nb->fd_data >= 0) { close(nb->fd_data); nb->fd_data = -1; }
     nb->enabled = 0;
     nb->online = 0;
 }
@@ -76,7 +67,7 @@ void lwac_nb_reset(struct lwac_nb *nb)
     nb->keyed = 0;
     nb->online = 0;
     nb->missed_echo = 0;
-    nb->asked = nb->probing = nb->plan_came = 0;
+    nb->probing = nb->plan_came = 0;
 }
 
 /* The program's sockets take what anyone sends to their port. Not connected instead: the AP may get its address only later */
@@ -131,7 +122,7 @@ static int nb_send_one_frag(struct lwac_app *app, uint8_t msg_type, uint8_t seq,
                              aad, 8, blk, blk_len, dgram + LWAC_CTRL_HDR_LEN,
                              LWAC_CCM_TAG_LEN) != 0)
         return -1;
-    return nb_send_raw(app, 0, dgram, total);
+    return nb_send_ctrl(app, dgram, total);
 }
 
 int lwac_nb_send_encrypted(struct lwac_app *app, uint8_t msg_type, uint8_t seq,
@@ -158,11 +149,6 @@ int lwac_nb_send_encrypted(struct lwac_app *app, uint8_t msg_type, uint8_t seq,
             return -1;
     }
     return 0;
-}
-
-int lwac_nb_send_data(struct lwac_app *app, const uint8_t *dgram, size_t len)
-{
-    return nb_send_raw(app, 1, dgram, len);
 }
 
 /* ---- Northbound WLAN / Config diff reconciliation ---- */
@@ -353,7 +339,7 @@ void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
             }
             nb->state = LWAC_ST_JOIN;
             nb->next_action_ms = lwac_mono_ms() + 3000;
-            nb_send_raw(app, 0, jr, jlen);
+            nb_send_ctrl(app, jr, jlen);
         }
         return;
     }
@@ -398,7 +384,7 @@ void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
         if (lwac_append_psk_mic(ack, pos, sizeof(ack), nb->keys.mic_key, &alen) == 0) {
             nb->state = LWAC_ST_JOIN_CFM;
             nb->next_action_ms = lwac_mono_ms() + 3000;
-            nb_send_raw(app, 0, ack, alen);
+            nb_send_ctrl(app, ack, alen);
         }
         return;
     }
@@ -447,7 +433,7 @@ void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
         /* It was the controller, which is there */
         nb->last_rx_ms = lwac_mono_ms();
         missed = nb->missed_echo;
-        nb->asked = nb->probing = nb->missed_echo = 0;
+        nb->probing = nb->missed_echo = 0;
         rc = lwac_reasm_add(&nb->reasm, msg_type, seq, plain, plen, &full, &full_len);
         free(plain);
         if (rc != 1)
@@ -581,14 +567,6 @@ void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
     }
 }
 
-void lwac_nb_handle_data(struct lwac_app *app, const uint8_t *dg, size_t len)
-{
-    /* Offline-first: lwac owns every client sign-in; ignore controller-originated data frames. */
-    (void)app;
-    (void)dg;
-    (void)len;
-}
-
 void lwac_nb_tick(struct lwac_app *app, int64_t now_ms)
 {
     struct lwac_nb *nb = &app->nb;
@@ -606,8 +584,8 @@ void lwac_nb_tick(struct lwac_app *app, int64_t now_ms)
         return;
 
     if (nb->online) {
-        /* A client that signs in, or an AP that is being set up, cannot wait a minute for the controller to be given up */
-        int soon = (nb->asked || app->pending_cfg_resp || app->sb.radios_off) && now_ms - nb->last_rx_ms >= NB_PROBE_MS;
+        /* An AP that is being set up cannot wait a minute for the controller to be given up */
+        int soon = (app->pending_cfg_resp || app->sb.radios_off) && now_ms - nb->last_rx_ms >= NB_PROBE_MS;
         if (soon && !nb->probing) {
             nb->missed_echo = 0;
             nb->last_echo_sent_ms = now_ms - NB_PROBE_MS;
@@ -616,7 +594,7 @@ void lwac_nb_tick(struct lwac_app *app, int64_t now_ms)
         if (now_ms - nb->last_echo_sent_ms >= (soon ? NB_PROBE_MS : NB_ECHO_INTERVAL_MS)) {
             nb->last_echo_sent_ms = now_ms;
             if (nb->missed_echo >= NB_ECHO_TRIES) {
-                lwac_log(1, "upstream lost (%d echoes without an answer); switching to offline auth",
+                lwac_log(1, "upstream lost (%d echoes without an answer); running disconnected",
                          nb->missed_echo);
                 lwac_nb_reset(nb);
                 nb->told_other = 0;
@@ -653,7 +631,7 @@ void lwac_nb_tick(struct lwac_app *app, int64_t now_ms)
         memcpy(dr + 10, nb->sid, 4);
         dr[7] = nb->seq++;
         nb->state = LWAC_ST_DISCOVERY;
-        nb_send_raw(app, 0, dr, dlen);
+        nb_send_ctrl(app, dr, dlen);
         nb->next_action_ms = now_ms + nb->backoff_ms;
         if (nb->backoff_ms < 30000)
             nb->backoff_ms *= 2;

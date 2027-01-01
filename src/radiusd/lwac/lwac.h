@@ -3,17 +3,17 @@
  * lwac.h - Always-local terminating LWAPP proxy and offline authenticator role for rmc-radiusd.
  *
  * Southbound (apmgr <-> lwac):
- *   - ZD APs (9.12.3, 10.1.2, 10.3.1, 10.5.1): point-to-point ppp0 (169.254.18.1 <-> 169.254.18.2)
- *     using stock slhc/ppp_generic/ppp_async modules and BSD ptys, avoiding afmod.ko port collision on 12222/12223.
+ *   - ZD APs (9.12.3, 10.1.2, 10.3.1, 10.5.1): port-less bridge rmc0 (169.254.18.1 <-> 169.254.18.2)
+ *     decoupled from lwac's lifetime, avoiding afmod.ko port collision on 12222/12223.
  *   - Unleashed APs (200.x): loopback UDP on 127.0.0.2:12222/12223 with SO_NO_CHECK=1 (works around Linux 3.14
  *     afmod.ko kudp_recvfrom rejecting CHECKSUM_PARTIAL).
  *
  * Northbound (lwac <-> RuckusMiniController):
- *   - Ephemeral UDP sockets to upstream controller port 12223 (control) and 12222 (data).
+ *   - Ephemeral UDP socket to upstream controller port 12223 (control).
  *   - Caches exact pre-built 0x0b Configure Response and 0x25 WLAN Configure Request blobs to flash so no per-firmware
  *     SysInfo/VAP layout builders are needed on the AP.
- *   - Suppresses identical 0x0b/0x25 pushes on reconnect for zero BSS rebuild, and handles Open/WPA2-PSK/WPA3-SAE/DPSK
- *     station authentication locally on 12222/0x27 whenever upstream is unavailable.
+ *   - Suppresses identical 0x0b/0x25 pushes on reconnect for zero BSS rebuild, and handles Open/WPA2-PSK/WPA3-SAE/DPSK/802.1X
+ *     station authentication locally at all times.
  */
 #ifndef RMC_LWAC_H
 #define RMC_LWAC_H
@@ -55,7 +55,6 @@
 #define LWAC_MAX_EAPOL        512
 #define LWAC_MAX_PEERS        LWAC_MAX_AID
 #define LWAC_FT_PENDING       16
-#define LWAC_WATCH            16
 #define LWAC_REFUSED          32
 #define LWAC_DEF_LOG_PATH     "/tmp/rmc-lwac.log"
 #define LWAC_FTE_LEN          100
@@ -140,7 +139,6 @@
  * End: how many networks (1) and clients (2) there were.
  */
 #define LWAC_EL_NETWORK       0xf2
-#define LWAC_EL_CLIENT        0xf3
 #define LWAC_EL_LISTENS       0xf8    /* empty: the 5 GHz driver listens for radar, and has its radar channels */
 #define LWAC_EL_HANDED        0xf4
 #define LWAC_EL_OWED          0xf9    /* empty: the AP still has the settings of before; the controller is to send its name and radios */
@@ -194,9 +192,8 @@ enum lwac_wtp_state {
 
 /* Transport mode */
 enum lwac_mode {
-    LWAC_MODE_PPP = 0,
+    LWAC_MODE_BRIDGE = 0,
     LWAC_MODE_UDP = 1,
-    LWAC_MODE_BRIDGE = 2,
 };
 
 /* Firmware wire profile for station (0x27) & SysInfo (0x550/0x551) offsets */
@@ -348,15 +345,6 @@ int lwac_sae_confirm(const uint8_t kck[32], uint16_t send_confirm,
                      uint8_t out[32]);
 
 /* Transport (lwac_transport.c) */
-struct lwac_ppp_ctx {
-    int pty_m, pty_s, chan_fd, unit_fd;
-    int raw_fd; /* PowerPC: packets for the AP go in here, see ppp_send_ip */
-    char ifname[IFNAMSIZ];
-    uint8_t rx[8192];
-    size_t rx_len;
-    int rx_esc, rx_in;
-};
-
 /* One connection of the AP to port 443, which goes on to the controller: [0] is the AP's end, [1] the controller's */
 #define LWAC_PASSES     8
 #define LWAC_PASS_BYTES 4096
@@ -381,18 +369,17 @@ struct lwac_transport {
     struct sockaddr_in ap_data_addr;
     int have_ap_ctrl;
     int have_ap_data;
-    /* PPP mode state */
-    struct lwac_ppp_ctx ppp;
     /* Bridge mode state (port-less rmc0) */
     int br_fd;
+    int raw_fd;                     /* packets for the AP go in here, see raw_send_ip */
     uint32_t last_ap_ip_n;
     uint16_t last_ap_cport;
     uint16_t last_ap_dport;
     int pass_fd;                    /* takes the AP's connections to port 443 */
-    uint16_t pass_port;             /* in ppp mode the port it has on the AP's address, 0 without */
+    uint16_t pass_port;             /* in bridge mode the port it has on the AP's address, 0 without */
     struct lwac_pass pass[LWAC_PASSES];
     /* Stats */
-    unsigned long drop_fcs, drop_ip, icmp_echo, tx_err;
+    unsigned long drop_ip, icmp_echo, tx_err;
 };
 
 int lwac_transport_open(struct lwac_transport *t, enum lwac_mode mode,
@@ -672,7 +659,6 @@ struct lwac_app;
  */
 struct lwac_peer {
     uint8_t used, radio, keyed;
-    uint8_t ours;                  /* not the controller's: it gets every new key from here */
     uint8_t pmf, tries, silent;
     uint8_t mac[6];
     uint16_t wlan_id, aid, vlan;
@@ -681,7 +667,6 @@ struct lwac_peer {
     uint8_t kck[16], kek[16];
     uint64_t replay, from;
     int64_t since_ms, next_ms;
-    uint8_t here;                  /* signed in by this program */
     uint8_t pmk_hash[16];          /* which passphrase, on a passphrase network */
     char user[LWAC_MAX_USER + 1], cls[LWAC_MAX_CLASS + 1];
 };
@@ -743,16 +728,6 @@ struct lwac_ft_peer_state {
     int64_t last_sync_ms;
 };
 
-/* A sign-in the controller answers, as it passes through */
-struct lwac_watch {
-    uint8_t used, mac[6], bssid[6];
-    enum lwac_akm akm;
-    uint8_t pmf, have_anonce, have_keys, ft;
-    uint8_t anonce[32], kck[16], kek[16];
-    uint16_t vlan;
-    int64_t at_ms;
-};
-
 /* Why a client was refused, as the controller reads it */
 enum lwac_refusal { LWAC_REFUSED_PASSWORD = 1, LWAC_REFUSED_BLOCKED = 2, LWAC_REFUSED_NOT_APPROVED = 3 };
 struct lwac_refused {
@@ -761,7 +736,6 @@ struct lwac_refused {
 };
 
 struct lwac_peer *lwac_peer_find(struct lwac_app *app, const uint8_t mac[6]);
-void lwac_sta_watch(struct lwac_app *app, const uint8_t *dg, size_t len, int down);
 void lwac_sta_note_report(struct lwac_app *app, const uint8_t *payload, size_t len);
 void lwac_sta_mob_answer(struct lwac_app *app, uint8_t seq, const uint8_t *payload, size_t len);
 void lwac_group_sync(struct lwac_app *app, int64_t now_ms);
@@ -938,9 +912,7 @@ int lwac_build_disc_resp(const struct lwac_sb *sb, uint8_t seq, const uint8_t si
 /* Northbound proxy state (lwac_proxy.c) */
 struct lwac_nb {
     int fd_ctrl;
-    int fd_data;
     struct sockaddr_in up_ctrl;
-    struct sockaddr_in up_data;
     int enabled;
     enum lwac_wtp_state state;
     uint8_t ap_mac[6];
@@ -957,7 +929,6 @@ struct lwac_nb {
     uint8_t seq;
     int online;                     /* 1 when upstream is in RUN and answering Echo */
     int missed_echo;
-    int asked;                      /* a client waits for the controller, which has sent nothing since */
     int probing;
     int plan_came;                  /* on this session; an older controller sends none */
     int told_other;
@@ -974,11 +945,9 @@ void lwac_nb_reset(struct lwac_nb *nb);
 int lwac_nb_is_from(struct lwac_nb *nb, const struct sockaddr_in *want, const struct sockaddr_in *from);
 void lwac_nb_kick(struct lwac_nb *nb);
 void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dgram, size_t len);
-void lwac_nb_handle_data(struct lwac_app *app, const uint8_t *dgram, size_t len);
 void lwac_nb_tick(struct lwac_app *app, int64_t now_ms);
 int lwac_nb_send_encrypted(struct lwac_app *app, uint8_t msg_type, uint8_t seq,
                            const uint8_t *payload, size_t payload_len);
-int lwac_nb_send_data(struct lwac_app *app, const uint8_t *dgram, size_t len);
 
 /* Top-level application context */
 struct lwac_store {                 /* lwac_store.c */
@@ -1043,7 +1012,6 @@ struct lwac_app {
     uint32_t ft_tx_seq;
     uint8_t ft_bound_secret[16];
     int ft_bound;
-    struct lwac_watch watch[LWAC_WATCH];
     struct lwac_refused refused[LWAC_REFUSED];
     /* Optional test hook: if non-NULL, overrides southbound/northbound packet sends in unit tests */
     int (*test_sb_send)(void *ctx, int is_data, const uint8_t *buf, size_t len);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  * lwac_main.c - Entry point, event loop, monotonic clock, CRC32, and logging for the lwac role of rmc-radiusd.
- * Usage: rmc-radiusd lwac [--mode ppp|bridge|udp] [--local-ip IP] [--peer-ip IP] [--upstream IP]
+ * Usage: rmc-radiusd lwac [--mode bridge|udp] [--local-ip IP] [--peer-ip IP] [--upstream IP]
  *                         [--cache PATH] [--auth-conf PATH] [--pidfile PATH] [--grace-ms N] [--log-level N]
  */
 #include <errno.h>
@@ -162,7 +162,7 @@ int rmc_lwac_main(int argc, char *argv[])
         return -1;
 
     memset(&app, 0, sizeof(app));
-    app.mode = LWAC_MODE_PPP;
+    app.mode = LWAC_MODE_BRIDGE;
     app.local_ip = LWAC_DEF_LOCAL_IP;
     app.peer_ip = LWAC_DEF_PEER_IP;
     app.cache_path = LWAC_DEF_CACHE_PATH;
@@ -173,7 +173,7 @@ int rmc_lwac_main(int argc, char *argv[])
     app.rest_path = LWAC_DEF_REST_PATH;
     app.offline_grace_ms = 5000;
     app.log_level = 2;
-    app.nb.fd_ctrl = app.nb.fd_data = -1;
+    app.nb.fd_ctrl = -1;
     app.ft_fd = -1;
 
     for (i = inv; i < argc; i++) {
@@ -183,10 +183,9 @@ int rmc_lwac_main(int argc, char *argv[])
                 app.mode = LWAC_MODE_UDP;
                 app.local_ip = LWAC_DEF_UDP_IP;
                 app.peer_ip = LWAC_DEF_UDP_IP;
-            } else if (strcmp(argv[i], "bridge") == 0) {
-                app.mode = LWAC_MODE_BRIDGE;
             } else {
-                app.mode = LWAC_MODE_PPP;
+                /* "bridge" and legacy "ppp" both use the port-less bridge rmc0 */
+                app.mode = LWAC_MODE_BRIDGE;
             }
         } else if (strcmp(argv[i], "--local-ip") == 0 && i + 1 < argc) app.local_ip = argv[++i];
         else if (strcmp(argv[i], "--peer-ip") == 0 && i + 1 < argc) app.peer_ip = argv[++i];
@@ -198,7 +197,7 @@ int rmc_lwac_main(int argc, char *argv[])
         else if (strcmp(argv[i], "--log-level") == 0 && i + 1 < argc) app.log_level = atoi(argv[++i]);
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             fprintf(stderr,
-                "usage: rmc-radiusd lwac [--mode ppp|bridge|udp] [--local-ip IP] [--peer-ip IP] [--upstream IP]\n"
+                "usage: rmc-radiusd lwac [--mode bridge|udp] [--local-ip IP] [--peer-ip IP] [--upstream IP]\n"
                 "                        [--cache PATH] [--auth-conf PATH] [--pidfile PATH] [--grace-ms N] [--log-level N]\n");
             return 0;
         }
@@ -225,8 +224,8 @@ int rmc_lwac_main(int argc, char *argv[])
     write_pidfile(pidfile);
 
     while (!g_stop) {
-        struct pollfd fds[7 + LWAC_PASS_FDS];
-        int nfds = 0, npass, first, idx_rad = -1, idx_ft = -1, idx_sb0 = -1, idx_sb1 = -1, idx_sb2 = -1, idx_nb0 = -1, idx_nb1 = -1, r;
+        struct pollfd fds[6 + LWAC_PASS_FDS];
+        int nfds = 0, npass, first, idx_rad = -1, idx_ft = -1, idx_sb0 = -1, idx_sb1 = -1, idx_sb2 = -1, idx_nb0 = -1, r;
         int fd;
         fd = lwac_transport_fd(&app.tr, 0);
         if (fd >= 0) { idx_sb0 = nfds; fds[nfds].fd = fd; fds[nfds].events = POLLIN; nfds++; }
@@ -235,7 +234,6 @@ int rmc_lwac_main(int argc, char *argv[])
         fd = lwac_transport_fd(&app.tr, 2);
         if (fd >= 0) { idx_sb2 = nfds; fds[nfds].fd = fd; fds[nfds].events = POLLIN; nfds++; }
         if (app.nb.fd_ctrl >= 0) { idx_nb0 = nfds; fds[nfds].fd = app.nb.fd_ctrl; fds[nfds].events = POLLIN; nfds++; }
-        if (app.nb.fd_data >= 0) { idx_nb1 = nfds; fds[nfds].fd = app.nb.fd_data; fds[nfds].events = POLLIN; nfds++; }
 
         if (app.radius_fd > 0) { idx_rad = nfds; fds[nfds].fd = app.radius_fd; fds[nfds].events = POLLIN; nfds++; }
         if (app.ft_fd >= 0) { idx_ft = nfds; fds[nfds].fd = app.ft_fd; fds[nfds].events = POLLIN; nfds++; }
@@ -273,12 +271,6 @@ int rmc_lwac_main(int argc, char *argv[])
                 socklen_t sl = sizeof(src);
                 ssize_t n = recvfrom(app.nb.fd_ctrl, nb_buf, sizeof(nb_buf), 0, (struct sockaddr *)&src, &sl);
                 if (n > 0 && lwac_nb_is_from(&app.nb, &app.nb.up_ctrl, &src)) lwac_nb_handle_ctrl(&app, nb_buf, (size_t)n);
-            }
-            if (idx_nb1 >= 0 && (fds[idx_nb1].revents & POLLIN)) {
-                struct sockaddr_in src;
-                socklen_t sl = sizeof(src);
-                ssize_t n = recvfrom(app.nb.fd_data, nb_buf, sizeof(nb_buf), 0, (struct sockaddr *)&src, &sl);
-                if (n > 0 && lwac_nb_is_from(&app.nb, &app.nb.up_data, &src)) lwac_nb_handle_data(&app, nb_buf, (size_t)n);
             }
         }
         {

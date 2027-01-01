@@ -466,29 +466,7 @@ static uint16_t alloc_aid(struct lwac_app *app)
     return app->next_aid;
 }
 
-static struct lwac_watch *watch_find(struct lwac_app *app, const uint8_t mac[6], const uint8_t bssid[6])
-{
-    int i;
-    for (i = 0; i < LWAC_WATCH; i++)
-        if (app->watch[i].used && memcmp(app->watch[i].mac, mac, 6) == 0 && memcmp(app->watch[i].bssid, bssid, 6) == 0)
-            return &app->watch[i];
-    return NULL;
-}
-
-/* A sign-in seen whole: with its keys the client can get new group keys once the controller is away */
-static void peer_learn(struct lwac_app *app, struct lwac_peer *p, const struct lwac_watch *k, uint64_t replay)
-{
-    p->keyed = 1;
-    p->akm = k->akm;
-    p->pmf = k->pmf;
-    p->vlan = k->vlan;
-    p->replay = replay;
-    p->have = net_gen(app, p->radio, p->wlan_id);
-    memcpy(p->kck, k->kck, 16);
-    memcpy(p->kek, k->kek, 16);
-}
-
-/* A Mobile Configure Request of the controller on its way to the AP: which clients the AP has */
+/* A Mobile Configure Request of the controller on its way to the AP: removes deleted clients */
 void lwac_sta_note_mobile(struct lwac_app *app, const uint8_t *payload, size_t len)
 {
     size_t p = 0;
@@ -502,15 +480,7 @@ void lwac_sta_note_mobile(struct lwac_app *app, const uint8_t *payload, size_t l
             break;
         p += 3 + (size_t)l;
         vnd = payload + p;
-        if (t == LWAPP_EL_ADD_MOBILE && l >= 9) {
-            uint16_t wlan_id = l >= 0x39 ? lw_be16(v + 0x37) : 0;
-            const struct lwac_wlan_auth *w = lwac_auth_find_id(&app->auth, v[0], wlan_id);
-            const struct lwac_watch *k = w ? watch_find(app, v + 3, w->bssid) : NULL;
-            e = peer_set(app, v + 3, v[0], wlan_id, lw_be16(v + 1));
-            if (e && k && k->ft && k->have_keys)
-                peer_learn(app, e, k, 0);
-            s = sta_find(app, v + 3);
-        } else if (t == LWAPP_EL_DEL_MOBILE && l >= 7) {
+        if (t == LWAPP_EL_DEL_MOBILE && l >= 7) {
             e = lwac_peer_find(app, v + 1);
             /* After a fast transition it ends the network the client left; the vendor element names that */
             if (e && (e->radio != v[0] || (p + 3 + 9 <= len && vnd[0] == LWAPP_EL_VENDOR && lw_be16(vnd + 3 + 4) == 0x000b &&
@@ -518,11 +488,9 @@ void lwac_sta_note_mobile(struct lwac_app *app, const uint8_t *payload, size_t l
                 continue;
             peer_remove(app, v + 1);
             s = sta_find(app, v + 1);
-        } else
-            continue;
-        /* The controller has the client now */
-        if (s)
-            entry_clear(s);
+            if (s)
+                entry_clear(s);
+        }
     }
 }
 
@@ -1399,7 +1367,6 @@ static void sta_joined(struct lwac_app *app, struct lwac_sta_entry *s)
     s->state = LWAC_STA_JOINED;
     if (!p)
         return;
-    p->ours = p->here = 1;
     if (s->akm == LWAC_AKM_OPEN)
         return;
     p->keyed = 1;
@@ -1679,118 +1646,6 @@ static int group_reply(struct lwac_app *app, const struct lwac_wlan_auth *w, con
     p->offer = 0;
     p->silent = 0;
     return 1;
-}
-
-/* An association on its way to the controller */
-static void watch_assoc(struct lwac_app *app, const struct lwac_wlan_auth *w, const uint8_t mac[6], const uint8_t *b, size_t len)
-{
-    struct lwac_watch *k = watch_find(app, mac, w->bssid);
-    struct ft_ies e;
-    struct fte f;
-    int i, oldest = 0;
-    for (i = 0; !k && i < LWAC_WATCH; i++) {
-        if (!app->watch[i].used)
-            k = &app->watch[i];
-        else if (app->watch[i].at_ms < app->watch[oldest].at_ms)
-            oldest = i;
-    }
-    if (!k)
-        k = &app->watch[oldest];
-    memset(k, 0, sizeof(*k));
-    if (ft_elements(b, len, &e) != 0 || !e.rsn || parse_rsn_akm(e.rsn, ie_len(e.rsn), &k->akm, &k->pmf) != 0 ||
-        (k->akm != LWAC_AKM_PSK && k->akm != LWAC_AKM_PSK_SHA256 && k->akm != LWAC_AKM_FT_PSK))
-        return;
-    k->used = 1;
-    memcpy(k->mac, mac, 6);
-    memcpy(k->bssid, w->bssid, 6);
-    k->pmf = k->pmf && w->pmf;
-    k->vlan = w->vlan;
-    k->at_ms = lwac_mono_ms();
-    if (k->akm == LWAC_AKM_FT_PSK && w->has_mdid && w->has_pmk && e.fte && fte_parse(e.fte, &f) == 0 && f.count) {
-        uint8_t name[16], r1[32], tk[16], mic[16];
-        if (lwac_ft_r1(w->pmk, (const uint8_t *)w->ssid, w->ssid_len, w->mdid, app->sb.ac_mac, 6, app->sb.ac_mac, mac, name, r1, name) != 0)
-            return;
-        lwac_ft_ptk_of_r1(r1, w->bssid, mac, f.anonce, f.snonce, k->kck, k->kek, tk);
-        k->ft = k->have_keys = lwac_ft_mic(k->kck, mac, w->bssid, 5, e.rsn, ie_len(e.rsn), e.mde, ie_len(e.mde), e.fte, ie_len(e.fte),
-                                           e.rsnxe, ie_len(e.rsnxe), mic) == 0 && !differs(mic, f.mic, 16);
-        memset(r1, 0, sizeof(r1));
-        memset(tk, 0, sizeof(tk));
-    }
-}
-
-static void watch_eapol(struct lwac_app *app, const struct lwac_wlan_auth *w, const uint8_t mac[6], const uint8_t *e, size_t len, int down)
-{
-    struct lwac_watch *k = watch_find(app, mac, w->bssid);
-    struct lwac_peer *p = lwac_peer_find(app, mac);
-    size_t n = key_message(e, len);
-    uint16_t info;
-    if (!n)
-        return;
-    info = (uint16_t)(lw_be16(e + 5) & ~7);
-    if (p && (p->radio != w->radio || p->wlan_id != w->wlan_id))
-        p = NULL;
-    if (down && info == 0x0088) {
-        if (p)
-            p->keyed = 0;
-        if (k) {
-            memcpy(k->anonce, e + 17, 32);
-            k->have_anonce = 1;
-            k->have_keys = k->ft = 0;
-        }
-    } else if (!down && info == 0x0108 && k && k->have_anonce && !k->have_keys) {
-        static struct lwac_sta_entry t;
-        memset(&t, 0, sizeof(t));
-        memcpy(t.mac, mac, 6);
-        memcpy(t.anonce, k->anonce, 32);
-        t.akm = k->akm;
-        t.vlan = w->vlan;
-        if (w->sec == LWAC_SEC_DPSK)
-            k->have_keys = try_dpsk_m2(&t, w, app->sb.ac_mac, e, n, e + 17) == 0;
-        else if (w->has_pmk) {
-            sta_ptk(&t, w, app->sb.ac_mac, w->pmk, e + 17, t.kck, t.kek, t.tk);
-            k->have_keys = mic_ok(t.akm, t.kck, e, n);
-        }
-        if (k->have_keys) {
-            memcpy(k->kck, t.kck, 16);
-            memcpy(k->kek, t.kek, 16);
-            k->vlan = t.vlan;
-        }
-        memset(&t, 0, sizeof(t));
-    } else if (!down && info == 0x0308 && p && k && k->have_keys && mic_ok(k->akm, k->kck, e, n))
-        peer_learn(app, p, k, lw_be64(e + 9));
-    else if (down && p && p->keyed && lw_be64(e + 9) > p->replay && mic_ok(p->akm, p->kck, e, n)) {
-        p->replay = lw_be64(e + 9);
-        p->ours = 0; /* the controller gives it its group keys from here on */
-    }
-}
-
-/* Between a client and the controller: the keys of a sign-in with a password this AP has, and answers to group keys from here */
-void lwac_sta_watch(struct lwac_app *app, const uint8_t *dg, size_t len, int down)
-{
-    const uint8_t *f = dg + LWAC_DATA_HDR_LEN, *mac, *bssid;
-    const struct lwac_wlan_auth *w;
-    size_t flen, at;
-    if (!app->auth.group_rekey_s || len < LWAC_DATA_HDR_LEN + 24 || (dg[0] & 0xc7) != 0 || dg[1] != 0)
-        return;
-    flen = lw_be16(dg + 2);
-    if (flen < 24 || LWAC_DATA_HDR_LEN + flen > len)
-        return;
-    mac = f + (down ? 4 : 10);
-    bssid = f + (down ? 10 : 4);
-    w = lwac_auth_find_bssid(&app->auth, bssid);
-    if (!w || w->sec == LWAC_SEC_OPEN)
-        return;
-    if (!down && (f[0] == 0x00 || f[0] == 0x20)) {
-        at = f[0] ? 34 : 28;
-        if (flen >= at)
-            watch_assoc(app, w, mac, f + at, flen - at);
-    } else if ((f[0] & 0x4c) == 0x08) {
-        at = 24 + ((f[0] & 0x80) ? 4u : 0u);
-        if (flen < at + 8 || memcmp(f + at, k_eapol_snap, 8) != 0)
-            return;
-        if (down || !group_reply(app, w, mac, f + at + 8, flen - at - 8))
-            watch_eapol(app, w, mac, f + at + 8, flen - at - 8, down);
-    }
 }
 
 /* The client's key, with its VLAN and limits */
@@ -2329,9 +2184,9 @@ static void sync_nets(struct lwac_app *app, int64_t now_ms, int loaded)
         n->vk_number = k.vk[VK_NUMBER];
         n->since_ms = now_ms;
         n->retry_ms = 0;
-        for (j = 0; j < app->peer_top; j++)
-            if (peer_of(&app->peers[j], n) && (!app->peers[j].ours || fresh))
-                app->peers[j].have = n->gen; /* the controller gave them to it */
+        for (j = 0; fresh && j < app->peer_top; j++)
+            if (peer_of(&app->peers[j], n))
+                app->peers[j].have = n->gen;
     }
 }
 
@@ -2440,7 +2295,6 @@ static void end_change(struct lwac_app *app, int64_t now_ms)
     struct lwac_net *n = &app->nets[r->net];
     struct lwac_wlan_auth *w = lwac_auth_find_id(&app->auth, n->radio, n->wlan_id);
     struct lwac_gkeys k;
-    int i;
     r->step = 0;
     if (!w)
         return; /* sync_nets forgets it */
@@ -2461,9 +2315,6 @@ static void end_change(struct lwac_app *app, int64_t now_ms)
     n->cur = k;
     n->since_ms = now_ms;
     net_keep(app, n);
-    for (i = 0; i < app->peer_top; i++)
-        if (peer_of(&app->peers[i], n) && !app->peers[i].ours)
-            app->peers[i].have = n->gen;
 }
 
 static void send_step(struct lwac_app *app, int64_t now_ms)
@@ -2605,7 +2456,7 @@ static void catch_up(struct lwac_app *app, int64_t now_ms)
     int i;
     for (i = app->peer_top - 1; i >= 0; i--) {
         struct lwac_peer *p = &app->peers[i];
-        const struct lwac_net *n = p->used && p->keyed && p->ours && !p->offer ? net_find(app, p->radio, p->wlan_id) : NULL;
+        const struct lwac_net *n = p->used && p->keyed && !p->offer ? net_find(app, p->radio, p->wlan_id) : NULL;
         const struct lwac_wlan_auth *w;
         struct lwac_sta_entry *s;
         uint8_t mob[64], mac[6];
