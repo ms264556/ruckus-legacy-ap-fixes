@@ -3682,6 +3682,124 @@ static void test_ft_peer_sync(void)
     printf("PASS test_ft_peer_sync\n");
 }
 
+static void test_sae_pmksa_cache(void)
+{
+    struct lwac_app app;
+    struct sim_ctx sc;
+    struct lwac_wlan_auth *w;
+    uint8_t cl[6] = { 0x48, 0x8f, 0x4c, 0x55, 0x33, 0x11 };
+    uint8_t pmkid[16];
+    uint8_t dg[256], body[160];
+    size_t blen = 0;
+    uint8_t akm_out;
+    int64_t now = lwac_mono_ms();
+    int i;
+
+    memset(&app, 0, sizeof(app));
+    memset(&sc, 0, sizeof(sc));
+    app.ft_fd = -1;
+    app.test_sb_send = sim_sb_send;
+    app.test_ctx = &sc;
+    app.sb.state = LWAC_ST_RUN;
+    app.sb.keyed = 1;
+    memset(app.sb.keys.mic_key, 0x22, 16);
+    app.auth.profile = LWAC_PROF_ZD1051;
+
+    w = &app.auth.wlans[0];
+    w->used = 1; w->radio = 0; w->wlan_id = 24; w->vlan = 1;
+    w->sec = LWAC_SEC_PSK_SAE;
+    w->bssid[0] = 0xc8; w->bssid[1] = 0x08; w->bssid[2] = 0x73;
+    w->bssid[3] = 0xdc; w->bssid[4] = 0x66; w->bssid[5] = 0x08;
+    w->ssid_len = 11; memcpy(w->ssid, "zz-roam-mnf", 11);
+    strcpy(w->pass, "zz-m2-mix-pass-123");
+    w->pass_len = 18;
+    w->pmf = 1; w->has_gtk = 1; w->gtk_id = 1; w->has_igtk = 1; w->igtk_id = 4;
+
+    /* Seed a joined SAE client */
+    app.stas[0].state = LWAC_STA_JOINED;
+    memcpy(app.stas[0].mac, cl, 6);
+    memcpy(app.stas[0].bssid, w->bssid, 6);
+    app.stas[0].radio = 0; app.stas[0].wlan_id = 24; app.stas[0].aid = 5;
+    app.stas[0].akm = LWAC_AKM_SAE; app.stas[0].pmf = 1;
+    app.stas[0].have_sae_pmk = 1; app.stas[0].sae_fresh = 0;
+    for (i = 0; i < 32; i++) app.stas[0].sae_pmk[i] = (uint8_t)(0x40 + i);
+    for (i = 0; i < 16; i++) pmkid[i] = (uint8_t)(0x70 + i);
+    memcpy(app.stas[0].sae_pmkid, pmkid, 16);
+
+    app.peers[0].used = 1; app.peers[0].radio = 0; app.peers[0].wlan_id = 24;
+    app.peers[0].aid = 5; app.peers[0].since_ms = now - 2000;
+    memcpy(app.peers[0].mac, cl, 6);
+    app.peer_top = 1;
+
+    /* Roam eviction preserves SAE PMKSA in LWAC_STA_CACHED */
+    lwac_sta_peer_left(&app, cl, now);
+    assert(app.stas[0].state == LWAC_STA_CACHED && app.stas[0].have_sae_pmk == 1 && app.stas[0].sae_fresh == 0);
+    assert(app.stas[0].aid == 0 && lwac_peer_find(&app, cl) == NULL);
+
+    /* Returning Reassoc WITH matching PMKID succeeds (status == 0, Add Mobile sent) */
+    memset(body, 0, sizeof(body));
+    lw_put_le16(body, 0x0431); lw_put_le16(body + 2, 10);
+    memcpy(body + 4, w->bssid, 6);
+    blen = 10;
+    body[blen++] = 1; body[blen++] = 4; body[blen++] = 0x82; body[blen++] = 0x84; body[blen++] = 0x8b; body[blen++] = 0x96;
+    body[blen++] = 48; body[blen++] = 38;
+    lw_put_le16(body + blen, 1); blen += 2;
+    memcpy(body + blen, "\x00\x0f\xac\x04", 4); blen += 4;
+    lw_put_le16(body + blen, 1); blen += 2;
+    memcpy(body + blen, "\x00\x0f\xac\x04", 4); blen += 4;
+    lw_put_le16(body + blen, 1); blen += 2;
+    memcpy(body + blen, "\x00\x0f\xac\x08", 4); blen += 4;
+    lw_put_le16(body + blen, 0x00c0); blen += 2;
+    lw_put_le16(body + blen, 1); blen += 2;
+    memcpy(body + blen, pmkid, 16); blen += 16;
+
+    memset(dg, 0, 30);
+    lw_put_be16(dg + 2, (uint16_t)(24 + blen)); lw_put_be16(dg + 4, 0x2000 | 24);
+    dg[6] = 0x20; /* Reassoc Req */
+    memcpy(dg + 10, w->bssid, 6); memcpy(dg + 16, cl, 6); memcpy(dg + 22, w->bssid, 6);
+    memcpy(dg + 30, body, blen);
+    sc.sb_ctrl_cnt = 0; sc.sb_data_cnt = 0;
+    lwac_sta_handle_data(&app, dg, 30 + blen);
+    assert(sc.sb_ctrl_cnt == 1 && app.stas[0].state == LWAC_STA_M1_SENT && app.stas[0].aid != 0);
+
+    /* Deauth preserves SAE PMKSA in LWAC_STA_CACHED and sends Delete Mobile only when aid != 0 */
+    dg[6] = 0xc0; /* Deauth */
+    lw_put_be16(dg + 2, 26); lw_put_le16(dg + 30, 3);
+    sc.sb_ctrl_cnt = 0;
+    lwac_sta_handle_data(&app, dg, 32);
+    assert(sc.sb_ctrl_cnt == 1 && app.stas[0].state == LWAC_STA_CACHED && app.stas[0].have_sae_pmk == 1 && app.stas[0].aid == 0);
+    /* Second deauth sends NO Delete Mobile */
+    sc.sb_ctrl_cnt = 0;
+    lwac_sta_handle_data(&app, dg, 32);
+    assert(sc.sb_ctrl_cnt == 0 && app.stas[0].state == LWAC_STA_CACHED);
+
+    /* Returning Reassoc WITHOUT PMKID is refused with status 53 */
+    dg[6] = 0x20;
+    blen = 10 + 6 + 22;
+    body[17] = 20; /* RSN len without PMKID */
+    lw_put_be16(dg + 2, (uint16_t)(24 + blen));
+    memcpy(dg + 30, body, blen);
+    sc.sb_data_cnt = 0;
+    lwac_sta_handle_data(&app, dg, 30 + blen);
+    assert(sc.sb_data_cnt == 1 && lw_le16(sc.last_sb_data + 32) == 53);
+
+    /* Password change in reload clears cached SAE PMK */
+    {
+        char path[64];
+        FILE *f;
+        snprintf(path, sizeof(path), "/tmp/test_sae_cache_%d.conf", (int)getpid());
+        f = fopen(path, "w"); assert(f);
+        fprintf(f, "sta_profile=zd1051\nbssid=c8:08:73:dc:66:08\nssid_hex=7a7a2d726f616d2d6d6e66\nsecurity=mixed\npmf=1\npassphrase=different-pass-999\n");
+        fclose(f);
+        app.auth_path = path;
+        assert(lwac_sta_reload_auth(&app) == 0);
+        unlink(path);
+        assert(!app.stas[0].have_sae_pmk);
+    }
+    (void)akm_out;
+    printf("PASS test_sae_pmksa_cache\n");
+}
+
 int main(void)
 {
     test_lwapp_join();
@@ -3696,6 +3814,7 @@ int main(void)
     test_ft_roam();
     test_ft_own_keys();
     test_ft_peer_sync();
+    test_sae_pmksa_cache();
     test_group_keys();
     test_e2e_proxy_and_offline();
     test_offline_first_online();

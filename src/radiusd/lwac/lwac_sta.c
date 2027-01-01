@@ -399,6 +399,33 @@ static void entry_clear(struct lwac_sta_entry *s)
     memset(s, 0, sizeof(*s));
 }
 
+/* Clears an active session while keeping its SAE PMKSA so a returning client can reuse it */
+static void entry_leave(struct lwac_sta_entry *s)
+{
+    if (s->have_sae_pmk) {
+        uint8_t mac[6], bssid[6], radio = s->radio, sae_pmk[32], sae_pmkid[16];
+        uint16_t wlan_id = s->wlan_id;
+        int64_t last_seen_ms = s->last_seen_ms;
+        memcpy(mac, s->mac, 6);
+        memcpy(bssid, s->bssid, 6);
+        memcpy(sae_pmk, s->sae_pmk, 32);
+        memcpy(sae_pmkid, s->sae_pmkid, 16);
+        entry_clear(s);
+        s->state = LWAC_STA_CACHED;
+        memcpy(s->mac, mac, 6);
+        memcpy(s->bssid, bssid, 6);
+        s->radio = radio;
+        s->wlan_id = wlan_id;
+        memcpy(s->sae_pmk, sae_pmk, 32);
+        memcpy(s->sae_pmkid, sae_pmkid, 16);
+        s->have_sae_pmk = 1;
+        s->sae_fresh = 0;
+        s->last_seen_ms = last_seen_ms;
+        return;
+    }
+    entry_clear(s);
+}
+
 static struct lwac_sta_entry *sta_alloc(struct lwac_app *app, const uint8_t mac[6])
 {
     struct lwac_sta_entry *s = sta_find(app, mac);
@@ -1346,7 +1373,7 @@ void lwac_sta_peer_left(struct lwac_app *app, const uint8_t mac[6], int64_t now_
         peer_remove(app, mac);
     }
     if (s)
-        entry_clear(s);
+        entry_leave(s);
 }
 
 /* The controller deletes the network: the AP has no client of it any more, and one that comes back does so anew */
@@ -1964,9 +1991,9 @@ void lwac_sta_handle_data(struct lwac_app *app, const uint8_t *dg, size_t len)
             if (s) {
                 uint8_t mob[64];
                 size_t mob_len = 0;
-                if (lwac_build_delete_mobile(w, s->mac, s->aid, 8, mob, sizeof(mob), &mob_len) == 0)
+                if (s->aid && lwac_build_delete_mobile(w, s->mac, s->aid, 8, mob, sizeof(mob), &mob_len) == 0)
                     lwac_sb_send_mob_req(app, mob, mob_len);
-                entry_clear(s);
+                entry_leave(s);
             }
         }
     } else if (type == 2 && (subtype & 4) == 0) {

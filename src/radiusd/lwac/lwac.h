@@ -601,6 +601,7 @@ enum lwac_sta_state {
     LWAC_STA_FT_ADD,               /* moved here by a fast transition: Add Mobile is out, then its key */
     LWAC_STA_FT_KEY,
     LWAC_STA_JOINED,
+    LWAC_STA_CACHED,               /* left or roamed away, keeping SAE PMKSA for return */
 };
 
 struct lwac_sta_entry {
