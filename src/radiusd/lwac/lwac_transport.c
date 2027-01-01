@@ -21,6 +21,9 @@
 #ifndef SIOCSIFHWADDR
 #define SIOCSIFHWADDR 0x8924
 #endif
+#ifndef SIOCGIFHWADDR
+#define SIOCGIFHWADDR 0x8927
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -358,12 +361,15 @@ static int open_bridge(struct lwac_transport *t, const char *local_ip, const cha
     }
     if (!(ifr.ifr_flags & IFF_UP)) {
         struct ifreq hw;
+        static const uint8_t zero_mac[6] = { 0 };
         memset(&hw, 0, sizeof(hw));
         snprintf(hw.ifr_name, IFNAMSIZ, "%s", brname);
-        hw.ifr_hwaddr.sa_family = ARPHRD_ETHER;
-        memcpy(hw.ifr_hwaddr.sa_data, br_mac, 6);
-        if (ioctl(s, SIOCSIFHWADDR, &hw) < 0)
-            lwac_log(2, "SIOCSIFHWADDR %s failed: %s", brname, strerror(errno));
+        if (ioctl(s, SIOCGIFHWADDR, &hw) == 0 && memcmp(hw.ifr_hwaddr.sa_data, zero_mac, 6) == 0) {
+            hw.ifr_hwaddr.sa_family = ARPHRD_ETHER;
+            memcpy(hw.ifr_hwaddr.sa_data, br_mac, 6);
+            if (ioctl(s, SIOCSIFHWADDR, &hw) < 0)
+                lwac_log(2, "SIOCSIFHWADDR %s failed: %s", brname, strerror(errno));
+        }
     }
     a = (struct sockaddr_in *)&ifr.ifr_addr;
     memset(a, 0, sizeof(*a));
