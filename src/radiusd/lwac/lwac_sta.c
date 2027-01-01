@@ -1051,22 +1051,29 @@ static uint16_t ft_authenticate(struct lwac_app *app, const struct lwac_wlan_aut
     n = rsn_with_pmkid(w->rsn, w->rsn_len, r0_name, reply, cap - 5 - LWAC_FTE_LEN);
     if (!n)
         return 1;
-    k.used = 1;
-    memcpy(k.mac, sta, 6);
-    memcpy(k.bssid, w->bssid, 6);
-    memcpy(k.snonce, f.snonce, 32);
-    lwac_rand(k.anonce, 32);
-    lwac_ft_ptk_of_r1(r1, w->bssid, sta, k.anonce, k.snonce, k.kck, k.kek, k.tk);
+    at = ft_wait_find(app, sta, 0);
+    if (at && memcmp(at->bssid, w->bssid, 6) == 0 && at->akm == k.akm &&
+        memcmp(at->snonce, f.snonce, 32) == 0 && !differs(at->xxkey, k.xxkey, 32) &&
+        lwac_mono_ms() < at->until_ms) {
+        k = *at;
+    } else {
+        k.used = 1;
+        memcpy(k.mac, sta, 6);
+        memcpy(k.bssid, w->bssid, 6);
+        memcpy(k.snonce, f.snonce, 32);
+        lwac_rand(k.anonce, 32);
+        lwac_ft_ptk_of_r1(r1, w->bssid, sta, k.anonce, k.snonce, k.kck, k.kek, k.tk);
+        k.until_ms = lwac_mono_ms() + FT_WAIT_MS;
+        at = ft_wait_find(app, sta, 1);
+        *at = k;
+    }
     memset(r1, 0, sizeof(r1));
-    k.until_ms = lwac_mono_ms() + FT_WAIT_MS;
     reply[n++] = 54; reply[n++] = 3; reply[n++] = w->mdid[0]; reply[n++] = w->mdid[1]; reply[n++] = 0;
     fte = reply + n;
     build_fte(kh, fte);
     memcpy(fte + 20, k.anonce, 32);
     memcpy(fte + 52, k.snonce, 32);
     *reply_len = n + LWAC_FTE_LEN;
-    at = ft_wait_find(app, sta, 1);
-    *at = k;
     return 0;
 }
 

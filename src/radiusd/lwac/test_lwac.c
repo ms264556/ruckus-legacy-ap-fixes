@@ -2470,6 +2470,26 @@ static void test_ft_roam(void)
     assert(p[44] == 54 && p[47] == 0xb2 && p[49] == 55 && p[50] == 98 && p[52] == 0 && memcmp(p + 49 + 52, sn, 32) == 0);
     k = &g.ft[0];
     assert(k->used && memcmp(k->anonce, p + 49 + 20, 32) == 0 && g_dat[0].len == 6 + 30 + 49 + 100);
+    /* MAC retry with same SNonce returns identical ANonce; fresh SNonce rotates ANonce */
+    {
+        uint8_t first_anonce[32], sn2[32], b2[256];
+        size_t n2;
+        memcpy(first_anonce, k->anonce, 32);
+        g_none();
+        g_frame(1, sta, 0xb0, b, n, 0);
+        assert(g_ndat == 1 && g_status() == 0 && memcmp(g_dat[0].f + 6 + 30 + 49 + 20, first_anonce, 32) == 0);
+        memcpy(sn2, sn, 32); sn2[0] ^= 0xff;
+        n2 = g_ft_auth(b2, name0, sn2, mde, kh);
+        g_none();
+        g_frame(1, sta, 0xb0, b2, n2, 0);
+        assert(g_ndat == 1 && g_status() == 0 && memcmp(k->snonce, sn2, 32) == 0);
+        assert(memcmp(k->anonce, first_anonce, 32) != 0);
+        /* Restore original FT Auth for the vector's Reassociation check below */
+        k->used = 0;
+        g_none();
+        g_frame(1, sta, 0xb0, b, n, 0);
+        assert(g_ndat == 1 && g_status() == 0 && memcmp(k->snonce, sn, 32) == 0);
+    }
 
     /* From here on with the vector's ANonce */
     for (j = 0; j < 32; j++) k->anonce[j] = (uint8_t)(0x20 + j);
