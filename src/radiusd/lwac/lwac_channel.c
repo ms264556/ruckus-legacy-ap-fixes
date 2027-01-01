@@ -82,8 +82,8 @@ static uint8_t *next_automatic(uint8_t *p, size_t len, enum lwac_profile prof, s
 static int allowed(const uint8_t *v, uint8_t channel, enum lwac_profile prof)
 {
     static const uint8_t five[] = { 36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165 };
-    /* Only 10.5.1 and Unleashed have a bit for 144 */
-    int no144 = is_9(prof) || prof == LWAC_PROF_ZD1012 || prof == LWAC_PROF_ZD1031;
+    /* Only 10.5.1, 200.15 and 200.19 have a bit for 144 */
+    int no144 = is_9(prof) || prof == LWAC_PROF_ZD1012 || prof == LWAC_PROF_ZD1031 || prof == LWAC_PROF_UL2007;
     uint32_t mask = lw_be32(v + (is_9(prof) ? 26 : 27) + 4 * v[0]);
     int bit = -1, i;
     if (v[0] == 0)

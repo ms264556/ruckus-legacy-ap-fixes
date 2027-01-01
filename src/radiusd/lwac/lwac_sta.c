@@ -3,7 +3,7 @@
  * lwac_sta.c - Local station authenticator for offline mode (12222 data channel + 0x27 Mobile Configure).
  * Supports Open, WPA2-PSK (AKM 2 & 6), WPA3-SAE (AKM 8, H&P + H2E, PMF), WPA2/WPA3 transition, DPSK and 802.11r,
  * renews the group keys while the controller is away,
- * emitting exact ZdWireProfile layouts for ZD 9.8.3 / 9.12.3 / 10.1.2 / 10.3.1 / 10.5.1 and Unleashed 200.15.
+ * emitting exact ZdWireProfile layouts for ZD 9.8.3 / 9.12.3 / 10.1.2 / 10.3.1 / 10.5.1 and Unleashed 200.7 / 200.15 / 200.19.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -138,7 +138,7 @@ int lwac_build_add_mobile(enum lwac_profile prof, const struct lwac_wlan_auth *w
     lw_put_be16(add + 0x4b, w->idle_timeout);
     add[0x51] = 3; /* no role */
 
-    if (prof == LWAC_PROF_ZD1012)
+    if (prof == LWAC_PROF_ZD1012 || prof == LWAC_PROF_UL2007)
         add_plen = apply_gaps(add, 94, g_add_1012, 1, add_p);
     else if (prof == LWAC_PROF_UL20019)
         add_plen = apply_gaps(add, 94, g_add_20019, 1, add_p);
@@ -175,7 +175,7 @@ int lwac_build_add_mobile(enum lwac_profile prof, const struct lwac_wlan_auth *w
 
     if (prof == LWAC_PROF_UL20015 || prof == LWAC_PROF_UL20019)
         vnd_plen = apply_gaps(vnd, vnd_len, g_sta_20015, 1, vnd_p);
-    else if (prof == LWAC_PROF_ZD1012)
+    else if (prof == LWAC_PROF_ZD1012 || prof == LWAC_PROF_UL2007)
         vnd_plen = apply_gaps(vnd, vnd_len, g_sta_1012, 2, vnd_p);
     else if (prof == LWAC_PROF_ZD9123 || prof == LWAC_PROF_ZD983 || prof == LWAC_PROF_ZD983_EARLY)
         vnd_plen = apply_gaps(vnd, vnd_len, g_sta_9x, 2, vnd_p);
@@ -218,7 +218,7 @@ int lwac_build_update_mobile_key(enum lwac_profile prof, const struct lwac_wlan_
     lw_put_be32(u + 0x35, down_kbps);
     lw_put_be16(u + 0x3d, w->idle_timeout);
 
-    if (prof == LWAC_PROF_ZD1012)
+    if (prof == LWAC_PROF_ZD1012 || prof == LWAC_PROF_UL2007)
         ulen = apply_gaps(u, 322, g_upd_1012, 1, up);
     else if (prof == LWAC_PROF_ZD9123)
         ulen = apply_gaps(u, 322, g_upd_9123, 1, up);

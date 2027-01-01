@@ -33,6 +33,7 @@ struct cache_hdr {
 enum lwac_profile lwac_profile_from_str(const char *s)
 {
     if (!s) return LWAC_PROF_ZD1051;
+    if (strcmp(s, "ul2007") == 0)  return LWAC_PROF_UL2007;
     if (strcmp(s, "ul20015") == 0) return LWAC_PROF_UL20015;
     if (strcmp(s, "ul20019") == 0) return LWAC_PROF_UL20019;
     if (strcmp(s, "zd1012") == 0) return LWAC_PROF_ZD1012;
@@ -45,6 +46,7 @@ enum lwac_profile lwac_profile_from_str(const char *s)
 
 enum lwac_profile lwac_profile_from_ver(const uint8_t ver[8])
 {
+    if (ver[0] == 200 && ver[1] == 7)  return LWAC_PROF_UL2007;
     if (ver[0] == 200 && ver[1] == 15) return LWAC_PROF_UL20015;
     if (ver[0] == 200 && ver[1] == 19) return LWAC_PROF_UL20019;
     if (ver[0] == 10 && ver[1] == 1)   return LWAC_PROF_ZD1012;
@@ -57,6 +59,7 @@ enum lwac_profile lwac_profile_from_ver(const uint8_t ver[8])
 const char *lwac_profile_name(enum lwac_profile p)
 {
     switch (p) {
+    case LWAC_PROF_UL2007:      return "ul2007";
     case LWAC_PROF_UL20015:     return "ul20015";
     case LWAC_PROF_UL20019:     return "ul20019";
     case LWAC_PROF_ZD1012:      return "zd1012";
@@ -74,6 +77,7 @@ const char *lwac_profile_name(enum lwac_profile p)
  *   - 200.19: +133 bytes (Add 0x0c, 4; Add 0x1a4, 129) -> 0x5d5, 0x5d6
  *   - 10.3.1: -64 bytes (Cut 0x164, 64) -> 0x510, 0x511
  *   - 10.1.2: -65 bytes (Cut 0x29, 2; Cut 0x164, 64; Add 0x319, 1) -> 0x50f, 0x510
+ *   - 200.7: -66 bytes (Cut 0x29, 2; Cut 0x164, 64) -> 0x50e, 0x50f
  */
 int lwac_sysinfo_keep_ac_offset(enum lwac_profile p, int *off_550, int *off_551)
 {
@@ -87,6 +91,8 @@ int lwac_sysinfo_keep_ac_offset(enum lwac_profile p, int *off_550, int *off_551)
         *off_550 = 0x510; *off_551 = 0x511; return 0;
     case LWAC_PROF_ZD1012:
         *off_550 = 0x50f; *off_551 = 0x510; return 0;
+    case LWAC_PROF_UL2007:
+        *off_550 = 0x50e; *off_551 = 0x50f; return 0;
     case LWAC_PROF_ZD9123:
         *off_550 = 0x4e3; *off_551 = 0x4e4; return 0;
     case LWAC_PROF_ZD983:

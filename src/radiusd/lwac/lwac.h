@@ -209,6 +209,7 @@ enum lwac_profile {
     LWAC_PROF_ZD983,
     LWAC_PROF_ZD983_EARLY,
     LWAC_PROF_UL20019,
+    LWAC_PROF_UL2007,
 };
 
 /* WLAN AKM / security modes */

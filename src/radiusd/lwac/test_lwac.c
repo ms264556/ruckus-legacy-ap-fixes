@@ -1719,6 +1719,67 @@ static void test_channels(void)
     assert(five[1] == 149);
 }
 
+/* Unleashed 200.7: profile resolution, SysInfo 0x50e/0x50f, no channel 144 bit, and 10.1.2-equal mobile layouts */
+static void test_unleashed_2007(void)
+{
+    static struct lwac_app app;
+    static const uint8_t ver[8] = { 200,7,10,202, 0,0,0,145 }, sta[6] = { 2,0,0,0,7,1 };
+    static const uint8_t key[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+    uint8_t *cfg = calloc(1, 3 + 4 + 3151);
+    uint8_t h[3][32], el[42], a[2][600], u[2][400];
+    size_t na[2], nu[2];
+    int off0 = 0, off1 = 0, i;
+    struct lwac_wlan_auth w;
+
+    assert(lwac_profile_from_ver(ver) == LWAC_PROF_UL2007 && lwac_profile_from_str("ul2007") == LWAC_PROF_UL2007);
+    assert(strcmp(lwac_profile_name(LWAC_PROF_UL2007), "ul2007") == 0);
+    assert(lwac_sysinfo_keep_ac_offset(LWAC_PROF_UL2007, &off0, &off1) == 0 && off0 == 0x50e && off1 == 0x50f);
+
+    /* SysInfo: 3151 bytes, allow_all_ac=0 at 0x50e, keep_ap_ac=1 at 0x50f, SysInfo.Time at 0x0c masked in hash */
+    assert(cfg);
+    cfg[0] = LWAPP_EL_VENDOR; lw_put_be16(cfg + 1, 4 + 3151); lw_put_be32(cfg + 3, 0x00168168u);
+    lw_put_be16(cfg + 7, 0x000a); lw_put_be16(cfg + 9, 3147);
+    cfg[7 + 0x50e] = 1; cfg[7 + 0x551] = 7;
+    assert(lwac_patch_sysinfo_keep_ac(cfg, 3 + 4 + 3151, LWAC_PROF_UL2007) == 1);
+    assert(cfg[7 + 0x50e] == 0 && cfg[7 + 0x50f] == 1 && cfg[7 + 0x551] == 7 && cfg[7 + 0x550] == 0);
+    lwac_hash_cfg_resp(cfg, 3 + 4 + 3151, LWAC_PROF_UL2007, h[0]);
+    cfg[7 + 0x0f] = 5;
+    lwac_hash_cfg_resp(cfg, 3 + 4 + 3151, LWAC_PROF_UL2007, h[1]);
+    cfg[7 + 0x10] = 5;
+    lwac_hash_cfg_resp(cfg, 3 + 4 + 3151, LWAC_PROF_UL2007, h[2]);
+    assert(memcmp(h[0], h[1], 32) == 0 && memcmp(h[1], h[2], 32) != 0);
+    free(cfg);
+
+    /* Element 8 (39 B): channel 149 uses bit 19, channel 144 has no mask bit */
+    memset(&app, 0, sizeof(app));
+    app.cache.profile = LWAC_PROF_UL2007;
+    memset(el, 0, sizeof(el));
+    el[0] = LWAPP_EL_WLAN_RADIO; lw_put_be16(el + 1, 39);
+    el[3 + 0] = 1;
+    lw_put_be32(el + 3 + 31, 1u << 19);
+    app.channel[1] = 149;
+    lwac_channel_keep(&app, el, sizeof(el));
+    assert(el[3 + 1] == 149);
+    el[3 + 1] = 0;
+    app.channel[1] = 144;
+    lwac_channel_keep(&app, el, sizeof(el));
+    assert(el[3 + 1] == 0);
+
+    /* Mobile messages match 10.1.2 byte-for-byte (Add Mobile 93, Station 0x18, Update Mobile Param 321) */
+    memset(&w, 0, sizeof(w));
+    w.used = 1; w.radio = 1; w.wlan_id = 3; w.sec = LWAC_SEC_PSK; w.vlan = 1;
+    memset(w.bssid, 0x42, 6);
+    for (i = 0; i < 2; i++) {
+        enum lwac_profile prof = i ? LWAC_PROF_UL2007 : LWAC_PROF_ZD1012;
+        assert(lwac_build_add_mobile(prof, &w, sta, 5, 0x31, 10, 1, 0, (const uint8_t *)"\x8c\x12", 2,
+                                     NULL, 0, NULL, 0, NULL, 0, a[i], sizeof(a[i]), &na[i]) == 0);
+        assert(lwac_build_update_mobile_key(prof, &w, sta, key, 1000, 2000, u[i], sizeof(u[i]), &nu[i]) == 0);
+    }
+    assert(lw_be16(a[1] + 1) == 93 && na[0] == na[1] && memcmp(a[0], a[1], na[0]) == 0);
+    assert(lw_be16(u[1] + 1) == 321 && nu[0] == nu[1] && memcmp(u[0], u[1], nu[0]) == 0);
+    printf("PASS test_unleashed_2007\n");
+}
+
 /* Unleashed 200.19: its layouts, the id of the join in element 45 and not in the header, the longer head of its reports */
 static void test_unleashed_20019(void)
 {
@@ -3837,6 +3898,7 @@ int main(void)
     test_replaced_network();
     test_channels();
     test_radar();
+    test_unleashed_2007();
     test_unleashed_20019();
     test_times();
     test_many_passwords();
