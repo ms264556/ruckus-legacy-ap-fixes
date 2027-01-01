@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  * lwac_main.c - Entry point, event loop, monotonic clock, CRC32, and logging for the lwac role of rmc-radiusd.
- * Usage: rmc-radiusd lwac [--mode ppp|udp] [--local-ip IP] [--peer-ip IP] [--upstream IP]
+ * Usage: rmc-radiusd lwac [--mode ppp|bridge|udp] [--local-ip IP] [--peer-ip IP] [--upstream IP]
  *                         [--cache PATH] [--auth-conf PATH] [--pidfile PATH] [--grace-ms N] [--log-level N]
  */
 #include <errno.h>
@@ -183,6 +183,8 @@ int rmc_lwac_main(int argc, char *argv[])
                 app.mode = LWAC_MODE_UDP;
                 app.local_ip = LWAC_DEF_UDP_IP;
                 app.peer_ip = LWAC_DEF_UDP_IP;
+            } else if (strcmp(argv[i], "bridge") == 0) {
+                app.mode = LWAC_MODE_BRIDGE;
             } else {
                 app.mode = LWAC_MODE_PPP;
             }
@@ -196,7 +198,7 @@ int rmc_lwac_main(int argc, char *argv[])
         else if (strcmp(argv[i], "--log-level") == 0 && i + 1 < argc) app.log_level = atoi(argv[++i]);
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             fprintf(stderr,
-                "usage: rmc-radiusd lwac [--mode ppp|udp] [--local-ip IP] [--peer-ip IP] [--upstream IP]\n"
+                "usage: rmc-radiusd lwac [--mode ppp|bridge|udp] [--local-ip IP] [--peer-ip IP] [--upstream IP]\n"
                 "                        [--cache PATH] [--auth-conf PATH] [--pidfile PATH] [--grace-ms N] [--log-level N]\n");
             return 0;
         }

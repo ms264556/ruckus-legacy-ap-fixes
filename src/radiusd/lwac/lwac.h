@@ -196,6 +196,7 @@ enum lwac_wtp_state {
 enum lwac_mode {
     LWAC_MODE_PPP = 0,
     LWAC_MODE_UDP = 1,
+    LWAC_MODE_BRIDGE = 2,
 };
 
 /* Firmware wire profile for station (0x27) & SysInfo (0x550/0x551) offsets */
@@ -381,6 +382,8 @@ struct lwac_transport {
     int have_ap_data;
     /* PPP mode state */
     struct lwac_ppp_ctx ppp;
+    /* Bridge mode state (port-less rmc0) */
+    int br_fd;
     uint32_t last_ap_ip_n;
     uint16_t last_ap_cport;
     uint16_t last_ap_dport;

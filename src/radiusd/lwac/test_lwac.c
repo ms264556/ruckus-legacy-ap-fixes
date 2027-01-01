@@ -1509,6 +1509,13 @@ static void test_pass_turn(void)
     memcpy(q, p, 40);
     q[15] = 9;
     assert(lwac_pass_turn(&tr, q, 40) != 0);
+    /* Bridge mode reuses pass_port turning identically and reports br_fd via fd(0) */
+    tr.mode = LWAC_MODE_BRIDGE;
+    tr.br_fd = 42;
+    assert(lwac_transport_fd(&tr, 0) == 42 && lwac_transport_fd(&tr, 1) == -1 && lwac_transport_fd(&tr, 2) == -1);
+    memcpy(q, p, 40);
+    assert(lwac_pass_turn(&tr, q, 40) == 0);
+    assert(q[15] == 2 && q[19] == 1 && lw_be16(q + 20) == 40000 && lw_be16(q + 22) == 0x8123);
     printf("PASS test_pass_turn\n");
 }
 

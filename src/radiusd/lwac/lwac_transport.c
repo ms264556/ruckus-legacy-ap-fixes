@@ -13,7 +13,14 @@
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
 #include <net/if.h>
+#include <net/if_arp.h>
 #include <netinet/in.h>
+#ifndef SIOCBRADDBR
+#define SIOCBRADDBR 0x89a0
+#endif
+#ifndef SIOCSIFHWADDR
+#define SIOCSIFHWADDR 0x8924
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -265,26 +272,172 @@ fail:
  * it came from (rks_acl_filter_in, rudb_find), and it has none. Sent to the AP's own address on a raw socket it comes in on lo, with
  * a MAC header. What the AP sends still comes over ppp0.
  */
+static int open_raw_ip(void)
+{
+    int one = 1;
+    int fd = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
+    if (fd < 0 || setsockopt(fd, IPPROTO_IP, IP_HDRINCL, &one, sizeof(one)) < 0) {
+        lwac_log(1, "raw socket failed: %s", strerror(errno));
+        if (fd >= 0)
+            close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 static int raw_send_ip(struct lwac_ppp_ctx *p, const uint8_t *ip, size_t iplen)
 {
     struct sockaddr_in a;
-    int one = 1;
     if (iplen < 20)
         return -1;
     if (p->raw_fd < 0) {
-        p->raw_fd = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
-        if (p->raw_fd < 0 || setsockopt(p->raw_fd, IPPROTO_IP, IP_HDRINCL, &one, sizeof(one)) < 0) {
-            lwac_log(1, "raw socket failed: %s", strerror(errno));
-            if (p->raw_fd >= 0)
-                close(p->raw_fd);
-            p->raw_fd = -1;
+        p->raw_fd = open_raw_ip();
+        if (p->raw_fd < 0)
             return -1;
-        }
     }
     memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET;
     memcpy(&a.sin_addr, ip + 16, 4);
     return sendto(p->raw_fd, ip, iplen, 0, (struct sockaddr *)&a, sizeof(a)) == (ssize_t)iplen ? 0 : -1;
+}
+
+static int ip_send(struct lwac_transport *t, const uint8_t *ip, size_t iplen);
+
+static int write_proc_val(const char *path, const char *val)
+{
+    int fd = open(path, O_WRONLY);
+    if (fd < 0)
+        return -1;
+    if (write(fd, val, strlen(val)) < 0) {
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    return 0;
+}
+
+/*
+ * Port-less bridge transport (rmc0): decouples the interface from lwac's lifetime so killing/restarting lwac
+ * never unregisters a netdevice (fixing the ARM 3.14 ppp0 unregister_netdevice hang).
+ */
+static int open_bridge(struct lwac_transport *t, const char *local_ip, const char *peer_ip)
+{
+    static const char brname[] = "rmc0";
+    static const uint8_t br_mac[6] = { 0x02, 0x52, 0x4d, 0x43, 0x00, 0x01 };
+    static const uint8_t peer_mac[6] = { 0x02, 0x52, 0x4d, 0x43, 0x00, 0x02 };
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    struct ifreq ifr;
+    struct sockaddr_in *a;
+    struct arpreq req;
+    struct sockaddr_ll ll;
+    struct sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)(SKF_AD_OFF + SKF_AD_PKTTYPE)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PACKET_OUTGOING, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 16),                 /* IPv4 dst == peer_ip */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ntohl(t->peer_ip_n), 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, 0xffff),
+        BPF_STMT(BPF_RET | BPF_K, 0),
+    };
+    struct sock_fprog prog = { sizeof(code) / sizeof(code[0]), code };
+
+    if (s < 0) {
+        lwac_log(1, "bridge control socket failed: %s", strerror(errno));
+        return -1;
+    }
+    if (ioctl(s, SIOCBRADDBR, brname) < 0 && errno != EEXIST) {
+        lwac_log(1, "SIOCBRADDBR %s failed: %s", brname, strerror(errno));
+        close(s);
+        return -1;
+    }
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, IFNAMSIZ, "%s", brname);
+    if (ioctl(s, SIOCGIFFLAGS, &ifr) < 0) {
+        lwac_log(1, "SIOCGIFFLAGS %s failed: %s", brname, strerror(errno));
+        close(s);
+        return -1;
+    }
+    if (!(ifr.ifr_flags & IFF_UP)) {
+        struct ifreq hw;
+        memset(&hw, 0, sizeof(hw));
+        snprintf(hw.ifr_name, IFNAMSIZ, "%s", brname);
+        hw.ifr_hwaddr.sa_family = ARPHRD_ETHER;
+        memcpy(hw.ifr_hwaddr.sa_data, br_mac, 6);
+        if (ioctl(s, SIOCSIFHWADDR, &hw) < 0)
+            lwac_log(2, "SIOCSIFHWADDR %s failed: %s", brname, strerror(errno));
+    }
+    a = (struct sockaddr_in *)&ifr.ifr_addr;
+    memset(a, 0, sizeof(*a));
+    a->sin_family = AF_INET;
+    if (inet_pton(AF_INET, local_ip, &a->sin_addr) != 1 || ioctl(s, SIOCSIFADDR, &ifr) < 0) {
+        lwac_log(1, "SIOCSIFADDR %s %s failed: %s", brname, local_ip, strerror(errno));
+        close(s);
+        return -1;
+    }
+    if (inet_pton(AF_INET, "255.255.255.252", &a->sin_addr) != 1 || ioctl(s, SIOCSIFNETMASK, &ifr) < 0) {
+        lwac_log(1, "SIOCSIFNETMASK %s failed: %s", brname, strerror(errno));
+        close(s);
+        return -1;
+    }
+    ifr.ifr_mtu = 1500;
+    if (ioctl(s, SIOCSIFMTU, &ifr) < 0)
+        lwac_log(2, "SIOCSIFMTU %s failed: %s", brname, strerror(errno));
+    if (ioctl(s, SIOCGIFFLAGS, &ifr) < 0) {
+        close(s);
+        return -1;
+    }
+    ifr.ifr_flags |= IFF_UP | IFF_RUNNING;
+    if (ioctl(s, SIOCSIFFLAGS, &ifr) < 0) {
+        lwac_log(1, "SIOCSIFFLAGS %s up failed: %s", brname, strerror(errno));
+        close(s);
+        return -1;
+    }
+    (void)write_proc_val("/proc/sys/net/ipv6/conf/rmc0/disable_ipv6", "1\n");
+    (void)write_proc_val("/proc/sys/net/ipv4/conf/rmc0/rp_filter", "0\n");
+
+    memset(&req, 0, sizeof(req));
+    a = (struct sockaddr_in *)&req.arp_pa;
+    a->sin_family = AF_INET;
+    if (inet_pton(AF_INET, peer_ip, &a->sin_addr) != 1) {
+        close(s);
+        return -1;
+    }
+    req.arp_ha.sa_family = ARPHRD_ETHER;
+    memcpy(req.arp_ha.sa_data, peer_mac, 6);
+    req.arp_flags = ATF_COM | ATF_PERM;
+    snprintf(req.arp_dev, sizeof(req.arp_dev), "%s", brname);
+    if (ioctl(s, SIOCSARP, &req) < 0) {
+        lwac_log(1, "SIOCSARP %s on %s failed: %s", peer_ip, brname, strerror(errno));
+        close(s);
+        return -1;
+    }
+    close(s);
+
+    t->br_fd = socket(AF_PACKET, SOCK_DGRAM, 0);
+    if (t->br_fd < 0) {
+        lwac_log(1, "AF_PACKET socket for %s failed: %s", brname, strerror(errno));
+        return -1;
+    }
+    if (setsockopt(t->br_fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)) != 0)
+        lwac_log(2, "BPF filter on %s skipped: %s", brname, strerror(errno));
+    memset(&ll, 0, sizeof(ll));
+    ll.sll_family = AF_PACKET;
+    ll.sll_protocol = htons(ETH_P_IP);
+    ll.sll_ifindex = (int)if_nametoindex(brname);
+    if (!ll.sll_ifindex || bind(t->br_fd, (struct sockaddr *)&ll, sizeof(ll)) != 0 ||
+        fcntl(t->br_fd, F_SETFL, O_NONBLOCK) != 0) {
+        lwac_log(1, "bind AF_PACKET %s failed: %s", brname, strerror(errno));
+        close(t->br_fd);
+        t->br_fd = -1;
+        return -1;
+    }
+    t->ppp.raw_fd = open_raw_ip();
+    if (t->ppp.raw_fd < 0) {
+        close(t->br_fd);
+        t->br_fd = -1;
+        return -1;
+    }
+    lwac_log(2, "transport bridge ready: %s (%s <-> %s)", brname, local_ip, peer_ip);
+    return 0;
 }
 
 static int ppp_send_ip(struct lwac_ppp_ctx *p, const uint8_t *ip, size_t iplen)
@@ -328,6 +481,13 @@ static int ppp_send_ip(struct lwac_ppp_ctx *p, const uint8_t *ip, size_t iplen)
         off += w;
     }
     return 0;
+}
+
+static int ip_send(struct lwac_transport *t, const uint8_t *ip, size_t iplen)
+{
+    if (t->mode == LWAC_MODE_BRIDGE || LWAC_DELIVER_RAW)
+        return raw_send_ip(&t->ppp, ip, iplen);
+    return ppp_send_ip(&t->ppp, ip, iplen);
 }
 
 static int open_udp_sock(const char *ip, uint16_t port)
@@ -592,7 +752,7 @@ int lwac_transport_open(struct lwac_transport *t, enum lwac_mode mode,
 {
     memset(t, 0, sizeof(*t));
     t->mode = mode;
-    t->fd_ctrl = t->fd_data = t->fd_tagged = -1;
+    t->fd_ctrl = t->fd_data = t->fd_tagged = t->br_fd = -1;
     t->ppp.pty_m = t->ppp.pty_s = t->ppp.chan_fd = t->ppp.unit_fd = t->ppp.raw_fd = -1;
     if (inet_pton(AF_INET, local_ip, &t->local_ip_n) != 1 ||
         inet_pton(AF_INET, peer_ip, &t->peer_ip_n) != 1)
@@ -613,6 +773,8 @@ int lwac_transport_open(struct lwac_transport *t, enum lwac_mode mode,
         lwac_log(2, "transport udp ready: %s:%u/%u (SO_NO_CHECK)", peer_ip, LWAC_CTRL_PORT, LWAC_DATA_PORT);
         return 0;
     }
+    if (mode == LWAC_MODE_BRIDGE)
+        return open_bridge(t, local_ip, peer_ip);
     return open_ppp(&t->ppp, local_ip, peer_ip);
 }
 
@@ -626,6 +788,7 @@ void lwac_transport_close(struct lwac_transport *t)
     if (t->fd_ctrl >= 0) { close(t->fd_ctrl); t->fd_ctrl = -1; }
     if (t->fd_data >= 0) { close(t->fd_data); t->fd_data = -1; }
     if (t->fd_tagged >= 0) { close(t->fd_tagged); t->fd_tagged = -1; }
+    if (t->br_fd >= 0) { close(t->br_fd); t->br_fd = -1; }
     if (t->ppp.unit_fd >= 0) { close(t->ppp.unit_fd); t->ppp.unit_fd = -1; }
     if (t->ppp.raw_fd >= 0) { close(t->ppp.raw_fd); t->ppp.raw_fd = -1; }
     if (t->ppp.chan_fd >= 0) { close(t->ppp.chan_fd); t->ppp.chan_fd = -1; }
@@ -637,6 +800,8 @@ int lwac_transport_fd(const struct lwac_transport *t, int which)
 {
     if (t->mode == LWAC_MODE_UDP)
         return which == 0 ? t->fd_ctrl : which == 1 ? t->fd_data : t->fd_tagged;
+    if (t->mode == LWAC_MODE_BRIDGE)
+        return which == 0 ? t->br_fd : -1;
     return which == 0 ? t->ppp.pty_m : -1;
 }
 
@@ -703,7 +868,7 @@ int lwac_transport_send(struct lwac_transport *t, int is_data, const uint8_t *bu
                 tx_ctrl_log++;
             }
         }
-        if (ppp_send_ip(&t->ppp, pkt, tlen) != 0) {
+        if (ip_send(t, pkt, tlen) != 0) {
             t->tx_err++;
             return -1;
         }
@@ -711,7 +876,7 @@ int lwac_transport_send(struct lwac_transport *t, int is_data, const uint8_t *bu
     }
 }
 
-static void ppp_send_tcp_rst(struct lwac_ppp_ctx *p, uint32_t saddr, uint32_t daddr,
+static void ppp_send_tcp_rst(struct lwac_transport *t, uint32_t saddr, uint32_t daddr,
                              const uint8_t *pkt, size_t len, size_t ihl)
 {
     static uint16_t rst_ipid = 1;
@@ -758,11 +923,11 @@ static void ppp_send_tcp_rst(struct lwac_ppp_ctx *p, uint32_t saddr, uint32_t da
     rst[33] = out_flags;
     csum = l4_csum(daddr, saddr, 6, rst + 20, 20);
     lw_put_be16(rst + 36, csum);
-    ppp_send_ip(p, rst, sizeof(rst));
+    ip_send(t, rst, sizeof(rst));
     lwac_log(2, "ppp rx tcp -> :%u (sent RST)", (unsigned)dport);
 }
 
-static void ppp_send_icmp_port_unreach(struct lwac_ppp_ctx *p, uint32_t saddr, uint32_t daddr,
+static void ppp_send_icmp_port_unreach(struct lwac_transport *t, uint32_t saddr, uint32_t daddr,
                                        const uint8_t *pkt, size_t len, size_t ihl, uint16_t dport)
 {
     static uint16_t icmp_ipid = 1;
@@ -788,7 +953,7 @@ static void ppp_send_icmp_port_unreach(struct lwac_ppp_ctx *p, uint32_t saddr, u
     memcpy(icmp + 28, pkt, qlen);
     csum = ip_csum(icmp + 20, 8 + qlen);
     lw_put_be16(icmp + 22, csum);
-    ppp_send_ip(p, icmp, tlen);
+    ip_send(t, icmp, tlen);
     lwac_log(2, "ppp rx udp -> :%u (sent ICMP port-unreach)", (unsigned)dport);
 }
 
@@ -825,7 +990,7 @@ static void handle_ip_pkt(struct lwac_transport *t, const uint8_t *pkt, size_t l
             echo[ihl + 2] = echo[ihl + 3] = 0;
             ec = ip_csum(echo + ihl, len - ihl);
             lw_put_be16(echo + ihl + 2, ec);
-            if (ppp_send_ip(&t->ppp, echo, len) == 0)
+            if (ip_send(t, echo, len) == 0)
                 t->icmp_echo++;
         }
         return;
@@ -835,11 +1000,11 @@ static void handle_ip_pkt(struct lwac_transport *t, const uint8_t *pkt, size_t l
         if (len <= sizeof(turned)) {
             memcpy(turned, pkt, len);
             if (lwac_pass_turn(t, turned, len) == 0) {
-                ppp_send_ip(&t->ppp, turned, len);
+                ip_send(t, turned, len);
                 return;
             }
         }
-        ppp_send_tcp_rst(&t->ppp, saddr, daddr, pkt, len, ihl);
+        ppp_send_tcp_rst(t, saddr, daddr, pkt, len, ihl);
         return;
     }
     if (pkt[9] != 17 || ihl + 8 > len)
@@ -869,14 +1034,26 @@ static void handle_ip_pkt(struct lwac_transport *t, const uint8_t *pkt, size_t l
         t->last_ap_dport = sport;
         cb(ctx, 1, pkt + ihl + 8, (size_t)(ulen - 8));
     } else {
-        ppp_send_icmp_port_unreach(&t->ppp, saddr, daddr, pkt, len, ihl, dport);
+        ppp_send_icmp_port_unreach(t, saddr, daddr, pkt, len, ihl, dport);
     }
 }
 
 void lwac_transport_read(struct lwac_transport *t, int which, lwac_rx_cb cb, void *ctx)
 {
     static uint8_t buf[4096];
-    if (t->mode == LWAC_MODE_UDP && which == 2) {
+    if (t->mode == LWAC_MODE_BRIDGE) {
+        int count;
+        for (count = 0; count < 64; count++) {
+            struct sockaddr_ll ll;
+            socklen_t lll = sizeof(ll);
+            ssize_t n = recvfrom(t->br_fd, buf, sizeof(buf), 0, (struct sockaddr *)&ll, &lll);
+            if (n <= 0)
+                break;
+            if (ll.sll_pkttype != PACKET_OUTGOING)
+                continue;
+            handle_ip_pkt(t, buf, (size_t)n, cb, ctx);
+        }
+    } else if (t->mode == LWAC_MODE_UDP && which == 2) {
         ssize_t n = recv(t->fd_tagged, buf, sizeof(buf), 0);
         size_t len = 0;
         const uint8_t *d = n > 0 ? data_of(t, buf, (size_t)n, &len) : NULL;
