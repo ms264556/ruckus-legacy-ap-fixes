@@ -729,6 +729,15 @@ struct lwac_ft_cache {
     int64_t until_ms;
 };
 
+/* Per-peer replay window and sync rate-limit state for RFT1 */
+struct lwac_ft_peer_state {
+    int used;
+    uint8_t mac[6], boot_id[3];
+    uint32_t max_seq;
+    uint64_t win;
+    int64_t last_sync_ms;
+};
+
 /* A sign-in the controller answers, as it passes through */
 struct lwac_watch {
     uint8_t used, mac[6], bssid[6];
@@ -1023,7 +1032,10 @@ struct lwac_app {
     struct lwac_rekey rekey;
     struct lwac_ft_wait ft[LWAC_FT_PENDING];
     struct lwac_ft_cache ft_cache[LWAC_MAX_STAS];
+    struct lwac_ft_peer_state ft_seen[LWAC_MAX_FT_PEERS];
     int ft_fd;
+    uint8_t ft_boot_id[3];
+    uint32_t ft_tx_seq;
     uint8_t ft_bound_secret[16];
     int ft_bound;
     struct lwac_watch watch[LWAC_WATCH];

@@ -3594,14 +3594,25 @@ static void test_ft_peer_sync(void)
             tmp.test_ft_send = ft_cap_send; tmp.test_ctx = &c1;
             lwac_ft_peer_push_key(&tmp, &ap1.auth.wlans[0], &ap1.stas[0], now);
             assert(c1.count == 1 && c1.dst[0] == ip2);
-            /* Reject unauthorized source IP and tampered ciphertext */
+            /* Reject unauthorized source IP, tampered ciphertext, and self-reflection */
             lwac_ft_peer_ingest(&ap2, ip_bad, c1.pkt[0], c1.len[0], now);
             assert(lwac_ft_cache_find(&ap2, &ap2.auth.wlans[0], cl, akm, now) == NULL);
             c1.pkt[0][c1.len[0] - 1] ^= 1;
             lwac_ft_peer_ingest(&ap2, ip1, c1.pkt[0], c1.len[0], now);
             assert(lwac_ft_cache_find(&ap2, &ap2.auth.wlans[0], cl, akm, now) == NULL);
             c1.pkt[0][c1.len[0] - 1] ^= 1;
+            lwac_ft_peer_ingest(&ap1, ip2, c1.pkt[0], c1.len[0], now); /* reflection (allowed src IP, own MAC) */
+            assert(lwac_ft_cache_find(&ap1, &ap1.auth.wlans[0], cl, akm, now) == NULL);
             /* Valid packet populates AP2 ft_cache */
+            lwac_ft_peer_ingest(&ap2, ip1, c1.pkt[0], c1.len[0], now);
+            assert(lwac_ft_cache_find(&ap2, &ap2.auth.wlans[0], cl, akm, now) != NULL);
+            /* Exact replay is rejected even after cache slot is dropped */
+            lwac_ft_cache_drop_mac(&ap2, cl);
+            lwac_ft_peer_ingest(&ap2, ip1, c1.pkt[0], c1.len[0], now);
+            assert(lwac_ft_cache_find(&ap2, &ap2.auth.wlans[0], cl, akm, now) == NULL);
+            /* Re-push fresh packet with next sequence number to continue roam test */
+            c1.count = 0;
+            lwac_ft_peer_push_key(&tmp, &ap1.auth.wlans[0], &ap1.stas[0], now);
             lwac_ft_peer_ingest(&ap2, ip1, c1.pkt[0], c1.len[0], now);
             assert(lwac_ft_cache_find(&ap2, &ap2.auth.wlans[0], cl, akm, now) != NULL);
         }
@@ -3632,6 +3643,15 @@ static void test_ft_peer_sync(void)
             lwac_ft_peer_ingest(&ap1, ip2, c2.pkt[0], c2.len[0], now);
             assert(s1.sb_ctrl_cnt == 1 && lwac_peer_find(&ap1, cl) == NULL);
             assert(lwac_ft_cache_find(&ap1, &ap1.auth.wlans[0], cl, akm, now) != NULL);
+            /* Replayed FT_MSG_LEFT must be ignored */
+            ap1.peers[0].used = 1; ap1.peers[0].radio = 0; ap1.peers[0].wlan_id = 3;
+            ap1.peers[0].aid = 8; ap1.peers[0].since_ms = now - 1000;
+            memcpy(ap1.peers[0].mac, cl, 6);
+            ap1.peer_top = 1;
+            s1.sb_ctrl_cnt = 0;
+            lwac_ft_peer_ingest(&ap1, ip2, c2.pkt[0], c2.len[0], now);
+            assert(s1.sb_ctrl_cnt == 0 && lwac_peer_find(&ap1, cl) != NULL);
+            memset(&ap1.peers[0], 0, sizeof(ap1.peers[0])); ap1.peer_top = 0;
         }
         /* Return FT Authentication on AP1 succeeds using preserved ft_cache key */
         memcpy(dg + 10, ap1.auth.wlans[0].bssid, 6); memcpy(dg + 22, ap1.auth.wlans[0].bssid, 6);
