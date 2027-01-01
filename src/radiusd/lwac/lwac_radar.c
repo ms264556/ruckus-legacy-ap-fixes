@@ -90,16 +90,19 @@ void lwac_radar_tick(struct lwac_app *app, int64_t now_ms)
             return;
         app->radar_pid = 0;
         fp = fopen(LWAC_DEF_RADAR_PATH, "r");
-        if (fp && fscanf(fp, "%u %u", &was, &is) == 2 && !app->nb.online && !app->replay)
+        if (fp && fscanf(fp, "%u %u", &was, &is) == 2 && !app->replay)
             lwac_radar_said(app, was, is, now_ms);
         if (fp)
             fclose(fp);
         return;
     }
-    /* With the controller it is the controller's business */
-    if (app->nb.online)
-        app->radar_open = 0;
-    if (!app->auth.radar_count || app->nb.online || app->replay || app->sb.state != LWAC_ST_RUN || now_ms < MESHD_SETS_MS || now_ms < app->radar_next_ms)
+    /* Offline-first: the AP owns radar listening and channel gating whether or not the controller is reachable */
+    if (app->radar_heard && app->radar_open && !app->replay && app->sb.state == LWAC_ST_RUN) {
+        if (lwac_replay_settings(app) == 0)
+            app->radar_open = 0;
+        return;
+    }
+    if (!app->auth.radar_count || app->replay || app->sb.state != LWAC_ST_RUN || now_ms < MESHD_SETS_MS || now_ms < app->radar_next_ms)
         return;
     app->radar_next_ms = now_ms + (app->radar_heard ? READ_MS : RETRY_MS);
     ask(app);

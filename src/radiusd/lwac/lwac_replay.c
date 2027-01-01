@@ -591,10 +591,6 @@ void lwac_replay_tick(struct lwac_app *app, int64_t now_ms)
         return;
     }
     if (app->script_runs > 0 && now_ms >= app->script_at_ms && app->script_pid <= 0) {
-        if (app->nb.online) { /* the controller does it */
-            app->script_runs = 0;
-            return;
-        }
         app->script_runs--;
         app->script_at_ms = now_ms + SCRIPT_NEXT_MS;
         run_script(app);

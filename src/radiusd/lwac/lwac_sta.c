@@ -2313,8 +2313,6 @@ static void end_change(struct lwac_app *app, int64_t now_ms)
     } else { /* the AP took some of them, or the controller is back with its own */
         n->gen = next_gen(app);
         r->kept++;
-        if (app->nb.online)
-            n->next_gen = next_gen(app); /* nobody has all of these */
     }
     n->cur = k;
     n->since_ms = now_ms;
@@ -2468,7 +2466,7 @@ static void catch_up(struct lwac_app *app, int64_t now_ms)
         struct lwac_sta_entry *s;
         uint8_t mob[64], mac[6];
         size_t mob_len = 0;
-        if (!n || n->phase != LWAC_NET_IDLE || p->have == n->gen || (app->nb.online && now_ms - n->since_ms < GROUP_SETTLE_MS))
+        if (!n || n->phase != LWAC_NET_IDLE || p->have == n->gen)
             continue;
         if (!p->silent) {
             offer(p, n->gen, now_ms);
@@ -2497,20 +2495,13 @@ void lwac_group_tick(struct lwac_app *app, int64_t now_ms)
         r->step = 0;
         for (i = 0; i < LWAC_MAX_WLANS; i++)
             net_keep(app, &app->nets[i]);
-        r->was_online = app->nb.online != 0;
         return;
     }
-    if (r->was_online && !app->nb.online)
-        for (i = 0; i < app->peer_top; i++)
-            app->peers[i].ours = 1;
-    r->was_online = app->nb.online != 0;
     sync_nets(app, now_ms, 0);
     if (!app->auth.group_rekey_s)
         return;
     open = drive_offers(app, now_ms);
     for (i = 0; i < LWAC_MAX_WLANS; i++) {
-        if (app->nets[i].phase == LWAC_NET_ASKING && app->nb.online)
-            net_keep(app, &app->nets[i]); /* its keys are the controller's again */
         asking |= app->nets[i].phase == LWAC_NET_ASKING;
         if (changing < 0 && app->nets[i].phase == LWAC_NET_CHANGING)
             changing = i;
@@ -2535,7 +2526,7 @@ void lwac_group_tick(struct lwac_app *app, int64_t now_ms)
             lwac_log(2, "group keys of %u networks renewed, %u kept", r->renewed, r->kept);
         r->renewed = r->kept = 0;
         catch_up(app, now_ms);
-        if (!open && !app->nb.online && !app->replay)
+        if (!open && !app->replay)
             start_renewal(app, now_ms);
     }
 }

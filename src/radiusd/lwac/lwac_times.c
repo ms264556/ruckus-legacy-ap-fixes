@@ -23,11 +23,10 @@ int lwac_times_off(const struct lwac_app *app, uint8_t radio, uint16_t wid)
     return 0;
 }
 
-/* Nothing of it once the controller has begun to answer: what is so then is handed over to it, and it does the rest */
+/* Offline-first: the AP enforces schedules and timed pauses regardless of whether the controller is reachable */
 static int is_ours(const struct lwac_app *app)
 {
-    return !app->nb.online && (app->nb.state == LWAC_ST_IDLE || app->nb.state == LWAC_ST_DISCOVERY) && app->sb.state == LWAC_ST_RUN &&
-           app->sb.keyed && !app->replay && !app->sb.radios_off && !lwac_group_changing(app);
+    return app->sb.state == LWAC_ST_RUN && app->sb.keyed && !app->replay && !app->sb.radios_off && !lwac_group_changing(app);
 }
 
 void lwac_times_tick(struct lwac_app *app, int64_t now_ms, uint32_t wall)
@@ -41,8 +40,6 @@ void lwac_times_tick(struct lwac_app *app, int64_t now_ms, uint32_t wall)
     if (moved > JUMP_MS || moved < -JUMP_MS)
         app->times_next_ms = 0;
     app->times_base_ms = base;
-    if (app->nb.online)
-        app->times_next_ms = 0;
     if (!db->made || now_ms < app->times_next_ms || !is_ours(app))
         return;
     app->times_next_ms = now_ms + (int64_t)(60 - wall % 60) * 1000;

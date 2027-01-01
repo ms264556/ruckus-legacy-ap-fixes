@@ -486,7 +486,20 @@ void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
             lwac_log(2, "northbound RUN (cfg=%zuB changed=%d)", full_len, changed);
 
             if (app->pending_cfg_resp) {
-                lwac_sb_send_encrypted(app, LWAPP_MSG_CFG_RESP, app->pending_cfg_seq, full, full_len);
+                if (lwac_radar_holds(app)) {
+                    uint8_t *cfg = malloc(full_len);
+                    if (cfg) {
+                        memcpy(cfg, full, full_len);
+                        lwac_radar_open(app, cfg, full_len);
+                        app->radar_open = 1;
+                        lwac_sb_send_encrypted(app, LWAPP_MSG_CFG_RESP, app->pending_cfg_seq, cfg, full_len);
+                        free(cfg);
+                    } else {
+                        lwac_sb_send_encrypted(app, LWAPP_MSG_CFG_RESP, app->pending_cfg_seq, full, full_len);
+                    }
+                } else {
+                    lwac_sb_send_encrypted(app, LWAPP_MSG_CFG_RESP, app->pending_cfg_seq, full, full_len);
+                }
                 memcpy(app->sb.applied_cfg_hash, h, 32);
                 app->sb.applied_cfg_valid = 1;
                 app->pending_cfg_resp = 0;
@@ -522,6 +535,10 @@ void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
                 lwac_cache_save(&app->cache, app->cache_path);
             if (app->sb.state == LWAC_ST_RUN) {
                 lwac_sb_note_update(app, seq, full, full_len);
+                if (lwac_radar_holds(app)) {
+                    lwac_radar_open(app, full, full_len);
+                    app->radar_open = 1;
+                }
                 lwac_sb_send_encrypted(app, msg_type, seq, full, full_len);
             }
             keep_off_update(&app->sb, full, full_len);

@@ -3048,14 +3048,13 @@ static void test_group_keys(void)
     at = 0; g_take(&at);
     assert(g.auth.wlans[0].gtk_id == 2 && memcmp(g.auth.wlans[0].gtk, kd + 8, 16) == 0);
 
-    /* The controller is back, with the key from before: the client that stayed on gets that from here */
+    /* Offline-first: group key catch-up and renewal run immediately even while nb.online == 1 */
     g.nb.online = 1;
+    lwac_peer_find(&g, c1.mac)->ours = 1;
     lwac_group_tick(&g, t + 672000);
     memcpy(g.auth.wlans[0].gtk, old, 16); g.auth.wlans[0].gtk_id = 1;
     g_none();
-    lwac_group_tick(&g, t + 673000);
-    assert(g_ndat == 0);
-    lwac_group_tick(&g, t + 676100); lwac_group_tick(&g, t + 676400);
+    lwac_group_tick(&g, t + 673000); lwac_group_tick(&g, t + 673250);
     assert(g_ndat == 1 && g_group(0, &c1, 1, kd) && kd[6] == 1 && memcmp(kd + 8, old, 16) == 0);
     lwac_group_tick(&g, t + 678000);
     assert(g_ndat == 1 && lwac_peer_find(&g, c1.mac)->have == g.nets[0].gen);
@@ -3065,13 +3064,16 @@ static void test_group_keys(void)
     lwac_group_tick(&g, t + 690000); lwac_group_tick(&g, t + 700000);
     assert(g_ndat == 1);
 
-    /* It comes back while clients are being asked: nothing changes */
-    g.nb.online = 0; lwac_group_tick(&g, t + 701000);
+    /* Asking completes even while nb.online == 1 (and renewal starts while online) */
+    lwac_peer_find(&g, c1.mac)->ours = 1;
+    lwac_group_tick(&g, t + 701000);
     lwac_group_tick(&g, t + 760000);
     assert(g.nets[0].phase == LWAC_NET_ASKING);
-    g.nb.online = 1; at = g_nctl;
-    lwac_group_tick(&g, t + 761000); lwac_group_tick(&g, t + 762000);
-    assert(g.nets[0].phase == LWAC_NET_IDLE && g_nctl == at);
+    lwac_group_tick(&g, t + 761000);
+    assert(g.nets[0].phase == LWAC_NET_ASKING);
+    for (at = t + 762000; at <= t + 766000; at += 1000)
+        lwac_group_tick(&g, (int64_t)at);
+    assert(g.nets[0].phase == LWAC_NET_IDLE);
     printf("PASS test_group_keys\n");
 }
 
@@ -3119,6 +3121,14 @@ static void test_radar(void)
     assert(!g.radar_heard && !g.replay);
     lwac_radar_said(&g, 255, 255, 780000);
     assert(g.radar_heard && g.replay && g.replay[7] == 100);
+    lwac_replay_stop(&g);
+    /* Offline-first: radar retry opens channels even while nb.online == 1 */
+    g.nb.online = 1;
+    g.sb.state = LWAC_ST_RUN;
+    g.radar_heard = 1;
+    g.radar_open = 1;
+    lwac_radar_tick(&g, 790000);
+    assert(!g.radar_open && g.replay && g.replay[7] == 100);
     lwac_replay_stop(&g);
     printf("PASS test_radar\n");
 }
@@ -3245,15 +3255,16 @@ static void test_times(void)
     assert(!lwac_auth_blocked(db, two) && lwac_auth_blocked(db, three) && g.replay && t_answers() == 3);
     assert(!lwac_replay_has_network(&g.sb, 1, 4) && lwac_replay_has_network(&g.sb, 1, 5));
 
-    /* Not while the controller answers, nor once it is there: its own state counts */
+    /* Offline-first: lwac_times_tick runs regardless of nb.online / nb.state */
     lwac_times_tick(&g, t + 1863000, T0 + 3602);
     g_none();
-    for (i = 0; i < 3; i++) {
-        g.nb.online = i == 2;
-        g.nb.state = i == 0 ? LWAC_ST_JOIN : i == 1 ? LWAC_ST_CONFIG : LWAC_ST_RUN;
-        lwac_times_tick(&g, t + 5463000 + i * 60000, T0 + 7202 + (uint32_t)i * 60);
-        assert(!g.replay && g_nctl == 0);
-    }
+    g.nb.online = 1;
+    g.nb.state = LWAC_ST_RUN;
+    lwac_times_tick(&g, t + 5463000, T0 + 7202);
+    assert(g.replay && t_answers() == 2 && lwac_replay_has_network(&g.sb, 1, 4) && lwac_replay_has_network(&g.sb, 1, 5));
+    /* Back inside T0+3600..7200: wlan 4 goes off (1 DEL_WLAN) while wlan 5 stays on */
+    lwac_times_tick(&g, t + 5523000, T0 + 3603);
+    assert(g.replay && t_answers() == 1 && !lwac_replay_has_network(&g.sb, 1, 4) && lwac_replay_has_network(&g.sb, 1, 5));
     /* What it finds then is what is on the air: the first network and the third */
     g.nb.keyed = 1; memset(g.nb.keys.mic_key, 0x33, 16);
     g.test_nb_send = h_nb;
