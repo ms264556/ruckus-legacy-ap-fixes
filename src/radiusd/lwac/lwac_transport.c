@@ -9,6 +9,9 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/filter.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -137,6 +140,11 @@ static void load_ppp_modules(void)
         "/lib/modules/2.6.32.24/kernel/drivers/net/slhc.ko",
         "/lib/modules/2.6.32.24/kernel/drivers/net/ppp_generic.ko",
         "/lib/modules/2.6.32.24/kernel/drivers/net/ppp_async.ko",
+#ifdef __arm__ /* R650 with 10.5.1, only ARM APs have this kernel */
+        "/lib/modules/4.4.60/kernel/drivers/net/slip/slhc.ko",
+        "/lib/modules/4.4.60/kernel/drivers/net/ppp/ppp_generic.ko",
+        "/lib/modules/4.4.60/kernel/drivers/net/ppp/ppp_async.ko",
+#endif
         NULL
     };
     int i;
@@ -343,6 +351,54 @@ static int open_udp_sock(const char *ip, uint16_t port)
     return s;
 }
 
+/*
+ * The AP's kernel leaves a client's VLAN on the packet that brings its frame here over lo. IP drops such a packet as one for another host
+ * (net/core/dev.c, ip_rcv), so message 2 of a client in a VLAN never came (R650, 200.19). Here are those packets alone, from their IP header on: the
+ * socket is bound to lo, so nothing from the air or the cable comes in by it, and the kernel leaves out everything not for our data port.
+ */
+static int open_tagged(uint32_t ip_n)
+{
+    struct sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)(SKF_AD_OFF + SKF_AD_PKTTYPE)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PACKET_OTHERHOST, 0, 8),
+        BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 9),                  /* UDP */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_UDP, 0, 6),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 16),                 /* to our address */
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ntohl(ip_n), 0, 4),
+        BPF_STMT(BPF_LDX | BPF_B | BPF_MSH, 0),                 /* and our data port */
+        BPF_STMT(BPF_LD | BPF_H | BPF_IND, 2),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, LWAC_DATA_PORT, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, 0xffff),
+        BPF_STMT(BPF_RET | BPF_K, 0),
+    };
+    struct sock_fprog prog = { sizeof(code) / sizeof(code[0]), code };
+    struct sockaddr_ll a;
+    /* No protocol before the filter is there */
+    int s = socket(AF_PACKET, SOCK_DGRAM, 0);
+    memset(&a, 0, sizeof(a));
+    a.sll_family = AF_PACKET;
+    a.sll_protocol = htons(ETH_P_IP);
+    a.sll_ifindex = (int)if_nametoindex("lo");
+    if (s < 0 || !a.sll_ifindex || setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)) != 0 ||
+        bind(s, (struct sockaddr *)&a, sizeof(a)) != 0) {
+        lwac_log(1, "no sign-in for clients in a VLAN: %s", strerror(errno));
+        if (s >= 0) close(s);
+        return -1;
+    }
+    return s;
+}
+
+/* The datagram for our data port in an IP packet, NULL when it is none */
+static const uint8_t *data_of(const struct lwac_transport *t, const uint8_t *p, size_t len, size_t *n)
+{
+    size_t ihl = len >= 28 ? (size_t)(p[0] & 15) * 4 : 0, total = len >= 28 ? lw_be16(p + 2) : 0;
+    if (ihl < 20 || p[0] >> 4 != 4 || total > len || total < ihl + 8 || p[9] != 17 || (lw_be16(p + 6) & 0x3fff) ||
+        memcmp(p + 16, &t->peer_ip_n, 4) != 0 || lw_be16(p + ihl + 2) != LWAC_DATA_PORT || lw_be16(p + ihl + 4) != total - ihl)
+        return NULL;
+    *n = total - ihl - 8;
+    return p + ihl + 8;
+}
+
 /* ---- The AP's connections to port 443 ---- */
 
 static void pass_end(struct lwac_pass *p, int reset)
@@ -536,7 +592,7 @@ int lwac_transport_open(struct lwac_transport *t, enum lwac_mode mode,
 {
     memset(t, 0, sizeof(*t));
     t->mode = mode;
-    t->fd_ctrl = t->fd_data = -1;
+    t->fd_ctrl = t->fd_data = t->fd_tagged = -1;
     t->ppp.pty_m = t->ppp.pty_s = t->ppp.chan_fd = t->ppp.unit_fd = t->ppp.raw_fd = -1;
     if (inet_pton(AF_INET, local_ip, &t->local_ip_n) != 1 ||
         inet_pton(AF_INET, peer_ip, &t->peer_ip_n) != 1)
@@ -553,6 +609,7 @@ int lwac_transport_open(struct lwac_transport *t, enum lwac_mode mode,
             lwac_transport_close(t);
             return -1;
         }
+        t->fd_tagged = open_tagged(t->peer_ip_n);
         lwac_log(2, "transport udp ready: %s:%u/%u (SO_NO_CHECK)", peer_ip, LWAC_CTRL_PORT, LWAC_DATA_PORT);
         return 0;
     }
@@ -568,6 +625,7 @@ void lwac_transport_close(struct lwac_transport *t)
     t->pass_port = 0;
     if (t->fd_ctrl >= 0) { close(t->fd_ctrl); t->fd_ctrl = -1; }
     if (t->fd_data >= 0) { close(t->fd_data); t->fd_data = -1; }
+    if (t->fd_tagged >= 0) { close(t->fd_tagged); t->fd_tagged = -1; }
     if (t->ppp.unit_fd >= 0) { close(t->ppp.unit_fd); t->ppp.unit_fd = -1; }
     if (t->ppp.raw_fd >= 0) { close(t->ppp.raw_fd); t->ppp.raw_fd = -1; }
     if (t->ppp.chan_fd >= 0) { close(t->ppp.chan_fd); t->ppp.chan_fd = -1; }
@@ -578,7 +636,7 @@ void lwac_transport_close(struct lwac_transport *t)
 int lwac_transport_fd(const struct lwac_transport *t, int which)
 {
     if (t->mode == LWAC_MODE_UDP)
-        return which == 0 ? t->fd_ctrl : t->fd_data;
+        return which == 0 ? t->fd_ctrl : which == 1 ? t->fd_data : t->fd_tagged;
     return which == 0 ? t->ppp.pty_m : -1;
 }
 
@@ -818,7 +876,13 @@ static void handle_ip_pkt(struct lwac_transport *t, const uint8_t *pkt, size_t l
 void lwac_transport_read(struct lwac_transport *t, int which, lwac_rx_cb cb, void *ctx)
 {
     static uint8_t buf[4096];
-    if (t->mode == LWAC_MODE_UDP) {
+    if (t->mode == LWAC_MODE_UDP && which == 2) {
+        ssize_t n = recv(t->fd_tagged, buf, sizeof(buf), 0);
+        size_t len = 0;
+        const uint8_t *d = n > 0 ? data_of(t, buf, (size_t)n, &len) : NULL;
+        if (d && len)
+            cb(ctx, 1, d, len);
+    } else if (t->mode == LWAC_MODE_UDP) {
         int fd = which == 0 ? t->fd_ctrl : t->fd_data;
         struct sockaddr_in src;
         socklen_t sl = sizeof(src);

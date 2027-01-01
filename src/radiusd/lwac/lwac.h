@@ -374,6 +374,7 @@ struct lwac_transport {
     /* UDP mode sockets */
     int fd_ctrl;
     int fd_data;
+    int fd_tagged;                  /* the data of clients in a VLAN, -1 without */
     struct sockaddr_in ap_ctrl_addr;
     struct sockaddr_in ap_data_addr;
     int have_ap_ctrl;
@@ -393,7 +394,7 @@ struct lwac_transport {
 int lwac_transport_open(struct lwac_transport *t, enum lwac_mode mode,
                         const char *local_ip, const char *peer_ip);
 void lwac_transport_close(struct lwac_transport *t);
-int lwac_transport_fd(const struct lwac_transport *t, int which); /* 0=primary/ctrl, 1=data (or -1) */
+int lwac_transport_fd(const struct lwac_transport *t, int which); /* 0=primary/ctrl, 1=data, 2=data of a VLAN (or -1) */
 int lwac_transport_send(struct lwac_transport *t, int is_data, const uint8_t *buf, size_t len);
 typedef void (*lwac_rx_cb)(void *ctx, int is_data, const uint8_t *buf, size_t len);
 void lwac_transport_read(struct lwac_transport *t, int which, lwac_rx_cb cb, void *ctx);

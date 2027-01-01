@@ -47,6 +47,13 @@ that restarts has no networks. `rmc-radiusd lwac` runs on the AP between its LWA
   Limits of v0.1.22, read from the code: an AP that no channel without radar is left for (a ZF7782 outdoors in Turkey) starts on its radar
   channel and stays there without listening until the controller is back, as with v0.1.21; and one whose settings changed right before the
   controller went, or that was joining then, may stay off its radar channels until the controller is back.
+- **Clients in a VLAN on 200.19**, from v0.1.23: its kernel leaves the VLAN on the packet that brings a client's frame to the program over
+  loopback, and drops it there as one for another host, uncounted. Without the controller no client signed in to a secured network with a VLAN.
+  The program takes those packets from a packet socket, which is bound to loopback and gets nothing but them. When it cannot be opened, the
+  log says `no sign-in for clients in a VLAN`. 200.15 delivers them without it, and ZoneDirector firmware reaches the program another way.
+- **R650 on ZoneDirector 10.5.1**, from v0.1.23: the program loads the ppp modules of kernel 4.4.60. Before, it ended at its start there, and
+  the AP went on without it. The other 802.11ax APs of 10.5.1 (H550, R350, R550, R730, R750, R850, T350, T750) have the same kernel on
+  SmartZone firmware; the program was not run on them.
 - **Hours:** pauses, bedtimes, used-up daily limits, network schedules and "off at" go on for 14 days from the controller's last file
   ([below](#hours)).
 - **Another configuration than the AP runs, or other firmware on offer:** the program leaves the AP's session unanswered. The AP joins
@@ -228,7 +235,31 @@ two returns. With the released program also 802.1X and private passwords, 10 of 
 signed in, but its answer to a new group key was not taken: with nobody else on the network the old key stays, else the client is sent away once
 per renewal. That was with the network in VLAN 1 and the password in VLAN 96. The other way round the client could not sign in without the
 controller, 2 of 2: the program did not act on message 2 of the handshake. In both cases the client's answer was right and reached the AP's loopback
-interface. The cause is not known.
+interface. The kernel dropped it there, see "Clients in a VLAN on 200.19" above.
+
+R650 200.19, the program of v0.1.23 without the modules for 10.5.1, one client on 5 GHz, cut off for four minutes: it signed in to a WPA2 network in VLAN 96, with a private password
+in VLAN 96 on a network in VLAN 1, and the other way round (there 10 of 10 pings). Its answers to new group keys were taken, and it stayed on at the
+controller's return. The AP's port did not have VLAN 96, so no traffic was measured there. Before, clients had also signed
+in to VLAN 96 with WPA2/WPA3, as either, and with 802.1X. Not tried in a VLAN: a network with WPA3 only, 802.11r, and two clients at a time.
+
+R610 200.15, the same program, cut off in both directions: nine of nine sign-ins, three each to a WPA2 network in VLAN 96, to one in VLAN 1, and with
+a private password in VLAN 96, each with address and 4 of 4 pings. Clients took new group keys, and one stayed on at the controller's return, 232
+of 232 pings. The first client tried 7 s after the cut and was refused; 7.5 s later the controller was given up, and the client signed in.
+The released file: one sign-in of each kind, and 96 of 96 pings over the return.
+
+ZF7372 10.1.2 and R700 10.3.1, the program of v0.1.23: clients signed in to networks in VLAN 1 and in VLAN 96 while cut off, and stayed on at the
+controller's return. No ping was lost (on the ZF7372 measured in VLAN 96 only).
+
+R650 10.5.1, the released file, cut off in both directions. VLAN 96 was not on the AP's port, so traffic was measured in VLAN 1 only:
+
+- WPA2, WPA3, WPA2/WPA3 as either, 802.1X and private passwords signed in, in VLAN 96 and, with WPA2 and a private password, in VLAN 1. The first
+  client was in 22 s after the cut, the controller given up after 20 s.
+- A WPA2 client took two new group keys and stayed on at the controller's return, 460 of 460 pings.
+- Restarted while cut off: joined through the program after 81 s, all networks there after 163 s, a WPA2 client signed in and stayed on at
+  the return, 200 of 200 pings.
+- A client with a private password for VLAN 1 on the network in VLAN 96 took two new group keys, 300 of 300 pings. Before, with two USB test clients
+  on one PC, it had been sent away at one and was back 0.7 s later; those clients lose frames when the other one joins or leaves.
+- Not tried there: 802.11r, WPA3 in VLAN 1, and more than one client at a time on separate PCs.
 
 **Not tried on an AP:** more than 256 private passwords, keys per VLAN on 10.1.2, and clients staying on at the controller's
 return on 200.15.

@@ -221,13 +221,15 @@ int rmc_lwac_main(int argc, char *argv[])
     write_pidfile(pidfile);
 
     while (!g_stop) {
-        struct pollfd fds[5 + LWAC_PASS_FDS];
-        int nfds = 0, npass, first, idx_rad = -1, idx_sb0 = -1, idx_sb1 = -1, idx_nb0 = -1, idx_nb1 = -1, r;
+        struct pollfd fds[6 + LWAC_PASS_FDS];
+        int nfds = 0, npass, first, idx_rad = -1, idx_sb0 = -1, idx_sb1 = -1, idx_sb2 = -1, idx_nb0 = -1, idx_nb1 = -1, r;
         int fd;
         fd = lwac_transport_fd(&app.tr, 0);
         if (fd >= 0) { idx_sb0 = nfds; fds[nfds].fd = fd; fds[nfds].events = POLLIN; nfds++; }
         fd = lwac_transport_fd(&app.tr, 1);
         if (fd >= 0) { idx_sb1 = nfds; fds[nfds].fd = fd; fds[nfds].events = POLLIN; nfds++; }
+        fd = lwac_transport_fd(&app.tr, 2);
+        if (fd >= 0) { idx_sb2 = nfds; fds[nfds].fd = fd; fds[nfds].events = POLLIN; nfds++; }
         if (app.nb.fd_ctrl >= 0) { idx_nb0 = nfds; fds[nfds].fd = app.nb.fd_ctrl; fds[nfds].events = POLLIN; nfds++; }
         if (app.nb.fd_data >= 0) { idx_nb1 = nfds; fds[nfds].fd = app.nb.fd_data; fds[nfds].events = POLLIN; nfds++; }
 
@@ -254,6 +256,8 @@ int rmc_lwac_main(int argc, char *argv[])
                 lwac_transport_read(&app.tr, 0, on_sb_rx, &app);
             if (idx_sb1 >= 0 && (fds[idx_sb1].revents & POLLIN))
                 lwac_transport_read(&app.tr, 1, on_sb_rx, &app);
+            if (idx_sb2 >= 0 && (fds[idx_sb2].revents & POLLIN))
+                lwac_transport_read(&app.tr, 2, on_sb_rx, &app);
             if (idx_nb0 >= 0 && (fds[idx_nb0].revents & POLLIN)) {
                 struct sockaddr_in src;
                 socklen_t sl = sizeof(src);

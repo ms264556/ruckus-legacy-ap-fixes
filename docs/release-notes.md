@@ -1,3 +1,3 @@
-- `rmc-radiusd lwac`: a radio stays off radar channels after a restart without the controller until its driver listens for radar. A network changed while the controller was away, or right before, is the only one set up again at its return, and clients on the others stay on. After a restart, an AP that is told nothing about its settings asks for them after 2 minutes. See [offline-sign-in.md](https://github.com/ms264556/ruckus-legacy-ap-fixes/blob/main/docs/offline-sign-in.md).
-- `wlanpatch`: an isolated client reaches an allowed Wi-Fi device on the same AP. Off until the controller names the device; so far it does so on ZoneDirector 10.1.2. See [listed-wifi.md](https://github.com/ms264556/ruckus-legacy-ap-fixes/blob/main/docs/listed-wifi.md).
-- Everything else is that of v0.1.21.
+- `rmc-radiusd lwac` on Unleashed 200.19: while the controller is away, clients sign in to secured networks with a VLAN, and with private passwords that have a VLAN of their own. With v0.1.22 they could not sign in, or were sent away when the group key changed. See [offline-sign-in.md](https://github.com/ms264556/ruckus-legacy-ap-fixes/blob/main/docs/offline-sign-in.md).
+- `rmc-radiusd lwac` on the R650 with ZoneDirector 10.5.1: it starts there now. With v0.1.22 it ended at once, and no client could sign in while the controller was away.
+- Everything else is that of v0.1.22.
