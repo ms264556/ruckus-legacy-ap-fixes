@@ -207,6 +207,7 @@ int lwac_sb_send_mob_req(struct lwac_app *app, const uint8_t *elems, size_t elem
     if (app->sb.state != LWAC_ST_RUN)
         return -1;
     seq = app->sb.out_seq++;
+    app->sb.mob_ours[seq >> 5] |= 1u << (seq & 31);
     return lwac_sb_send_encrypted(app, LWAPP_MSG_MOB_REQ, seq, elems, elems_len);
 }
 
@@ -421,6 +422,7 @@ void lwac_sb_leave(struct lwac_app *app)
     sb->have_xnonce = 0;
     sb->applied_cfg_valid = 0;
     sb->chg_st_req_len = 0;
+    memset(sb->mob_ours, 0, sizeof(sb->mob_ours));
     app->pending_cfg_resp = 0;
     lwac_replay_stop(app);
 }
@@ -621,6 +623,7 @@ static void on_join_ack(struct lwac_app *app, const uint8_t *dg, size_t len, uin
     sb->pend_wlan_valid = 0;
     memset(sb->applied_wlan_sent, 0, sizeof(sb->applied_wlan_sent));
     sb->radios_off = 0;
+    memset(sb->mob_ours, 0, sizeof(sb->mob_ours));
     free(sb->off_upd);
     sb->off_upd = NULL;
     lwac_replay_stop(app);
@@ -726,8 +729,12 @@ void lwac_sb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
                 free(full);
                 return;
             }
-            if (msg_type == LWAPP_MSG_MOB_RSP)
+            if (msg_type == LWAPP_MSG_MOB_RSP && (sb->mob_ours[seq >> 5] & (1u << (seq & 31)))) {
+                sb->mob_ours[seq >> 5] &= ~(1u << (seq & 31));
                 lwac_sta_mob_answer(app, seq, full, full_len);
+                free(full);
+                return;
+            }
             if (msg_type == LWAPP_MSG_WLAN_RSP)
                 sent_answered(sb, seq, lwac_result_of(full, full_len));
             if (msg_type == LWAPP_MSG_WLAN_RSP && sb->pend_wlan_valid && sb->pend_wlan_seq == seq) {
@@ -765,29 +772,7 @@ void lwac_sb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
     }
 }
 
-/* A client's sign-in: authentication, (re)association or EAPOL */
-static int wants_answer(const uint8_t *dg, size_t len)
-{
-    static const uint8_t eapol[8] = { 0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e };
-    const uint8_t *f = dg + LWAC_DATA_HDR_LEN;
-    size_t at;
-    if (len < LWAC_DATA_HDR_LEN + 24)
-        return 0;
-    if (f[0] == 0xb0 || f[0] == 0x00 || f[0] == 0x20)
-        return 1;
-    at = LWAC_DATA_HDR_LEN + 24 + ((f[0] & 0x80) ? 4u : 0u);
-    return (f[0] & 0x4c) == 0x08 && len >= at + 8 && memcmp(dg + at, eapol, 8) == 0;
-}
-
 void lwac_sb_handle_data(struct lwac_app *app, const uint8_t *dg, size_t len)
 {
-    /* The controller serves no network yet to an AP that is to join again */
-    if (app->nb.online && !app->sb.leaving) {
-        lwac_sta_watch(app, dg, len, 0);
-        if (wants_answer(dg, len))
-            app->nb.asked = 1;
-        lwac_nb_send_data(app, dg, len);
-        return;
-    }
     lwac_sta_handle_data(app, dg, len);
 }

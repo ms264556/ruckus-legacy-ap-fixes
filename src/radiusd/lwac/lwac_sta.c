@@ -1255,7 +1255,7 @@ int lwac_sta_send_away(struct lwac_app *app, const struct lwac_wlan_auth *w)
     for (i = 0; i < LWAC_MAX_STAS; i++) {
         struct lwac_sta_entry *s = &app->stas[i];
         const struct lwac_wlan_auth *at = s->state != LWAC_STA_FREE ? lwac_auth_find_id(&app->auth, s->radio, s->wlan_id) : NULL;
-        if (!at || (w ? at != w : !lwac_auth_blocked(&app->auth, s->mac)))
+        if (!at || (w ? at != w : lwac_auth_admits(&app->auth, at, s->mac)))
             continue;
         lwac_sta_drop(app, at, s, 1);
         n++;
@@ -1265,7 +1265,7 @@ int lwac_sta_send_away(struct lwac_app *app, const struct lwac_wlan_auth *w)
         const struct lwac_wlan_auth *at = p->used ? lwac_auth_find_id(&app->auth, p->radio, p->wlan_id) : NULL;
         uint8_t mob[64], mac[6];
         size_t len = 0;
-        if (!at || (w ? at != w : !lwac_auth_blocked(&app->auth, p->mac)))
+        if (!at || (w ? at != w : lwac_auth_admits(&app->auth, at, p->mac)))
             continue;
         memcpy(mac, p->mac, 6);
         if (lwac_build_delete_mobile(at, mac, p->aid, 1, mob, sizeof(mob), &len) == 0)
@@ -2032,14 +2032,6 @@ static uint8_t *hand_element(struct lwac_app *app, struct hand *h, uint8_t type,
     return e + 3;
 }
 
-/* What sta_joined knows the client by, as the client asked for it (handshake_akm) */
-static enum lwac_akm asked_akm(const struct lwac_wlan_auth *w, enum lwac_akm akm)
-{
-    if (w->sec != LWAC_SEC_DOT1X)
-        return akm;
-    return akm == LWAC_AKM_PSK ? LWAC_AKM_DOT1X : akm == LWAC_AKM_PSK_SHA256 ? LWAC_AKM_DOT1X_SHA256 : akm == LWAC_AKM_FT_PSK ? LWAC_AKM_FT_DOT1X : akm;
-}
-
 /* The AP is getting new group keys */
 int lwac_group_changing(const struct lwac_app *app)
 {
@@ -2050,8 +2042,8 @@ int lwac_group_changing(const struct lwac_app *app)
 }
 
 /*
- * The networks the AP has and its clients. Not while the AP is getting new group keys: which it has is not known then.
- * The controller sets the networks up anew then, as it does when it finds anything that is not as it would send it.
+ * The networks the AP has. In offline-first mode lwac owns every client sign-in after reconnect too, so no clients are
+ * handed over (otherwise ZdStationManager.ProveRestored sends probes on port 12222 that never get answered and kicks them).
  */
 void lwac_hand_over(struct lwac_app *app, int64_t now_ms)
 {
@@ -2059,6 +2051,7 @@ void lwac_hand_over(struct lwac_app *app, int64_t now_ms)
     struct lwac_sb *sb = &app->sb;
     int i, nets = 0, clients = 0;
     uint8_t *e;
+    (void)now_ms;
     if (app->peers_lost || app->replay || sb->radios_off || lwac_group_changing(app)) {
         lwac_log(2, "nothing handed over: %s", app->peers_lost ? "more clients than fit the table" : app->replay || sb->radios_off ? "the AP is being set up" : "the AP did not take new group keys in time");
         return;
@@ -2096,33 +2089,6 @@ void lwac_hand_over(struct lwac_app *app, int64_t now_ms)
         }
         nets++;
         memset(&k, 0, sizeof(k));
-    }
-    for (i = 0; i < app->peer_top; i++) {
-        const struct lwac_peer *p = &app->peers[i];
-        const struct lwac_wlan_auth *w = p->used ? lwac_auth_find_id(&app->auth, p->radio, p->wlan_id) : NULL;
-        size_t user = p->used ? strlen(p->user) : 0, cls = p->used ? strlen(p->cls) : 0;
-        int64_t age = now_ms - p->since_ms;
-        if (!w)
-            continue;
-        e = hand_element(app, &h, LWAC_EL_CLIENT, 80 + user + cls);
-        memcpy(e, p->mac, 6);
-        memcpy(e + 6, w->bssid, 6);
-        lw_put_be16(e + 12, p->aid);
-        lw_put_be16(e + 14, p->vlan);
-        e[16] = p->keyed ? (uint8_t)asked_akm(w, p->akm) : 0;
-        e[17] = (uint8_t)((p->here ? 1 : 0) | (p->keyed ? 2 : 0) | (p->pmf ? 4 : 0));
-        lw_put_be32(e + 18, age < 0 ? 0 : age > 0xffffffffLL ? 0xffffffffu : (uint32_t)age);
-        if (p->keyed) {
-            lw_put_be64(e + 22, p->replay);
-            memcpy(e + 30, p->kck, 16);
-            memcpy(e + 46, p->kek, 16);
-            memcpy(e + 62, p->pmk_hash, 16);
-        }
-        e[78] = (uint8_t)user;
-        memcpy(e + 79, p->user, user);
-        e[79 + user] = (uint8_t)cls;
-        memcpy(e + 80 + user, p->cls, cls);
-        clients++;
     }
     if (app->radar_heard)
         hand_element(app, &h, LWAC_EL_LISTENS, 0);

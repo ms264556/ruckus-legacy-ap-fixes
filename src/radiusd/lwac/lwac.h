@@ -830,6 +830,7 @@ struct lwac_sb {
     int leaving;                   /* the AP is to join again: its Echo Requests get no answer, all else goes on until it does */
     struct lwac_keys keys;
     uint8_t out_seq;
+    uint32_t mob_ours[8];          /* bit per seq of an in-flight Mobile Configure Request originated here */
     int64_t last_rx_ms;
     int64_t last_echo_ms;
     struct lwac_reasm reasm;

@@ -553,8 +553,10 @@ void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
                    msg_type == LWAPP_MSG_RESET_REQ ||
                    msg_type == LWAPP_MSG_MOB_REQ ||
                    msg_type == LWAPP_MSG_CLI_LIM_REQ) {
-            if (msg_type == LWAPP_MSG_MOB_REQ)
+            if (msg_type == LWAPP_MSG_MOB_REQ) {
+                app->sb.mob_ours[seq >> 5] &= ~(1u << (seq & 31));
                 lwac_sta_note_mobile(app, full, full_len);
+            }
             if (app->sb.state == LWAC_ST_RUN)
                 lwac_sb_send_encrypted(app, msg_type, seq, full, full_len);
         }
@@ -564,13 +566,10 @@ void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
 
 void lwac_nb_handle_data(struct lwac_app *app, const uint8_t *dg, size_t len)
 {
-    if (!app->nb.online || app->sb.state != LWAC_ST_RUN)
-        return;
-    lwac_sta_watch(app, dg, len, 1);
-    if (app->test_sb_send)
-        app->test_sb_send(app->test_ctx, 1, dg, len);
-    else
-        lwac_transport_send(&app->tr, 1, dg, len);
+    /* Offline-first: lwac owns every client sign-in; ignore controller-originated data frames. */
+    (void)app;
+    (void)dg;
+    (void)len;
 }
 
 void lwac_nb_tick(struct lwac_app *app, int64_t now_ms)

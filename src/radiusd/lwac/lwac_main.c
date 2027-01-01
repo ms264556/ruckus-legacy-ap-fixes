@@ -247,6 +247,8 @@ int rmc_lwac_main(int argc, char *argv[])
         if (g_reload) {
             g_reload = 0;
             load_auth_and_sync_keys(&app);
+            if (app.sb.state == LWAC_ST_RUN)
+                lwac_sta_send_away(&app, NULL);
             lwac_log(2, "reloaded auth config %s", app.auth_path);
         }
         if (r > 0) {
