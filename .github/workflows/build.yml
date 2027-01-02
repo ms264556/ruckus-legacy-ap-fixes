@@ -119,6 +119,17 @@ jobs:
       - name: Test rmc-arp-relay
         run: sudo sh ./tests/gateway/relay.sh
 
+      - name: Test rmc-ftbridge
+        run: |
+          gcc -Wall -Wextra -Werror -o /tmp/test_ftbridge src/ftbridge/test_ftbridge.c src/ftbridge/ftbridge_crypto.c
+          /tmp/test_ftbridge
+
+      - name: Build static rmc-ftbridge
+        run: |
+          ARCH=mips ./scripts/build-ftbridge.sh
+          ARCH=ppc  ./scripts/build-ftbridge.sh
+          ARCH=arm  ./scripts/build-ftbridge.sh
+
       - name: Build static rmc-radiusd
         env:
           KEEP_WORK: 1          # the next step links with its objects
@@ -190,6 +201,9 @@ jobs:
           \`COPYING.dnsmasq\` their licences). \`rmc-arp-relay-<arch>\` lets the clients
           of an AP that routes on ZoneDirector 10.1.2 and 10.3.1 find it when client
           isolation is on (src/arp-relay, musl, built here).
+          \`rmc-ftbridge-<arch>\` bridges 802.11r fast-roaming keys between SmartZone
+          and ZoneDirector/Unleashed APs over encrypted RFT1 (UDP 12239; src/ftbridge,
+          musl, built here).
           \`rmc_dpi-mips.ko\` and \`rmc-traffic-mips\` block content, count usage by
           application and put calls and games first on ZoneDirector 9.12.3, whose
           firmware has no engine for that (src/dpi, musl, built here). Each

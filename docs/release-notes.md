@@ -1,3 +1,5 @@
-- `rmc-radiusd lwac` on Unleashed 200.19: while the controller is away, clients sign in to secured networks with a VLAN, and with private passwords that have a VLAN of their own. With v0.1.22 they could not sign in, or were sent away when the group key changed. See [offline-sign-in.md](https://github.com/ms264556/ruckus-legacy-ap-fixes/blob/main/docs/offline-sign-in.md).
-- `rmc-radiusd lwac` on the R650 with ZoneDirector 10.5.1: it starts there now. With v0.1.22 it ended at once, and no client could sign in while the controller was away.
-- Everything else is that of v0.1.22.
+- `rmc-radiusd lwac`: offline-first always-local sign-in with port-less bridge transport (`--mode bridge`), Unleashed `200.7` (`ul2007`) profile support, encrypted AP-to-AP 802.11r peer sync (`RFT1` / `FT_MSG_PMKR1`), SAE PMKSA retention across disconnect/roam eviction, duplicate FT Auth ANonce preservation, automatic UDP 12222 LWAPP data-plane tunnel relay with PLPMTUD/fragmentation, LTO binary size reduction, and the `v0.1.23` fixes (clients in a VLAN on Unleashed `200.19`, and R650 on ZoneDirector `10.5.1`). See [offline-sign-in.md](https://github.com/ms264556/ruckus-legacy-ap-fixes/blob/main/docs/offline-sign-in.md).
+- `rmc-ftbridge-{mips,ppc,arm}`: bridges 802.11r fast-roaming keys between SmartZone APs (`ftroamd`/`hostapd`) and ZoneDirector/Unleashed APs over encrypted `RFT1` (UDP 12239).
+- `wlanpatch-mips.ko`: adds Unleashed `200.7.10.202.145` (R600) WPA3-SAE and FT/SAE driver patch support (`sae-passthrough` / `ft-sae`).
+- `rmc_dpi-mips.ko` and `rmc-traffic-mips`: add `guard <BSSID>` support to block isolated clients on ZoneDirector `9.12.3` from sending IPv6 router advertisements, DHCPv6 answers, or DHCPv4 answers.
+- Everything else is unchanged from `v0.1.22`.

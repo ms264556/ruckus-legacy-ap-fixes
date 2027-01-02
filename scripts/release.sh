@@ -15,6 +15,7 @@
 #   rmc-radiusd-<arch>[.gz], rmc-radiusd-src.tar.xz, COPYING.hostapd, COPYING.wolfssl
 #                                                  hostapd's RADIUS server and its source (scripts/build-radiusd.sh), when built
 #   rmc-arp-relay-<arch>                           ARP past the client isolation of an AP that routes (scripts/build-arp-relay.sh), when built
+#   rmc-ftbridge-<arch>                            802.11r fast-roaming bridge for SmartZone <-> ZD/Unleashed (scripts/build-ftbridge.sh), when built
 # plus a single release/SHA256SUMS over all of them. CI uploads release/,
 # attests every file in it, and attaches them to the GitHub release.
 #
@@ -88,6 +89,13 @@ done
 for f in rmc-arp-relay-mips rmc-arp-relay-ppc; do
     [ -f "$BASE/out/arp-relay/$f" ] || continue
     cp -f "$BASE/out/arp-relay/$f" "$REL/$f"
+    echo "release asset: $f"
+done
+
+# The 802.11r bridge for SmartZone <-> ZD/Unleashed interop (scripts/build-ftbridge.sh), loose; it links musl.
+for f in rmc-ftbridge-mips rmc-ftbridge-ppc rmc-ftbridge-arm; do
+    [ -f "$BASE/out/ftbridge/$f" ] || continue
+    cp -f "$BASE/out/ftbridge/$f" "$REL/$f"
     echo "release asset: $f"
 done
 
