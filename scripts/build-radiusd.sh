@@ -128,18 +128,25 @@ for tool in cc ar ranlib; do
     chmod +x "$WORK/zig-$tool"
 done
 export ZIG_GLOBAL_CACHE_DIR=$WORK/zig-cache ZIG_LOCAL_CACHE_DIR=$WORK/zig-cache
-SIZE_FLAGS="-Os -ffunction-sections -fdata-sections"
-# Clang gives MIPS an unwind table for every function, which C does not use: 6 % of the packed file.
-[ "$ARCH" != mips ] || SIZE_FLAGS="$SIZE_FLAGS -fno-unwind-tables -fno-asynchronous-unwind-tables"
+SIZE_FLAGS="-Oz -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables -flto"
+
+# Drop non-alloc debug/metadata sections that -s leaves behind (notably MIPS's .pdr procedure descriptors).
+cat > "$WORK/discard.ld" <<'EOF'
+SECTIONS {
+  /DISCARD/ : { *(.pdr) *(.comment) *(.mdebug.abi32) }
+}
+INSERT AFTER .bss;
+EOF
 
 # wolfSSL: static only, its hostapd profile, single-threaded (hostapd is; it also keeps out the 64-bit atomics 32-bit
 # MIPS and PowerPC lack), portable C, no tests or examples. PEAP and TTLS run TLS 1.2 (as the controller's own EAP server
-# does) with AES, so TLS 1.3 and ChaCha20/Poly1305 are left out: about a tenth of the binary.
+# does) with AES, so TLS 1.3, ChaCha20/Poly1305, ARC4, DSA, PKCS#12 and error strings are left out.
 cd "$WOLF"
 ./autogen.sh >"$WORK/ssl-configure.log" 2>&1 || { tail -40 "$WORK/ssl-configure.log" >&2; exit 1; }
 ./configure --host="$CHOST" --enable-static --disable-shared --enable-wpas --enable-singlethreaded \
     --disable-asm --disable-examples --disable-crypttests --disable-benchmark --enable-reproducible-build \
     --disable-tls13 --disable-chacha --disable-poly1305 \
+    --disable-errorstrings --disable-arc4 --disable-pkcs12 --disable-dsa \
     CC="$WORK/zig-cc" AR="$WORK/zig-ar" RANLIB="$WORK/zig-ranlib" CFLAGS="$SIZE_FLAGS" >>"$WORK/ssl-configure.log" 2>&1 \
     || { tail -40 "$WORK/ssl-configure.log" >&2; exit 1; }
 make -j"$(nproc)" src/libwolfssl.la >"$WORK/ssl-make.log" 2>&1 || { tail -40 "$WORK/ssl-make.log" >&2; exit 1; }
@@ -151,7 +158,7 @@ cp "$BASE/src/radiusd/hostapd.config" hostapd/.config
 make -C hostapd -j"$(nproc)" hostapd V=1 \
     CC="$WORK/zig-cc" \
     EXTRA_CFLAGS="$SIZE_FLAGS -I$WOLF" \
-    LDFLAGS="-static -Wl,--gc-sections -s -L$WOLF/src/.libs" \
+    LDFLAGS="-flto -static -Wl,--gc-sections -s -Wl,-T,$WORK/discard.ld -L$WOLF/src/.libs" \
     >"$WORK/hostapd-make.log" 2>&1 || { grep -E "error|Error" "$WORK/hostapd-make.log" | head -30 >&2; tail -20 "$WORK/hostapd-make.log" >&2; exit 1; }
 
 cp -f hostapd/hostapd "$OUT/rmc-radiusd-$ARCH"
