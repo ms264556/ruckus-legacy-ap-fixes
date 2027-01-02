@@ -37,9 +37,9 @@ PATCHABLE = {                     # SHA-256 (12) -> build
     "f42c30b57683": "10.1.2 11ac-wasp",
     "e35e8b07085a": "10.1.1 R600",  # the same code as 10.1.2, tried on no AP; the hook sets sae=1 for 9.12.3 only
     "ad4392d0ab5b": "9.12.3 zf7762",
+    "5090cb8b0ab0": "Unleashed 200.7 scorpion",
 }
 INERT = {
-    "5090cb8b0ab0": "Unleashed 200.7 scorpion",
     "f48939390eff": "10.3.1 scorpion",
     "93fdbc159928": "10.5.1 scorpion",
     "ef75b8182a60": "9.12.3 R600",
@@ -272,13 +272,14 @@ class SaeModule(unittest.TestCase):
             self.assertEqual(reverted, image, what)
 
     def assert_roams(self, image, build, what):
-        """With sae=1 the two places of 802.11r are written after the seven words, and put back"""
+        """With sae=1 the 802.11r sites are written after the seven words, and put back"""
         want = bytearray(self.load(image)[3])
         order = []
-        for rule, code in (rules.FT_9123 if build == "9.12.3" else rules.FT_1012):
+        ft = rules.FT_9123 if build == "9.12.3" else rules.FT_2007 if build == "200.7" else rules.FT_1012
+        for rule, code in ft:
             start = rule.find(image)
             self.assertIsNotNone(start, "%s %s" % (what, rule.name))
-            for off, stock, word in rules.ft_words(rule, FT_AT[code]):
+            for off, stock, word in rules.ft_words(rule, None if code is None else FT_AT[code]):
                 have = struct.unpack_from(">I", image, start + off)[0]
                 self.assertTrue(have == stock or have >> 16 == stock >> 16 and rule.name == "ft-sae-beacon", "%s %s+%d" % (what, rule.name, off))
                 struct.pack_into(">I", want, start + off, word)
@@ -300,7 +301,8 @@ class SaeModule(unittest.TestCase):
 
     def builds(self):
         return [("10.1.2 s2", rules.RECV[0], rules.PARSE), ("10.1.2 s1", rules.RECV[1], rules.PARSE),
-                ("9.12.3", rules.RECV_9123, rules.PARSE_9123)]
+                ("9.12.3", rules.RECV_9123, rules.PARSE_9123),
+                ("200.7 s2", rules.RECV[0], rules.PARSE_2007)]
 
     def test_each_build_is_applied_in_its_own_order(self):
         for name, recv, parse in self.builds():
@@ -387,14 +389,15 @@ class SaeModule(unittest.TestCase):
     def test_802_11r_for_wpa3(self):
         for name, recv, parse in self.builds():
             build = name.split()[0]
-            ft = [r.sig for r, _ in (rules.FT_9123 if build == "9.12.3" else rules.FT_1012)]
+            ft = [r.sig for r, _ in (rules.FT_9123 if build == "9.12.3" else rules.FT_2007 if build == "200.7" else rules.FT_1012)]
             seven = [recv.sig, rules.RODATA.sig, parse.sig]
             image = self.image(*seven, *ft)
             at = self.assert_roams(image, build, name)
             for stuck in range(8, 8 + len(at)):                         # a word that does not take: WPA3 stays, 802.11r goes
                 result, _, _, patched, reverted = self.load(image, self.whole, "1", str(stuck))
                 self.assertEqual((result[0], patched, reverted), (0, self.load(image)[3], image), "%s %d" % (name, stuck))
-            for places in (seven + ft[:1], seven + ft[1:], seven + ft + ft[:1]):
+            incomplete = [seven + ft[:i] + ft[i + 1:] for i in range(len(ft))] + [seven + ft + ft[:1]]
+            for places in incomplete:
                 image = self.image(*places)
                 self.assertEqual(self.load(image, self.whole, "1")[3], self.load(image)[3], name)
             image = self.image(*seven[1:], *ft)                         # no WPA3, no 802.11r for it
@@ -402,12 +405,14 @@ class SaeModule(unittest.TestCase):
 
     def test_mixed_and_incomplete_places_are_refused(self):
         r1, r912 = rules.RECV[1].sig, rules.RECV_9123.sig
-        p1, p912 = rules.PARSE.sig, rules.PARSE_9123.sig
+        p1, p912, p2007 = rules.PARSE.sig, rules.PARSE_9123.sig, rules.PARSE_2007.sig
         ro = rules.RODATA.sig
         for what, sites in (
                 ("10.1.2 receive with 9.12.3 parse", (r1, ro, p912)),
                 ("9.12.3 receive with 10.1.2 parse", (r912, ro, p1)),
                 ("s2 receive with 9.12.3 parse", (rules.RECV[0].sig, ro, p912)),
+                ("s1 receive with 200.7 parse", (r1, ro, p2007)),
+                ("10.1.2 parse with 200.7 parse", (rules.RECV[0].sig, ro, p1, p2007)),
                 ("both receives", (r1, r912, ro, p912)),
                 ("both parses", (r912, ro, p1, p912)),
                 ("both builds whole", (r1, p1, ro, r912, p912)),
@@ -437,7 +442,7 @@ class SaeModule(unittest.TestCase):
             self.assert_off_by_default(image, what)
             if what.startswith("9.12.3"):
                 self.assertEqual([(at, struct.unpack_from(">I", image, at)[0], word) for at, word in writes], SITES_9123)
-            roams = self.assert_roams(image, what.split()[0], what)
+            roams = self.assert_roams(image, "200.7" if "200.7" in what else what.split()[0], what)
             sys.stderr.write("\n  %s %s: 802.11r at %s" % (sha, what, " ".join("0x%x" % at for at in roams)))
             sys.stderr.write("\n  %s %s: 7 written at %s, none without sae=1, stock after revert" % (
                 sha, what, " ".join("0x%x" % at for at, _ in writes)))

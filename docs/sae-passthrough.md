@@ -40,7 +40,7 @@ Stages b–e are the rest. "driver" = `wlan.ko`, which `wlanpatch` can edit;
 | **ZD 10.1.2 PPC (ZF7782/7982/R700)** | dropped [F]; **3 edits** [F] | no `:8` in `setup_rsn_ie` rodata [F]; rodata edit [I] | no `:8` in `parse_rsn` [F]; edit [I] | present [I] | as scorpion [I] | **patchable, ~5 edits** [O emul] |
 | **ZD 10.1.2 ARM qca (Wave 2, R710/R610)** | dropped [F]; **3 edits** [F] | `setup_rsn_ie`/`parse_rsn` SAE path not located [O] | not located [O] | present [I] | apmgr does no AKM validation [I] | **stage a patchable (3 edits); b/c open** |
 | **ZD 10.1.2 ARM dakota (R510/H510)** | dropped [F]; **3 edits** [F] | not located [O] | not located [O] | present [I] | [I] | **stage a patchable (3 edits); b/c open** |
-| **Unleashed 200.7 MIPS R600** | dropped [F]; **5 edits** [F][E] | no `:8` in rodata [F]; rodata edit [I] | no `:8` in `parse_rsn` [F]; edit [I] | present [I] | [I] | **patchable, ~7 edits** [O b/c] |
+| **Unleashed 200.7 MIPS R600** | dropped [F]; **5 edits** [F][E] | `00 0F AC 06` -> `:08` [F][E] | `sae_parse_2007` [F][E] | present [I] | [I] | **patchable, 7 edits + 3 `ft-sae` edits (bit `0x400`)** [E] (section 12) |
 | **ZD 10.3.1 MIPS scorpion** (control) | **already forwarded** [F][E] | `:8` in `parse_rsn` b03c/b0ec [F] | handled [F] | present [F] | n/a | **no patch needed** |
 | **ZD 10.3.1 PPC R700** (control) | **already forwarded** [F] | `:8` in `parse_rsn` aea0 [F] | handled [F] | present [F] | n/a | **no patch needed** (confirms survey) |
 
@@ -599,3 +599,27 @@ The new sign-in: the client sent no 802.11r request. The loss: only with traffic
 then counts one unencrypted frame of the client and nothing else (ControllerTesting, docs/firmware/lwapp-11r.md); not captured over the air.
 
 Not tried: other builds of 10.3.1; roaming between two patched APs.
+
+## 12. Unleashed 200.7.10.202.145 (MIPS, R600): WPA3 and 802.11r (`ft-sae`)
+
+Unleashed `200.7.10.202.145` (`wlan.ko` SHA-256 `5090cb8b0ab0`) carries the same `sae-recv` (`ni = s2`) and `sae-rodata`
+sites as 10.1.2 scorpion, and a `ieee80211_parse_rsn` with FILS suites (`:11`, `:10`, `:0f`, `:0e`) around `:06`
+(`sae-parse-2007`). In that binary search `00-0F-AC:08` falls between pivots `0x05ac0f01` and `0x0fac0f01`, landing
+straight on the `t9` (`:06` -> bit `0x100`) compare; repointing `lui v0,0x6ac` -> `lui v0,0x8ac` maps `:08` to index 6.
+
+For 802.11r (`ft-sae`), `200.7` needs no trampoline code: three plain-word edits repurpose the unused FILS-SHA256 slot
+(bit **`0x400`**, `00-0F-AC:0E`, emitted right after bit `0x100` in `ieee80211_setup_rsn_ie`) to FT/SAE (`00-0F-AC:09`)
+with index 4 (FT/PSK, accepted by the mobility-domain check in `ieee80211_recv_mgmt`):
+
+| site | stock | patched | |
+|---|---|---|---|
+| `.rodata` selector (`:0e`) | `000fac0e` | `000fac09` | bit `0x400` advertises FT/SAE in the beacon |
+| `ieee80211_parse_rsn` compare | `3c020eac` | `3c0209ac` | recognises incoming `:09` |
+| `ieee80211_parse_rsn` index | `2402000e` | `24020004` | stores index 4 instead of 14 |
+
+All three `ft-sae` words are applied or reverted together after `sae_apply()`, logging:
+
+    wlanpatch: ft-sae matched=3 written=3 already=0 failed=0
+
+Verified in Unicorn emulation (`test_sae_passthrough.py`, `test_sae_rsn.py`, `test_sae_ft.py`) and host-compiled
+`sae_apply()`/`sae_revert()` (`test_sae_module.py`). Pending live R600 hardware verification.

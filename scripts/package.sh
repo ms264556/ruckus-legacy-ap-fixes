@@ -49,8 +49,8 @@ emit() {
     echo "packaged $arch (sha $sha)"
 }
 
-# WPA3 on the ZF7962 with ZoneDirector 9.12.3 and the ZF7372 with 10.1.2: docs/sae-passthrough.md, sections 9 and 7.
-emit mips  2.6.32.24 1 9.12.3.0.166:ad4392d0ab5b67605fcd7b9ceaba30b5f80be6df0f6ffa0bb942a90923b64a25,10.1.2.0.318:d8595bbcaec78798053367a7866d795d8e456df63de7e3bbae72bb1affbab8ff 1 \
+# WPA3 on ZF7962 (9.12.3), ZF7372 (10.1.2) and R600 (Unleashed 200.7): docs/sae-passthrough.md, sections 9, 7 and 12.
+emit mips  2.6.32.24 1 9.12.3.0.166:ad4392d0ab5b67605fcd7b9ceaba30b5f80be6df0f6ffa0bb942a90923b64a25,10.1.2.0.318:d8595bbcaec78798053367a7866d795d8e456df63de7e3bbae72bb1affbab8ff,200.7.10.202.145:5090cb8b0ab018dbeee7ee0a4182886bc0dcfb62e06cc4624cc51435d5b219aa 1 \
     10.1.2.0.318:c70b591d48c3b7f642d812594b566f4326ae1c76588ea4423b5a01a0db4770d9
 # The receive rate on the R700 with 10.3.1.0.45: its driver for both radios is ath_pci.ko.
 emit ppc   2.6.32.24 1 '' '' 10.3.1.0.45:9a996d21ea6f13649dee67129d90316251c93a7ee6fcdeea0f732e3d2761d999

@@ -3014,14 +3014,14 @@ static void test_group_keys(void)
     g_answer(LWAPP_MSG_WLAN_REQ, g_ctl[g_nctl - 1].seq, 1);
     assert(memcmp(g.auth.wlans[0].gtk, old, 16) == 0 && lwac_peer_find(&g, c1.mac)->have == n0->gen && n0->phase == LWAC_NET_IDLE);
 
-    /* 10.1.2: the frame says that it is encrypted. With PMF the IGTK goes with it, and first to the AP.
+    /* 10.1.2 and Unleashed 200.7: the frame says that it is encrypted. With PMF the IGTK goes with it, and first to the AP.
      * The keys per VLAN come alone in a Configure Update, or in a WLAN Configure with a second element after them. */
     for (form = 0; form < 2; form++) {
     static const uint8_t after[11] = { LWAPP_EL_VENDOR, 0, 8, 0x00, 0x16, 0x81, 0x68, 0x00, 0x03, 0x01, 0x00 };
     uint8_t vtype = form ? LWAPP_MSG_WLAN_REQ : LWAPP_MSG_CFG_UPD_REQ;
     size_t vlen = form ? 127 : 116;
     g_start("group-key-pass", LWAC_SEC_PSK);
-    g.auth.profile = LWAC_PROF_ZD1012; g.auth.group_rekey_s = 60;
+    g.auth.profile = form ? LWAC_PROF_UL2007 : LWAC_PROF_ZD1012; g.auth.group_rekey_s = 60;
     g.auth.wlans[0].has_igtk = 1; g.auth.wlans[0].igtk_id = 5; g.auth.wlans[1].used = 0;
     /* its VLANs have keys that the AP makes itself */
     {

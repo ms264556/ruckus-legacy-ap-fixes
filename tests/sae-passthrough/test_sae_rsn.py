@@ -41,7 +41,7 @@ RODATA_PATCHED = struct.pack(">I", _RO_PATCHED)
 
 def parse_rule(fx):
     """The module's parse rule of this fixture's release: (window, offset, stock, patched)."""
-    r = rules.PARSE_9123 if "9.12.3" in fx["name"] else rules.PARSE
+    r = rules.PARSE_9123 if "9.12.3" in fx["name"] else rules.PARSE_2007 if "200.7" in fx["name"] else rules.PARSE
     (off, stock, patched), = r.edits
     return r.sig, off, stock, patched
 

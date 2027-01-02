@@ -2219,9 +2219,9 @@ static void send_group_keys(struct lwac_app *app, struct lwac_peer *p, const str
     if (!p->tries)
         p->from = p->replay;
     p->tries++;
-    /* 10.1.2 and 9.x encrypt only a frame that says so, and the client drops one in the clear (ZdWireProfile.EncryptsProtectedFramesOnly) */
+    /* 10.1.2, 200.7 and 9.x encrypt only a frame that says so, and the client drops one in the clear (ZdWireProfile.EncryptsProtectedFramesOnly) */
     send_eapol(app, w->radio, w->wlan_id, p->mac, w->bssid, m, len,
-               prof == LWAC_PROF_ZD1012 || prof == LWAC_PROF_ZD9123 || prof == LWAC_PROF_ZD983 || prof == LWAC_PROF_ZD983_EARLY);
+               prof == LWAC_PROF_ZD1012 || prof == LWAC_PROF_UL2007 || prof == LWAC_PROF_ZD9123 || prof == LWAC_PROF_ZD983 || prof == LWAC_PROF_ZD983_EARLY);
 }
 
 static void offer(struct lwac_peer *p, uint16_t gen, int64_t now_ms)

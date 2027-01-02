@@ -20,6 +20,7 @@ import sys
 
 SEL_TABLE = bytes.fromhex("000fac06000fac05000fac04000fac03000fac02000fac01")
 PARSE_SITE = bytes.fromhex("3c0205ac3c0303ac34550f003c0206ac24ac000234530f003c0204ac")
+PARSE_SITE_2007 = bytes.fromhex("3c0211ac3c0305ac345e0f003c0206ac3c100fac34590f003c020eac")
 PARSE_SITE_9123 = bytes.fromhex("3c0205ac3c0306ac344f0f003c0204ac3c0403ac24ab000234700f00")
 AUTH_SITE_9123 = bytes.fromhex("8e0238107c42058010400011000000001460004024020001")
 
@@ -167,12 +168,13 @@ def main():
     rodata = ko.names.index(".rodata")
     tables = find_all(ko.body(rodata), SEL_TABLE)
     psec, pstart, psize = ko.function("ieee80211_parse_rsn")
-    if len(tables) == 1 and len(find_all(ko.body(psec)[pstart:pstart + psize], site)) == 1:
+    pbody = ko.body(psec)[pstart:pstart + psize]
+    if len(tables) == 1 and any(len(find_all(pbody, s)) == 1 for s in ((PARSE_SITE_9123,) if is_9123 else (PARSE_SITE, PARSE_SITE_2007))):
         for fn in ("ieee80211_parse_rsn", "rsn_cipher", builder):
             s, a, n = ko.function(fn)
             parts.append((fn, s, a, a + n))
             layout[fn] = ko.base(s) + a
-        parts.append(("rsn selectors", rodata, tables[0] - 12, tables[0] + 68))
+        parts.append(("rsn selectors", rodata, tables[0] - 16, tables[0] + 68))
     mapped = {p[1] for p in parts}
     out = {"name": name, "firmware": firmware, "driver": "wlan.ko",
            "driver_sha256": hashlib.sha256(data).hexdigest(), "driver_size": len(data), "arch": "mips"}

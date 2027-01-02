@@ -628,6 +628,58 @@ static const struct rule sae_recv_9123 =
 static const struct rule sae_parse_9123 =
     { "sae-parse-9123", sig_sae_parse_9123, msk_sae_parse_9123, sizeof(sig_sae_parse_9123), edit_sae_parse_9123, 1 };
 
+/* stage c, Unleashed 200.7 - ieee80211_parse_rsn carries FILS suites (:11, :10,
+ * :0f, :0e) around :06.  00-0F-AC:08 falls between the binary-search pivots
+ * 0x05ac0f01 and 0x0fac0f01, straight to the t9 (:06 -> bit 0x100) compare. */
+static const u8 sig_sae_parse_2007[28] = {
+    0x3c,0x02,0x11,0xac, 0x3c,0x03,0x05,0xac, 0x34,0x5e,0x0f,0x00,
+    0x3c,0x02,0x06,0xac, 0x3c,0x10,0x0f,0xac, 0x34,0x59,0x0f,0x00,
+    0x3c,0x02,0x0e,0xac,
+};
+static const u8 msk_sae_parse_2007[28] = {
+    1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1,
+};
+static const struct edit edit_sae_parse_2007[] = {
+    { 12, 0x3c0206acu, 0x3c0208acu },   /* lui v0,0x6ac -> lui v0,0x8ac           */
+};
+static const struct rule sae_parse_2007 =
+    { "sae-parse-2007", sig_sae_parse_2007, msk_sae_parse_2007, sizeof(sig_sae_parse_2007), edit_sae_parse_2007, 1 };
+
+/* ft-sae, Unleashed 200.7 - repurposes FILS-SHA256 (00-0F-AC:0E, bit 0x400,
+ * right after 0x100 in setup_rsn_ie) to FT/SAE (:09) with index 4 (FT/PSK). */
+static const u8 sig_ft_rodata_2007[16] = {
+    0x00,0x0f,0xac,0x11, 0x00,0x0f,0xac,0x10, 0x00,0x0f,0xac,0x0f,
+    0x00,0x0f,0xac,0x0e,
+};
+static const u8 msk_ft_rodata_2007[16] = {
+    1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1,
+};
+static const struct edit edit_ft_rodata_2007[] = {
+    { 12, 0x000fac0eu, 0x000fac09u },   /* bit 0x400 advertises FT/SAE            */
+};
+static const u8 sig_ft_parse_2007[24] = {
+    0x3c,0x10,0x0f,0xac, 0x34,0x59,0x0f,0x00, 0x3c,0x02,0x0e,0xac,
+    0x3c,0x0f,0x02,0xac, 0x34,0x58,0x0f,0x00, 0x3c,0x02,0x03,0xac,
+};
+static const u8 msk_ft_parse_2007[24] = {
+    1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1,
+};
+static const struct edit edit_ft_parse_2007[] = {
+    { 8, 0x3c020eacu, 0x3c0209acu },    /* lui v0,0xeac -> lui v0,0x9ac           */
+};
+static const u8 sig_ft_idx_2007[32] = {
+    0x30,0xc2,0x04,0x00, 0x08,0x00,0x00,0x00, 0x24,0x02,0x00,0x06,
+    0x50,0x40,0x00,0x03, 0x30,0xc2,0x08,0x00, 0x08,0x00,0x00,0x00,
+    0x24,0x02,0x00,0x0e, 0x50,0x40,0x00,0x03,
+};
+static const u8 msk_ft_idx_2007[32] = {
+    1,1,1,1, 0,0,0,0, 1,1,1,1, 1,1,1,1,
+    1,1,1,1, 0,0,0,0, 1,1,1,1, 1,1,1,1,
+};
+static const struct edit edit_ft_idx_2007[] = {
+    { 24, 0x2402000eu, 0x24020004u },   /* li v0,14 -> li v0,4 (FT/PSK index)     */
+};
+
 /*
  * ft-sae: 802.11r for WPA3.  Two places call the module's code above; the first
  * two words of each rule's edits load its address (their low halves are filled in
@@ -708,7 +760,17 @@ static const struct ft_place {
 }, ft_9123[2] = {
     { { "ft-sae-beacon-9123", sig_ft_beacon_9123, msk_ft_beacon_9123, sizeof(sig_ft_beacon_9123), edit_ft_beacon_9123, 4 }, ft_sae_beacon_9123 },
     { { "ft-sae-parse-9123", sig_ft_parse_9123, msk_ft_parse_9123, sizeof(sig_ft_parse_9123), edit_ft_parse_9123, 6 }, ft_sae_parse_9123 },
+}, ft_2007[3] = {
+    { { "ft-sae-beacon-2007", sig_ft_rodata_2007, msk_ft_rodata_2007, sizeof(sig_ft_rodata_2007), edit_ft_rodata_2007, 1 }, 0 },
+    { { "ft-sae-parse-2007",  sig_ft_parse_2007,  msk_ft_parse_2007,  sizeof(sig_ft_parse_2007),  edit_ft_parse_2007,  1 }, 0 },
+    { { "ft-sae-idx-2007",    sig_ft_idx_2007,    msk_ft_idx_2007,    sizeof(sig_ft_idx_2007),    edit_ft_idx_2007,    1 }, 0 },
 };
+
+/* Distinct receive rules scanned once by sae_apply(). */
+static const struct rule *const sae_all_recv[] = {
+    &sae_recv[0], &sae_recv[1], &sae_recv_9123,
+};
+#define N_SAE_RECV (sizeof(sae_all_recv) / sizeof(sae_all_recv[0]))
 
 /* Which receive rules go with which parse rule. */
 static const struct sae_build {
@@ -716,9 +778,11 @@ static const struct sae_build {
     u32 n_recv;
     const struct rule *parse;
     const struct ft_place *ft;
+    u32 n_ft;
 } sae_builds[] = {
-    { sae_recv,       2, &sae_parse, ft_1012 },         /* 10.1.2 */
-    { &sae_recv_9123, 1, &sae_parse_9123, ft_9123 },    /* 9.12.3 */
+    { sae_recv,       2, &sae_parse,      ft_1012, 2 }, /* 10.1.2 */
+    { &sae_recv_9123, 1, &sae_parse_9123, ft_9123, 2 }, /* 9.12.3 */
+    { &sae_recv[0],   1, &sae_parse_2007, ft_2007, 3 }, /* Unleashed 200.7 */
 };
 #define N_SAE_BUILDS (sizeof(sae_builds) / sizeof(sae_builds[0]))
 
@@ -729,10 +793,7 @@ static const struct sae_build {
  *   d8595bbcaec7.. ZD 10.1.2.0.318 wasp 11n    (ZF7372 ZF7352 ZF7055)   ni=s1
  *   f42c30b57683.. ZD 10.1.2.0.318 11ac-wasp   (H500)                   ni=s2
  *   5090cb8b0ab0.. Unleashed 200.7.10.202.145 scorpion (R600)           ni=s2
- * (Unleashed-200.7 carries stage a only; its rodata/parse layout differs and
- * its stages b/c are not emulation-proven, so sae_apply refuses it: the parse
- * and rodata signatures do not match that build, so "present but incomplete"
- * holds and no edit is written.)
+ *                  (supported for both sae and ft-sae on bit 0x400)
  */
 
 /* Verify one rule without writing: 1 = present and every edit matches stock or
@@ -814,29 +875,28 @@ static int sae_apply(unsigned long base, unsigned long size, struct mp_tally *t)
     const u8 *b = (const u8 *)base;
     const u8 *w, *wrecv = 0, *wparse = 0, *wro;
     const struct rule *recv = 0;
-    const struct sae_build *recv_of = 0, *parse_of = 0;
+    const struct sae_build *parse_of = 0;
     u32 bi, i, n_recv = 0, n_parse = 0;
-    int rc, ro, bad;
+    int rc, ro, bad, recv_ok;
 
     t->matched = t->written = t->already = t->failed = 0;
 
     ro = sae_check(&sae_rodata, b, (u32)size, &wro);
     bad = ro == -1;
 
+    for (i = 0; i < N_SAE_RECV; i++) {
+        rc = sae_check(sae_all_recv[i], b, (u32)size, &w);
+        if (rc == -1)
+            bad = 1;
+        if (rc == 1) {
+            n_recv++;
+            recv = sae_all_recv[i];
+            wrecv = w;
+        }
+    }
     for (bi = 0; bi < N_SAE_BUILDS; bi++) {
         const struct sae_build *sb = &sae_builds[bi];
 
-        for (i = 0; i < sb->n_recv; i++) {
-            rc = sae_check(&sb->recv[i], b, (u32)size, &w);
-            if (rc == -1)
-                bad = 1;
-            if (rc == 1) {
-                n_recv++;
-                recv = &sb->recv[i];
-                recv_of = sb;
-                wrecv = w;
-            }
-        }
         rc = sae_check(sb->parse, b, (u32)size, &w);
         if (rc == -1)
             bad = 1;
@@ -852,13 +912,14 @@ static int sae_apply(unsigned long base, unsigned long size, struct mp_tally *t)
      * The RSN selector table (rodata) is the same on every build, so its
      * presence alone means nothing; the receive window and the parse constant
      * site are the build-specific markers and are absent on 10.3.1 (native
-     * SAE), 10.5.1 (recompiled) and Unleashed-200.7 (different parse/rodata
-     * layout) - those stay inert. */
-    if (n_recv == 1 && ro == 1 && n_parse == 1 && recv_of == parse_of) {
+     * SAE) and 10.5.1 (recompiled) - those stay inert. */
+    recv_ok = (n_recv == 1 && n_parse == 1 &&
+               recv >= parse_of->recv && recv < parse_of->recv + parse_of->n_recv);
+    if (recv_ok && ro == 1) {
         sae_write(recv, wrecv, t);
         sae_write(&sae_rodata, wro, t);
-        sae_write(recv_of->parse, wparse, t);
-        sae_applied = recv_of;
+        sae_write(parse_of->parse, wparse, t);
+        sae_applied = parse_of;
         return 1;
     }
 
@@ -904,28 +965,29 @@ static void ft_sae_revert(void)
 static void ft_sae_apply(unsigned long base, unsigned long size, struct mp_tally *t)
 {
     const struct ft_place *ft = sae_applied->ft;
-    const u8 *w[2];
+    u32 n_ft = sae_applied->n_ft;
+    const u8 *w[3];
     u32 i, ei, irq;
 
     t->matched = t->written = t->already = t->failed = 0;
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < n_ft; i++) {
         w[i] = mp_find(&ft[i].rule, (const u8 *)base, (u32)size);
         if (w[i])
             t->matched++;
     }
-    if (t->matched != 2)
+    if (t->matched != n_ft)
         return;
 
     irq = ft_irq_off();
-    for (i = 0; i < 2; i++) {
-        u32 code = (u32)(unsigned long)ft[i].code;
-
+    for (i = 0; i < n_ft; i++) {
         for (ei = 0; ei < ft[i].rule.n_edits; ei++) {
             const struct edit *e = &ft[i].rule.edits[ei];
             volatile u32 *p = (volatile u32 *)(w[i] + e->off);
-            u32 word = e->patched, half = ei ? code : (code + 0x8000) >> 16;
+            u32 word = e->patched;
 
-            if (ei < 2) {                       /* the low half of a big-endian word */
+            if (ft[i].code && ei < 2) {        /* the low half of a big-endian word */
+                u32 code = (u32)(unsigned long)ft[i].code;
+                u32 half = ei ? code : (code + 0x8000) >> 16;
                 ((u8 *)&word)[2] = (u8)(half >> 8);
                 ((u8 *)&word)[3] = (u8)half;
             }
