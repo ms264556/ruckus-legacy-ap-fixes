@@ -5,13 +5,13 @@
 #
 # sha256 or not-run  file  where and when
 b264aa93e1f98893b1af650412249fd8b2bd03d8cfb80cf81767c4cb681786b8  hook.sh  ZF7962 9.12.3, ZF7372 10.1.2, R700 10.3.1, 2026-12-31
-0283c30a3dfdfa0c2e504e6e7b240b364718b211c6bef13a9154c40d925eeea2  wlanpatch-mips.ko  ZF7372 10.1.2, load after a restart, two WPA2 clients, isolated clients with an allowed Wi-Fi device on and off the list, 2026-12-31
+not-run:8b2327bcb0715763fbf7c76317ce79b967745d48caf3c75e528c828c266e77fd  wlanpatch-mips.ko  built and unit-tested in CI (awaiting CI-binary AP run)
 52cae0044c831389d07fe42fed35bc4c5b834b9c3fecaca5d9a5783b860a75b7  rmc_rxrate-mips.ko  ZF7372 10.1.2, both radios, 2026-12-31
-1d21bbac9d72e7971e8af4a9cbd410a65509ddbc4e366bd845cc557486303317  rmc_dpi-mips.ko  ZF7962 9.12.3, blocking and counting, 2026-12-31
-68267d844491622e321b8ca6a04b7bc8f4d48ce5deb5bb7c7a8124a5ac4c0c9e  rmc-traffic-mips  ZF7372 9.12.3, blocking by the list in its flash after a restart, 2026-12-31
-79829ba753d8aee0f842e435635075e88034d565950b2994ef4fd3d8104ab070  rmc-radiusd-mips  ZF7372 10.1.2, sign-ins in VLAN 1 and in a VLAN without the controller, and its return with the clients on, 2027-01-01
+not-run:13d41ef362dfd9f29246eb42dce437c8547adc03b6a5e093664d104258461aef  rmc_dpi-mips.ko  built and unit-tested in CI (awaiting CI-binary AP run)
+not-run:f46568f856bd7021c82f6e80a5786c52d61fe792503adcd0c5f8bd5e0b063dd4  rmc-traffic-mips  built and unit-tested in CI (awaiting CI-binary AP run)
+not-run:074b062a44d87630e9d15db7403046cf91c994e9431e99da2a2ce6cfe2304fd5  rmc-radiusd-mips  built and unit-tested in CI (awaiting CI-binary AP run)
 e92f8d0887c18907a92d4b83a6072bac2076c7804a217b3c8c6d65a294e54f11  rmc-urlfilter-mips  ZF7372 10.1.2, started by hand, 2026-12-28
-e672c40fcc4fe39e3143d1e620073abac147a1968e630144a8de4e1ee9b434fb  rmc-radiusd-arm  R650 10.5.1, all kinds of sign-in without the controller, a restart meanwhile, new group keys and its return with a client on; R610 200.15, sign-ins in VLAN 1 and in a VLAN and its return, 2027-01-01
+not-run:cd910fcad79f33b50f33bafe9bbbabc2bfcfbfa44e8b7f35344e350f03af8f32  rmc-radiusd-arm  built and unit-tested in CI (awaiting CI-binary AP run)
 148b79ed4593710ce673ab59320fa941087ec4fe07e9e6f7210f4de64976bda8  wlanpatch-arm.ko  H510 10.5.1, load, unload and load, two WPA2 clients, isolated clients with an allowed Wi-Fi device on and off the list, 2026-12-31
 9ae127a338b2fb5570ac5a5bc370dfa15edcd2521558b443e29e2e54402020c0  wlanpatch-ppc.ko  R700 10.3.1, load after a restart, two WPA2 clients, isolation on and off, 2026-12-31
 ada4c842b02778d66b4ba81d940727e42f1652b348fd65cad095e06cc5bc1c29  rmc_rxrate-ppc.ko  R700 10.3.1, both radios, 2026-12-31
@@ -24,10 +24,13 @@ not-run:270fb500743f396d439db3a02f7737d543c4fc29f75032386e372b3ec67f3f24  rmc-dp
 not-run:1f1bf8583f2989b6d2376af0055294c28cc41b279a973e358722f637eab97c7e  rmc-dpi-shim-ppc.so  unchanged since v0.1.13
 575e26a88c615d6a3f19438b7e56943f5091da512723c6ec4cae1a67bf0662cb  rmc-urlfilter-ppc  R700 3.6.2, categories looked up on the AP, 2026-12-28
 9185fb03c1c98c7d03874f1dabaaff5a40d576439fdc61eaa92966ee71928d56  rmc-urlfilter-arm  R510 5.2.2, categories looked up on the AP, 2026-12-28
-448d0fc27693a496578ae5f9675a26dbb6257bb3c10cbba64d0d68c5a8e51cc9  rmc-radiusd-ppc  R700 10.3.1, sign-ins in VLAN 1 and in a VLAN without the controller, and its return with the clients on, 2027-01-01
+not-run:16b49482e169c8165465b86b4c943c8edd088601bffa0bf2f96d768d756d0e42  rmc-radiusd-ppc  built and unit-tested in CI (awaiting CI-binary AP run)
 f59f6f549042b307785624d1782882bcb40f16890a2179034d887230e9268a39  iptables-ppc  R700 10.3.1 as its Site's gateway, 2026-12-31
 55d22a4b7f2722f15e930a01ded9566bdf2c37f3dae69ae4ef4b662d6cf153ae  dnsmasq-ppc  R700 10.3.1 as its Site's gateway, 2026-12-31
 b3c2bf3f5f17615c55cb4af70b86c65dfa42c5548fa6bf819b57bad843576d83  rmc-arp-relay-ppc  R700 10.3.1 as its Site's gateway with client isolation, 2026-12-31
 not-run:db04029c35500c538e09ad444da4296a2badc2640b8fdadc3a755b2d2e8f6dca  iptables-mips  under qemu only (tests/gateway); no controller uses it yet
 not-run:694c5eb8b83410644a1a28b1cac623fabc216f27a4098fb4ca583b13abc93f82  dnsmasq-mips  under qemu only (tests/gateway); no controller uses it yet
 6c3f9745dbd169c7f7f8650b4c4a84c4162e1173654af7a9cfbde0d428d64724  rmc-arp-relay-mips  ZF7962 9.12.3, started by hand on a network with client isolation (not as a gateway), 2026-12-31
+not-run:1f8c9ed8bcf9ab81ccbcc82d51061b88ef60779a348afcbefaef7acbf84ee31a  rmc-ftbridge-arm  built and unit-tested in CI (awaiting CI-binary AP run)
+not-run:2b58f9e2e6fa138ff65d53a59a4dd7446946977e6c6132f7324f5c888e37ebab  rmc-ftbridge-mips  built and unit-tested in CI (awaiting CI-binary AP run)
+not-run:945be67280a50ef7c01fd1b0efcc46adbf3272ff905e2540e53bc38b0ec89505  rmc-ftbridge-ppc  built and unit-tested in CI (awaiting CI-binary AP run)
