@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,12 +17,15 @@
 
 #include "lwac.h"
 
-#define NB_ECHO_INTERVAL_MS 15000
-#define NB_ECHO_TRIES       4
-#define NB_PROBE_MS         2000    /* between echoes while something waits for a controller that is silent */
-#define NB_KA_INTERVAL_MS   25000
-#define NB_MAX_UDP_PAYLOAD  1472
-#define SB_GONE_MS          45000
+#define NB_ECHO_INTERVAL_MS  15000
+#define NB_ECHO_TRIES        4
+#define NB_PROBE_MS          2000    /* between echoes while something waits for a controller that is silent */
+#define NB_KA_INTERVAL_MS    25000
+#define LWAC_PMTU_RETRY_MS   250
+#define LWAC_PMTU_MAX_TRIES  2
+#define LWAC_PMTU_VERIFY_MS  60000
+#define LWAC_PMTU_RAISE_MS   300000
+#define SB_GONE_MS           45000
 
 static int nb_send_ctrl(struct lwac_app *app, const uint8_t *buf, size_t len)
 {
@@ -32,13 +36,45 @@ static int nb_send_ctrl(struct lwac_app *app, const uint8_t *buf, size_t len)
     return sendto(app->nb.fd_ctrl, buf, len, 0, (struct sockaddr *)&app->nb.up_ctrl, sizeof(app->nb.up_ctrl)) == (ssize_t)len ? 0 : -1;
 }
 
-static int nb_send_data(struct lwac_app *app, const uint8_t *buf, size_t len)
+static int nb_send_data_df(struct lwac_app *app, const uint8_t *buf, size_t len, int df)
 {
+    ssize_t n;
+    int err;
     if (app->test_nb_send)
         return app->test_nb_send(app->test_ctx, 1, buf, len);
     if (app->nb.fd_data < 0)
         return -1;
-    return sendto(app->nb.fd_data, buf, len, 0, (struct sockaddr *)&app->nb.up_data, sizeof(app->nb.up_data)) == (ssize_t)len ? 0 : -1;
+#ifdef IP_MTU_DISCOVER
+    if (df) {
+        int v = IP_PMTUDISC_DO;
+        (void)setsockopt(app->nb.fd_data, IPPROTO_IP, IP_MTU_DISCOVER, &v, sizeof(v));
+    }
+#else
+    (void)df;
+#endif
+    n = sendto(app->nb.fd_data, buf, len, 0, (struct sockaddr *)&app->nb.up_data, sizeof(app->nb.up_data));
+    err = errno;
+#ifdef IP_MTU_DISCOVER
+    if (df) {
+        int v = IP_PMTUDISC_DONT;
+        (void)setsockopt(app->nb.fd_data, IPPROTO_IP, IP_MTU_DISCOVER, &v, sizeof(v));
+    }
+#endif
+    if (n == (ssize_t)len)
+        return 0;
+    if (n < 0 && err == EMSGSIZE)
+        return -2;
+    return -1;
+}
+
+static int nb_send_data(struct lwac_app *app, const uint8_t *buf, size_t len)
+{
+    int rc = nb_send_data_df(app, buf, len, 0);
+    if (rc == -2 && app->nb.online && app->nb.pmtu_state == 0) {
+        app->nb.path_mtu = (app->nb.path_mtu > LWAC_PMTU_BASE) ? LWAC_PMTU_BASE : LWAC_PMTU_MIN;
+        lwac_nb_pmtu_start(app, lwac_mono_ms());
+    }
+    return rc;
 }
 
 static int sb_send_data(struct lwac_app *app, const uint8_t *buf, size_t len)
@@ -72,6 +108,7 @@ int lwac_nb_open(struct lwac_nb *nb, const char *upstream_ip)
         return -1;
     }
     nb->enabled = 1;
+    nb->path_mtu = LWAC_PMTU_MAX;
     nb->backoff_ms = 2000;
     return 0;
 }
@@ -92,6 +129,16 @@ void lwac_nb_reset(struct lwac_nb *nb)
     nb->keyed = 0;
     nb->online = 0;
     nb->tun_enc = 0;
+    nb->path_mtu = LWAC_PMTU_MAX;
+    nb->pmtu_lo = 0;
+    nb->pmtu_hi = 0;
+    nb->pmtu_cur = 0;
+    nb->pmtu_state = 0;
+    nb->pmtu_tries = 0;
+    nb->pmtu_next_ms = 0;
+    nb->pmtu_raise_ms = 0;
+    nb->up_f1_len = 0;
+    nb->up_f1_fid = 0;
     nb->last_ka_sent_ms = 0;
     nb->missed_echo = 0;
     nb->probing = nb->plan_came = 0;
@@ -348,68 +395,265 @@ void lwac_nb_send_data_keepalive(struct lwac_app *app, int64_t now_ms)
         app->nb.last_ka_sent_ms = now_ms;
 }
 
-static int nb_encrypt_send_data(struct lwac_app *app, uint8_t flag, uint8_t frag_id, uint16_t status,
-                                const uint8_t *hdr, size_t hdr_len, const uint8_t *plain, size_t plain_len)
+static size_t nb_max_udp_payload(const struct lwac_nb *nb)
+{
+    uint16_t mtu = (nb->path_mtu >= LWAC_PMTU_MIN && nb->path_mtu <= LWAC_PMTU_MAX)
+        ? nb->path_mtu : LWAC_PMTU_MAX;
+    return (size_t)(mtu - 28);
+}
+
+static int nb_pmtu_send(struct lwac_app *app, uint16_t probe_mtu, int64_t now_ms)
+{
+    struct lwac_nb *nb = &app->nb;
+    uint8_t buf[LWAC_PMTU_MAX];
+    size_t ulen = probe_mtu ? (size_t)(probe_mtu - 28) : 16;
+    uint16_t confirmed = probe_mtu ? (nb->pmtu_lo ? nb->path_mtu : 0) : nb->path_mtu;
+    if (ulen > sizeof(buf))
+        ulen = sizeof(buf);
+    memset(buf, 0, ulen);
+    buf[0] = 0x30;
+    buf[1] = 0x00;
+    lw_put_be16(buf + 2, (uint16_t)(ulen - 6));
+    lw_put_be16(buf + 4, LWAC_DATA_PMTU_PROBE);
+    memcpy(buf + 6, nb->ap_mac, 6);
+    lw_put_be16(buf + 12, ++nb->pmtu_seq);
+    lw_put_be16(buf + 14, confirmed);
+    nb->pmtu_sent_ms = now_ms;
+    return nb_send_data_df(app, buf, ulen, probe_mtu > 0);
+}
+
+static void nb_pmtu_converge(struct lwac_app *app, uint16_t mtu, int64_t now_ms)
+{
+    struct lwac_nb *nb = &app->nb;
+    nb->path_mtu = mtu;
+    nb->pmtu_state = 0;
+    nb->pmtu_cur = 0;
+    nb->pmtu_tries = 0;
+    nb->pmtu_next_ms = now_ms + LWAC_PMTU_VERIFY_MS;
+    nb->pmtu_raise_ms = now_ms + LWAC_PMTU_RAISE_MS;
+    lwac_log(2, "tunnel path MTU converged: %u B", (unsigned)mtu);
+    (void)nb_pmtu_send(app, 0, now_ms);
+}
+
+static int nb_pmtu_advance_fail(struct lwac_app *app, int64_t now_ms)
+{
+    struct lwac_nb *nb = &app->nb;
+    if (nb->pmtu_state == 2) {
+        nb->pmtu_state = 1;
+        nb->pmtu_lo = 0;
+        nb->pmtu_hi = (nb->path_mtu > LWAC_PMTU_MIN + LWAC_PMTU_STEP)
+            ? (uint16_t)(nb->path_mtu - LWAC_PMTU_STEP) : LWAC_PMTU_MIN;
+        nb->pmtu_cur = (nb->pmtu_hi > LWAC_PMTU_BASE) ? LWAC_PMTU_BASE : LWAC_PMTU_MIN;
+        nb->pmtu_tries = 0;
+        return 1;
+    }
+    nb->pmtu_hi = (nb->pmtu_cur > LWAC_PMTU_MIN) ? (uint16_t)(nb->pmtu_cur - 1) : LWAC_PMTU_MIN;
+    if (nb->pmtu_lo == 0) {
+        if (nb->pmtu_cur > LWAC_PMTU_BASE) {
+            nb->pmtu_cur = LWAC_PMTU_BASE;
+            nb->pmtu_tries = 0;
+            return 1;
+        }
+        if (nb->pmtu_cur > LWAC_PMTU_MIN) {
+            nb->pmtu_cur = LWAC_PMTU_MIN;
+            nb->pmtu_tries = 0;
+            return 1;
+        }
+        /* No echo even at LWAC_PMTU_MIN: older controller without PMTU echo. */
+        nb->pmtu_state = 0;
+        nb->pmtu_cur = 0;
+        nb->pmtu_tries = 0;
+        nb->path_mtu = LWAC_PMTU_MAX;
+        nb->pmtu_next_ms = 0;
+        return 0;
+    }
+    if (nb->pmtu_hi <= nb->pmtu_lo || (nb->pmtu_hi - nb->pmtu_lo) < LWAC_PMTU_STEP) {
+        nb_pmtu_converge(app, nb->pmtu_lo, now_ms);
+        return 0;
+    }
+    {
+        uint16_t mid = (uint16_t)(((nb->pmtu_lo + nb->pmtu_hi) / 2) & ~7u);
+        if (mid <= nb->pmtu_lo) {
+            nb_pmtu_converge(app, nb->pmtu_lo, now_ms);
+            return 0;
+        }
+        nb->pmtu_cur = mid;
+        nb->pmtu_tries = 0;
+        return 1;
+    }
+}
+
+static void nb_pmtu_send_cur(struct lwac_app *app, int64_t now_ms)
+{
+    struct lwac_nb *nb = &app->nb;
+    int iter;
+    for (iter = 0; iter < 8 && nb->pmtu_state != 0; iter++) {
+        int rc = nb_pmtu_send(app, nb->pmtu_cur, now_ms);
+        nb->pmtu_tries++;
+        if (rc != -2)
+            return;
+        if (!nb_pmtu_advance_fail(app, now_ms))
+            return;
+    }
+}
+
+void lwac_nb_pmtu_start(struct lwac_app *app, int64_t now_ms)
+{
+    struct lwac_nb *nb = &app->nb;
+    if (!nb->enabled || !nb->online)
+        return;
+    nb->pmtu_state = 1;
+    nb->pmtu_lo = 0;
+    nb->pmtu_hi = LWAC_PMTU_MAX;
+    nb->pmtu_cur = LWAC_PMTU_MAX;
+    nb->pmtu_tries = 0;
+    nb_pmtu_send_cur(app, now_ms);
+}
+
+static void nb_pmtu_tick(struct lwac_app *app, int64_t now_ms)
+{
+    struct lwac_nb *nb = &app->nb;
+    if (!nb->enabled || !nb->online)
+        return;
+    if (nb->pmtu_state != 0) {
+        if (now_ms - nb->pmtu_sent_ms >= LWAC_PMTU_RETRY_MS) {
+            if (nb->pmtu_tries < LWAC_PMTU_MAX_TRIES) {
+                nb_pmtu_send_cur(app, now_ms);
+            } else if (nb_pmtu_advance_fail(app, now_ms)) {
+                nb_pmtu_send_cur(app, now_ms);
+            }
+        }
+        return;
+    }
+    if (nb->pmtu_next_ms > 0 && now_ms >= nb->pmtu_next_ms) {
+        if (nb->path_mtu < LWAC_PMTU_MAX && now_ms >= nb->pmtu_raise_ms) {
+            lwac_nb_pmtu_start(app, now_ms);
+        } else {
+            nb->pmtu_state = 2;
+            nb->pmtu_cur = nb->path_mtu;
+            nb->pmtu_tries = 0;
+            nb_pmtu_send_cur(app, now_ms);
+        }
+    }
+}
+
+static int nb_emit_data(struct lwac_app *app, uint8_t flag, uint8_t frag_id, uint16_t status,
+                        const uint8_t *hdr, size_t hdr_len, const uint8_t *plain, size_t plain_len,
+                        int encrypt)
 {
     uint8_t out[2048];
-    size_t pad = lwapp_pad_len(plain, plain_len);
     size_t enc_off = LWAC_DATA_HDR_LEN + hdr_len;
-    size_t enc_len = plain_len + pad;
-    if (enc_off + enc_len > sizeof(out) || enc_len == 0)
+    size_t pad = encrypt ? lwapp_pad_len(plain, plain_len) : 0;
+    size_t pay_len = plain_len + pad;
+    if (enc_off + pay_len > sizeof(out))
+        return -1;
+    if (encrypt && pay_len == 0)
         return -1;
     out[0] = flag;
     out[1] = frag_id;
-    lw_put_be16(out + 2, (uint16_t)(hdr_len + enc_len));
-    lw_put_be16(out + 4, (uint16_t)(status | 0x1000));
+    lw_put_be16(out + 2, (uint16_t)(hdr_len + pay_len));
+    lw_put_be16(out + 4, (uint16_t)(encrypt ? (status | 0x1000u) : (status & ~0x1000u)));
     if (hdr_len)
         memcpy(out + LWAC_DATA_HDR_LEN, hdr, hdr_len);
-    memcpy(out + enc_off, plain, plain_len);
-    if (pad) {
-        out[enc_off + plain_len] = 0x80;
-        if (pad > 1)
-            memset(out + enc_off + plain_len + 1, 0, pad - 1);
+    if (plain_len)
+        memcpy(out + enc_off, plain, plain_len);
+    if (encrypt) {
+        if (pad) {
+            out[enc_off + plain_len] = 0x80;
+            if (pad > 1)
+                memset(out + enc_off + plain_len + 1, 0, pad - 1);
+        }
+        if (lwac_aes_cbc_encrypt(app->nb.keys.mic_key, app->nb.keys.data_iv,
+                                 out + enc_off, pay_len, out + enc_off) != 0)
+            return -1;
     }
-    if (lwac_aes_cbc_encrypt(app->nb.keys.mic_key, app->nb.keys.data_iv,
-                             out + enc_off, enc_len, out + enc_off) != 0)
-        return -1;
-    return nb_send_data(app, out, enc_off + enc_len);
+    return nb_send_data(app, out, enc_off + pay_len);
+}
+
+static void nb_relay_unfrag_up(struct lwac_app *app, uint8_t flag, uint16_t status,
+                               const uint8_t *hdr, size_t hdr_len,
+                               const uint8_t *plain, size_t plain_len, size_t max_udp)
+{
+    struct lwac_nb *nb = &app->nb;
+    size_t enc_off = LWAC_DATA_HDR_LEN + hdr_len;
+    size_t pad = nb->tun_enc ? lwapp_pad_len(plain, plain_len) : 0;
+    if (enc_off + plain_len + pad > max_udp && plain_len >= 32) {
+        size_t overhead = enc_off + (nb->tun_enc ? 16 : 0);
+        size_t split = (max_udp > overhead + 16) ? ((max_udp - overhead) & ~(size_t)15) : 512;
+        uint8_t fid;
+        if (split > 1024) split = 1024;
+        if (split >= plain_len) split = (plain_len / 2) & ~(size_t)15;
+        if (split < 16) split = 16;
+        fid = ++nb->data_frag_id;
+        if (!fid) fid = ++nb->data_frag_id;
+        (void)nb_emit_data(app, (uint8_t)(flag | 0x02), fid, status, hdr, hdr_len, plain, split, nb->tun_enc);
+        (void)nb_emit_data(app, (uint8_t)(flag | 0x01), fid, status, NULL, 0, plain + split, plain_len - split, nb->tun_enc);
+        return;
+    }
+    (void)nb_emit_data(app, flag, 0, status, hdr, hdr_len, plain, plain_len, nb->tun_enc);
 }
 
 void lwac_nb_relay_data_up(struct lwac_app *app, const uint8_t *dg, size_t len)
 {
     struct lwac_nb *nb = &app->nb;
     uint16_t lw_len, status;
-    size_t total, enc_off, plain_len, pad;
+    size_t total, enc_off, plain_len, pad, max_udp;
     if (!nb->online || !nb->keyed || len < LWAC_DATA_HDR_LEN)
         return;
     lw_len = lw_be16(dg + 2);
     total = LWAC_DATA_HDR_LEN + (size_t)lw_len;
     if (total > len || total > 2048)
         return;
-    if (!nb->tun_enc) {
-        (void)nb_send_data(app, dg, total);
-        return;
-    }
     status = lw_be16(dg + 4);
-    if (lwapp_data_enc_offset(dg, total, status, &enc_off) != 0)
-        return;
-    plain_len = total - enc_off;
-    pad = lwapp_pad_len(dg + enc_off, plain_len);
-    if ((dg[0] & 0x03) == 0 && enc_off + plain_len + pad > NB_MAX_UDP_PAYLOAD && plain_len > 1024) {
-        size_t split = 1024;
-        uint8_t fid = ++nb->data_frag_id;
-        if (!fid) fid = ++nb->data_frag_id;
-        (void)nb_encrypt_send_data(app, (uint8_t)(dg[0] | 0x02), fid, status,
-                                   dg + LWAC_DATA_HDR_LEN, enc_off - LWAC_DATA_HDR_LEN,
-                                   dg + enc_off, split);
-        (void)nb_encrypt_send_data(app, (uint8_t)(dg[0] | 0x01), fid, status,
-                                   NULL, 0,
-                                   dg + enc_off + split, plain_len - split);
+    max_udp = nb_max_udp_payload(nb);
+
+    if ((dg[0] & 0x03) == 0) {
+        if (lwapp_data_enc_offset(dg, total, status, &enc_off) != 0)
+            return;
+        nb_relay_unfrag_up(app, dg[0], status,
+                           dg + LWAC_DATA_HDR_LEN, enc_off - LWAC_DATA_HDR_LEN,
+                           dg + enc_off, total - enc_off, max_udp);
         return;
     }
-    (void)nb_encrypt_send_data(app, dg[0], dg[1], status,
-                               dg + LWAC_DATA_HDR_LEN, enc_off - LWAC_DATA_HDR_LEN,
-                               dg + enc_off, plain_len);
+    if ((dg[0] & 0x02) != 0) {
+        if (lwapp_data_enc_offset(dg, total, status, &enc_off) != 0)
+            return;
+        plain_len = total - enc_off;
+        pad = nb->tun_enc ? lwapp_pad_len(dg + enc_off, plain_len) : 0;
+        if (enc_off + plain_len + pad > max_udp && total <= sizeof(nb->up_f1)) {
+            memcpy(nb->up_f1, dg, total);
+            nb->up_f1_len = (uint16_t)total;
+            nb->up_f1_fid = dg[1];
+            return;
+        }
+        (void)nb_emit_data(app, dg[0], dg[1], status,
+                           dg + LWAC_DATA_HDR_LEN, enc_off - LWAC_DATA_HDR_LEN,
+                           dg + enc_off, plain_len, nb->tun_enc);
+        return;
+    }
+    if ((dg[0] & 0x01) != 0) {
+        if (nb->up_f1_fid != 0 && dg[1] == nb->up_f1_fid) {
+            uint8_t full[2048];
+            size_t f1_len = nb->up_f1_len;
+            size_t f2_pay = total - LWAC_DATA_HDR_LEN;
+            size_t full_len = f1_len + f2_pay;
+            nb->up_f1_fid = 0;
+            if (full_len <= sizeof(full)) {
+                memcpy(full, nb->up_f1, f1_len);
+                if (f2_pay)
+                    memcpy(full + f1_len, dg + LWAC_DATA_HDR_LEN, f2_pay);
+                status = lw_be16(full + 4);
+                if (lwapp_data_enc_offset(full, full_len, status, &enc_off) == 0) {
+                    nb_relay_unfrag_up(app, (uint8_t)(full[0] & ~0x03u), status,
+                                       full + LWAC_DATA_HDR_LEN, enc_off - LWAC_DATA_HDR_LEN,
+                                       full + enc_off, full_len - enc_off, max_udp);
+                }
+            }
+            return;
+        }
+        (void)nb_emit_data(app, dg[0], dg[1], status, NULL, 0,
+                           dg + LWAC_DATA_HDR_LEN, total - LWAC_DATA_HDR_LEN, nb->tun_enc);
+    }
 }
 
 void lwac_nb_handle_data(struct lwac_app *app, const uint8_t *dg, size_t len)
@@ -425,9 +669,38 @@ void lwac_nb_handle_data(struct lwac_app *app, const uint8_t *dg, size_t len)
     total = LWAC_DATA_HDR_LEN + (size_t)lw_len;
     if (total > len || total > sizeof(out))
         return;
+    status = lw_be16(dg + 4);
+    if (dg[0] == 0x30 && dg[1] == 0 && total >= 16 && status == LWAC_DATA_PMTU_ECHO) {
+        if (nb->pmtu_state != 0 &&
+            memcmp(dg + 6, nb->ap_mac, 6) == 0 &&
+            lw_be16(dg + 12) == nb->pmtu_seq &&
+            total + 28 == (size_t)nb->pmtu_cur) {
+            int64_t now_ms = lwac_mono_ms();
+            if (nb->pmtu_state == 2) {
+                nb->pmtu_state = 0;
+                nb->pmtu_cur = 0;
+                nb->pmtu_tries = 0;
+                nb->pmtu_next_ms = now_ms + LWAC_PMTU_VERIFY_MS;
+                return;
+            }
+            nb->pmtu_lo = nb->pmtu_cur;
+            if (nb->pmtu_lo >= nb->pmtu_hi || (nb->pmtu_hi - nb->pmtu_lo) < LWAC_PMTU_STEP) {
+                nb_pmtu_converge(app, nb->pmtu_lo, now_ms);
+            } else {
+                uint16_t mid = (uint16_t)(((nb->pmtu_lo + nb->pmtu_hi) / 2) & ~7u);
+                if (mid <= nb->pmtu_lo)
+                    mid = (uint16_t)(nb->pmtu_lo + LWAC_PMTU_STEP);
+                if (mid > nb->pmtu_hi)
+                    mid = nb->pmtu_hi;
+                nb->pmtu_cur = mid;
+                nb->pmtu_tries = 0;
+                nb_pmtu_send_cur(app, now_ms);
+            }
+        }
+        return;
+    }
     if ((dg[0] & 0x04) != 0 || (dg[0] & 0x38) == 0x30)
         return;
-    status = lw_be16(dg + 4);
     if ((status & 0x1000) == 0) {
         (void)sb_send_data(app, dg, total);
         return;
@@ -654,6 +927,7 @@ void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
             nb->backoff_ms = 2000;
             nb->last_echo_sent_ms = lwac_mono_ms();
             lwac_nb_send_data_keepalive(app, nb->last_echo_sent_ms);
+            lwac_nb_pmtu_start(app, nb->last_echo_sent_ms);
             /* The controller sets the rest: two at once would mix an old configuration into its own */
             lwac_replay_stop(app);
             ask_plan(app);
@@ -778,6 +1052,7 @@ void lwac_nb_tick(struct lwac_app *app, int64_t now_ms)
     if (nb->online) {
         if (now_ms - nb->last_ka_sent_ms >= NB_KA_INTERVAL_MS)
             lwac_nb_send_data_keepalive(app, now_ms);
+        nb_pmtu_tick(app, now_ms);
         /* An AP that is being set up cannot wait a minute for the controller to be given up */
         int soon = (app->pending_cfg_resp || app->sb.radios_off) && now_ms - nb->last_rx_ms >= NB_PROBE_MS;
         if (soon && !nb->probing) {

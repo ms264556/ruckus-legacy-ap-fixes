@@ -4323,6 +4323,190 @@ static void test_data_tunnel(void)
     printf("PASS test_data_tunnel\n");
 }
 
+struct pmtu_sim {
+    int nb_cnt;
+    uint8_t nb_buf[16][2048];
+    size_t nb_len[16];
+    size_t emsg_above;
+};
+
+static int pmtu_nb_send(void *ctx, int is_data, const uint8_t *buf, size_t len)
+{
+    struct pmtu_sim *s = ctx;
+    if (!is_data || (len == 12 && buf[0] == 0x30 && lw_be16(buf + 4) == 0))
+        return 0;
+    if (s->nb_cnt < 16 && len <= 2048) {
+        memcpy(s->nb_buf[s->nb_cnt], buf, len);
+        s->nb_len[s->nb_cnt] = len;
+    }
+    s->nb_cnt++;
+    if (s->emsg_above && len > s->emsg_above)
+        return -2;
+    return 0;
+}
+
+static void pmtu_init_app(struct lwac_app *app, struct pmtu_sim *sim)
+{
+    size_t i;
+    static const uint8_t ap_mac[6] = { 0x24, 0x79, 0x2a, 0x3d, 0x0d, 0x70 };
+    memset(app, 0, sizeof(*app));
+    memset(sim, 0, sizeof(*sim));
+    app->test_nb_send = pmtu_nb_send;
+    app->test_ctx = sim;
+    app->nb.enabled = 1;
+    app->nb.online = 1;
+    app->nb.keyed = 1;
+    app->nb.fd_ctrl = -1;
+    app->nb.fd_data = -1;
+    app->nb.path_mtu = LWAC_PMTU_MAX;
+    app->sb.disc_req_len = app->sb.join_req_len = 64;
+    memcpy(app->nb.ap_mac, ap_mac, 6);
+    for (i = 0; i < 16; i++) {
+        app->nb.keys.mic_key[i] = (uint8_t)(0x40 + i);
+        app->nb.keys.data_iv[i] = (uint8_t)(0x80 + i);
+    }
+}
+
+static void pmtu_echo_last(struct lwac_app *app, struct pmtu_sim *sim)
+{
+    uint8_t echo[2048];
+    int idx = sim->nb_cnt - 1;
+    assert(idx >= 0 && idx < 16);
+    memcpy(echo, sim->nb_buf[idx], sim->nb_len[idx]);
+    lw_put_be16(echo + 4, LWAC_DATA_PMTU_ECHO);
+    lwac_nb_handle_data(app, echo, sim->nb_len[idx]);
+}
+
+static void test_pmtu_discovery(void)
+{
+    /* 1. 1500 B LAN fast path: 1 probe -> converge + 16 B confirmation */
+    {
+        struct lwac_app app;
+        struct pmtu_sim sim;
+        pmtu_init_app(&app, &sim);
+        lwac_nb_pmtu_start(&app, 1000);
+        assert(sim.nb_cnt == 1 && sim.nb_len[0] == 1472);
+        assert(sim.nb_buf[0][0] == 0x30 && lw_be16(sim.nb_buf[0] + 4) == LWAC_DATA_PMTU_PROBE);
+        pmtu_echo_last(&app, &sim);
+        assert(app.nb.path_mtu == 1500 && app.nb.pmtu_state == 0);
+        assert(sim.nb_cnt == 2 && sim.nb_len[1] == 16 && lw_be16(sim.nb_buf[1] + 14) == 1500);
+    }
+
+    /* 2. 1420 B blackhole path: binary search converges to 1416; both plain and encrypted 1400 B split */
+    {
+        struct lwac_app app;
+        struct pmtu_sim sim;
+        uint8_t pay[1400], raw[2048];
+        int step;
+        pmtu_init_app(&app, &sim);
+        lwac_nb_pmtu_start(&app, 1000);
+        for (step = 0; step < 32 && app.nb.pmtu_state != 0; step++) {
+            size_t len = sim.nb_len[sim.nb_cnt - 1];
+            if (len <= 1392) {
+                pmtu_echo_last(&app, &sim);
+            } else {
+                lwac_nb_tick(&app, app.nb.pmtu_sent_ms + 250);
+            }
+        }
+        assert(app.nb.pmtu_state == 0 && app.nb.path_mtu == 1416);
+        assert(sim.nb_len[sim.nb_cnt - 1] == 16 && lw_be16(sim.nb_buf[sim.nb_cnt - 1] + 14) == 1416);
+
+        memset(pay, 0x33, sizeof(pay));
+        memcpy(pay, "\xaa\xaa\x03\x00\x00\x00\x08\x00", 8);
+        make_d11_data(raw, 0x00, 0, 0x0002, 0x08, 0x01, pay, 1400);
+
+        app.nb.tun_enc = 0;
+        sim.nb_cnt = 0;
+        lwac_nb_relay_data_up(&app, raw, 30 + 1400);
+        assert(sim.nb_cnt == 2);
+        assert((sim.nb_buf[0][0] & 0x03) == 0x02 && (sim.nb_buf[1][0] & 0x03) == 0x01);
+        assert(sim.nb_len[0] <= 1392 && sim.nb_len[1] <= 1392);
+
+        app.nb.tun_enc = 1;
+        sim.nb_cnt = 0;
+        lwac_nb_relay_data_up(&app, raw, 30 + 1400);
+        assert(sim.nb_cnt == 2);
+        assert((sim.nb_buf[0][0] & 0x03) == 0x02 && (sim.nb_buf[1][0] & 0x03) == 0x01);
+        assert(sim.nb_len[0] <= 1392 && sim.nb_len[1] <= 1392);
+    }
+
+    /* 3. Immediate EMSGSIZE converges without waiting for retry timer */
+    {
+        struct lwac_app app;
+        struct pmtu_sim sim;
+        int step;
+        pmtu_init_app(&app, &sim);
+        sim.emsg_above = 1352;
+        lwac_nb_pmtu_start(&app, 1000);
+        for (step = 0; step < 16 && app.nb.pmtu_state != 0; step++) {
+            size_t len = sim.nb_len[sim.nb_cnt - 1];
+            assert(len <= 1352);
+            pmtu_echo_last(&app, &sim);
+        }
+        assert(app.nb.pmtu_state == 0 && app.nb.path_mtu >= 1368 && app.nb.path_mtu <= 1380);
+    }
+
+    /* 4. Oversized afmod.ko 2-frag pair on 1280 B path is buffered, reassembled, and re-split */
+    {
+        struct lwac_app app;
+        struct pmtu_sim sim;
+        uint8_t pay[1460], f1[2048], f2[256];
+        pmtu_init_app(&app, &sim);
+        app.nb.path_mtu = 1280;
+        app.nb.tun_enc = 1;
+        memset(pay, 0x55, sizeof(pay));
+        memcpy(pay, "\xaa\xaa\x03\x00\x00\x00\x08\x00", 8);
+        /* afmod.ko Frag 1: 24B d11 + 1420B = 1450B total; Frag 2: 6B hdr + 40B */
+        make_d11_data(f1, 0x02, 7, 0x0002, 0x08, 0x01, pay, 1420);
+        f2[0] = 0x01; f2[1] = 7;
+        lw_put_be16(f2 + 2, 40);
+        lw_put_be16(f2 + 4, 0x0002);
+        memcpy(f2 + 6, pay + 1420, 40);
+        lwac_nb_relay_data_up(&app, f1, 30 + 1420);
+        assert(sim.nb_cnt == 0 && app.nb.up_f1_fid == 7);
+        lwac_nb_relay_data_up(&app, f2, 6 + 40);
+        assert(sim.nb_cnt == 2 && app.nb.up_f1_fid == 0);
+        assert((sim.nb_buf[0][0] & 0x03) == 0x02 && (sim.nb_buf[1][0] & 0x03) == 0x01);
+        assert(sim.nb_len[0] <= 1252 && sim.nb_len[1] <= 1252);
+    }
+
+    /* 5. Mid-session shrink: 1500 -> 1300 on verify failure */
+    {
+        struct lwac_app app;
+        struct pmtu_sim sim;
+        int step;
+        pmtu_init_app(&app, &sim);
+        lwac_nb_pmtu_start(&app, 1000);
+        pmtu_echo_last(&app, &sim);
+        assert(app.nb.path_mtu == 1500 && app.nb.pmtu_state == 0);
+
+        lwac_nb_tick(&app, app.nb.pmtu_next_ms);
+        assert(app.nb.pmtu_state == 2);
+        for (step = 0; step < 32 && app.nb.pmtu_state != 0; step++) {
+            size_t len = sim.nb_len[sim.nb_cnt - 1];
+            if (len <= 1272)
+                pmtu_echo_last(&app, &sim);
+            else
+                lwac_nb_tick(&app, app.nb.pmtu_sent_ms + 250);
+        }
+        assert(app.nb.pmtu_state == 0 && app.nb.path_mtu == 1296);
+    }
+
+    /* 6. Older controller (never echoes): stops probing and keeps 1500 */
+    {
+        struct lwac_app app;
+        struct pmtu_sim sim;
+        int step;
+        pmtu_init_app(&app, &sim);
+        lwac_nb_pmtu_start(&app, 1000);
+        for (step = 0; step < 12 && app.nb.pmtu_state != 0; step++)
+            lwac_nb_tick(&app, app.nb.pmtu_sent_ms + 250);
+        assert(app.nb.pmtu_state == 0 && app.nb.path_mtu == 1500 && app.nb.pmtu_next_ms == 0);
+    }
+
+    printf("PASS test_pmtu_discovery\n");
+}
+
 int main(void)
 {
     test_lwapp_join();
@@ -4359,6 +4543,7 @@ int main(void)
     test_times();
     test_many_passwords();
     test_data_tunnel();
+    test_pmtu_discovery();
     test_refusals(); /* last: the log goes to a file */
     printf("ALL LWAC UNIT TESTS PASSED\n");
     return 0;

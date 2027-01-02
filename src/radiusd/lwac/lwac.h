@@ -929,6 +929,13 @@ int lwac_build_disc_resp(const struct lwac_sb *sb, uint8_t seq, const uint8_t si
                          uint32_t peer_ip_n, uint8_t *out, size_t cap, size_t *out_len);
 
 /* Northbound proxy state (lwac_proxy.c) */
+#define LWAC_PMTU_MIN        1100
+#define LWAC_PMTU_BASE       1280
+#define LWAC_PMTU_MAX        1500
+#define LWAC_PMTU_STEP       16
+#define LWAC_DATA_PMTU_PROBE 0x0001
+#define LWAC_DATA_PMTU_ECHO  0x0002
+
 struct lwac_nb {
     int fd_ctrl;
     int fd_data;
@@ -950,6 +957,19 @@ struct lwac_nb {
     uint8_t seq;
     uint8_t tun_enc;
     uint8_t data_frag_id;
+    uint16_t path_mtu;
+    uint16_t pmtu_lo;
+    uint16_t pmtu_hi;
+    uint16_t pmtu_cur;
+    uint16_t pmtu_seq;
+    uint8_t pmtu_state;             /* 0=idle, 1=probing, 2=verifying */
+    uint8_t pmtu_tries;
+    int64_t pmtu_sent_ms;
+    int64_t pmtu_next_ms;
+    int64_t pmtu_raise_ms;
+    uint8_t up_f1[1600];            /* buffered oversized afmod.ko Frag 1 awaiting Frag 2 */
+    uint16_t up_f1_len;
+    uint8_t up_f1_fid;
     int online;                     /* 1 when upstream is in RUN and answering Echo */
     int missed_echo;
     int probing;
@@ -970,6 +990,7 @@ int lwac_nb_is_from(struct lwac_nb *nb, const struct sockaddr_in *want, const st
 void lwac_nb_kick(struct lwac_nb *nb);
 void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dgram, size_t len);
 void lwac_nb_send_data_keepalive(struct lwac_app *app, int64_t now_ms);
+void lwac_nb_pmtu_start(struct lwac_app *app, int64_t now_ms);
 void lwac_nb_relay_data_up(struct lwac_app *app, const uint8_t *dgram, size_t len);
 void lwac_nb_handle_data(struct lwac_app *app, const uint8_t *dgram, size_t len);
 void lwac_nb_tick(struct lwac_app *app, int64_t now_ms);
