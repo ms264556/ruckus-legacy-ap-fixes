@@ -468,6 +468,18 @@ static void ft_kdf(const uint8_t key[32], const char *label, const uint8_t *ctx,
     }
 }
 
+/* PMKR1Name = Truncate-128(SHA-256("FT-R1N" || PMKR0Name || R1KH-ID || S1KH-ID)) */
+void lwac_ft_r1_name(const uint8_t r0_name[16], const uint8_t r1kh[6], const uint8_t sta[6], uint8_t out[16])
+{
+    uint8_t ctx[34], h[32];
+    memcpy(ctx, "FT-R1N", 6);
+    memcpy(ctx + 6, r0_name, 16);
+    memcpy(ctx + 22, r1kh, 6);
+    memcpy(ctx + 28, sta, 6);
+    lwac_sha256(ctx, sizeof(ctx), h);
+    memcpy(out, h, 16);
+}
+
 /* 802.11r (ZdFtKeys.cs): PMKR0Name, PMK-R1 and PMKR1Name from the key the hierarchy starts from */
 int lwac_ft_r1(const uint8_t xxkey[32], const uint8_t *ssid, size_t ssid_len, const uint8_t mdid[2],
                const uint8_t *r0kh, size_t r0kh_len, const uint8_t r1kh[6], const uint8_t sta[6],

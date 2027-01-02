@@ -58,6 +58,7 @@
 #define LWAC_REFUSED          32
 #define LWAC_DEF_LOG_PATH     "/tmp/rmc-lwac.log"
 #define LWAC_FTE_LEN          100
+#define LWAC_MAX_FTE_LEN      142     /* 84 + R1KH(8) + R0KH(2+48) */
 #define LWAC_MAX_FRAGS        64
 #define LWAC_FRAG_CHUNK       985
 #define LWAC_FRAG_HDR_LEN     11
@@ -71,7 +72,7 @@
 #define LWAC_MAX_PASS         64
 #define LWAC_MAX_RSN          64
 #define LWAC_MAX_HT_CAP       32
-#define LWAC_MAX_FT           176
+#define LWAC_MAX_FT           224     /* LWAC_MAX_FTE_LEN + GTK(37) + IGTK(35) */
 #define LWAC_MAX_RATES        24
 #define LWAC_MAX_ASSOC_ANSWER (6 + LWAC_MAX_RATES + LWAC_MAX_RSN + 18 + 5 + LWAC_MAX_FT + 3)
 
@@ -699,7 +700,7 @@ struct lwac_rekey {
 
 /* An answered 802.11r Authentication: its keys wait for the Reassociation Request on that BSS */
 struct lwac_ft_wait {
-    uint8_t used, mac[6], bssid[6];
+    uint8_t used, is_r1, r0kh_len, mac[6], bssid[6], r0kh_id[48];
     enum lwac_akm akm;
     uint8_t xxkey[32], r1_name[16], anonce[32], snonce[32], kck[16], kek[16], tk[16];
     uint16_t vlan;
@@ -712,10 +713,12 @@ struct lwac_ft_wait {
 /* Cached FT key received from a peer AP (or preserved when a client roams away) */
 struct lwac_ft_cache {
     int used;
-    uint8_t mac[6], mdid[2], ft_akm, ssid_len;
+    uint8_t is_r1, r0kh_len, mac[6], mdid[2], ft_akm, ssid_len;
     uint16_t vlan;
     char ssid[32];
-    uint8_t xxkey[32];
+    uint8_t r0kh_id[48];
+    uint8_t r1_name[16];
+    uint8_t xxkey[32]; /* xxkey when !is_r1; pmk_r1 when is_r1 */
     int64_t until_ms;
 };
 
@@ -768,8 +771,17 @@ void lwac_ft_peer_request_sync(struct lwac_app *app);
 void lwac_ft_cache_put(struct lwac_app *app, const uint8_t mac[6], const uint8_t mdid[2],
                        uint8_t ft_akm, uint16_t vlan, const char *ssid, uint8_t ssid_len,
                        const uint8_t xxkey[32], int64_t until_ms);
+void lwac_ft_cache_put_r1(struct lwac_app *app, const uint8_t mac[6], const uint8_t mdid[2],
+                          uint8_t ft_akm, uint16_t vlan, const char *ssid, uint8_t ssid_len,
+                          const uint8_t pmk_r1[32], const uint8_t r1_name[16],
+                          const uint8_t *r0kh, uint8_t r0kh_len, int64_t until_ms);
 const struct lwac_ft_cache *lwac_ft_cache_find(const struct lwac_app *app, const struct lwac_wlan_auth *w,
                                                const uint8_t mac[6], enum lwac_akm akm, int64_t now_ms);
+const struct lwac_ft_cache *lwac_ft_cache_find_r1(const struct lwac_app *app, const struct lwac_wlan_auth *w,
+                                                  const uint8_t mac[6], enum lwac_akm akm,
+                                                  const uint8_t *r0kh, uint8_t r0kh_len,
+                                                  const uint8_t r1_name[16], int64_t now_ms);
+void lwac_ft_r1_name(const uint8_t r0_name[16], const uint8_t r1kh[6], const uint8_t sta[6], uint8_t out[16]);
 void lwac_ft_cache_drop_mac(struct lwac_app *app, const uint8_t mac[6]);
 void lwac_ft_cache_prune(struct lwac_app *app);
 int lwac_send_eapol(struct lwac_app *app, uint8_t radio, uint16_t wlan_id, const uint8_t dst[6], const uint8_t bssid[6],

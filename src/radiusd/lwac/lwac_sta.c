@@ -536,13 +536,17 @@ static uint16_t eapol_ver(enum lwac_akm akm)
 
 static int is_ft(enum lwac_akm akm) { return akm == LWAC_AKM_FT_PSK || akm == LWAC_AKM_FT_SAE || akm == LWAC_AKM_FT_DOT1X; }
 
-/* The FT element of the Association Response and of message 3: both key holder ids, no nonces, no MIC */
-static void build_fte(const uint8_t kh[6], uint8_t out[LWAC_FTE_LEN])
+/* The FT element: R1KH-ID (6 bytes) and variable-length R0KH-ID (1..48 bytes). Returns written length. */
+static size_t build_fte(const uint8_t *r0kh, size_t r0kh_len, const uint8_t r1kh[6], uint8_t *out)
 {
-    memset(out, 0, LWAC_FTE_LEN);
-    out[0] = 55; out[1] = LWAC_FTE_LEN - 2;
-    out[84] = 1; out[85] = 6; memcpy(out + 86, kh, 6);
-    out[92] = 3; out[93] = 6; memcpy(out + 94, kh, 6);
+    size_t n = 84;
+    if (r0kh_len > 48) r0kh_len = 48;
+    memset(out, 0, n);
+    out[0] = 55;
+    out[n++] = 1; out[n++] = 6; memcpy(out + n, r1kh, 6); n += 6;
+    out[n++] = 3; out[n++] = (uint8_t)r0kh_len; memcpy(out + n, r0kh, r0kh_len); n += r0kh_len;
+    out[1] = (uint8_t)(n - 2);
+    return n;
 }
 
 /* An RSN element with one PMKID, which comes after the capabilities. 0 when the element is not one. */
@@ -669,8 +673,7 @@ static size_t build_m3(const struct lwac_app *app, struct lwac_sta_entry *s, con
     if (is_ft(s->akm)) {
         /* The reassociation deadline (1000 time units) and the key lifetime (12 h) follow the FT element */
         static const uint8_t tie[14] = { 56, 5, 1, 0xe8, 0x03, 0, 0, 56, 5, 2, 0xc0, 0xa8, 0, 0 };
-        build_fte(kh, kd + kd_len);
-        kd_len += LWAC_FTE_LEN;
+        kd_len += build_fte(kh, 6, kh, kd + kd_len);
         memcpy(kd + kd_len, tie, sizeof(tie));
         kd_len += sizeof(tie);
     }
@@ -1027,7 +1030,7 @@ static uint16_t ft_authenticate(struct lwac_app *app, const struct lwac_wlan_aut
     struct lwac_ft_wait k, *at;
     uint8_t r0_name[16], r1[32], pmf, *fte;
     uint16_t status;
-    size_t n;
+    size_t n, fte_len;
     if (!w->has_mdid || memcmp(kh, none, 6) == 0)
         return 1;
     memset(&k, 0, sizeof(k));
@@ -1037,17 +1040,45 @@ static uint16_t ft_authenticate(struct lwac_app *app, const struct lwac_wlan_aut
         return status;
     if (!ft_domain(w, e.mde))
         return 54;
-    if (fte_parse(e.fte, &f) != 0 || !f.r0kh)
+    if (fte_parse(e.fte, &f) != 0 || !f.r0kh || !name)
         return 55;
-    if (!name || f.r0kh_len != 6 || memcmp(f.r0kh, kh, 6) != 0 || ft_key(app, w, sta, &k) != 0 ||
-        lwac_ft_r1(k.xxkey, (const uint8_t *)w->ssid, w->ssid_len, w->mdid, kh, 6, kh, sta, r0_name, r1, k.r1_name) != 0 ||
-        differs(name, r0_name, 16))
-        return 53;
-    n = rsn_with_pmkid(w->rsn, w->rsn_len, r0_name, reply, cap - 5 - LWAC_FTE_LEN);
-    if (!n)
+    if (f.r0kh_len == 6 && memcmp(f.r0kh, kh, 6) == 0) {
+        if (ft_key(app, w, sta, &k) != 0 ||
+            lwac_ft_r1(k.xxkey, (const uint8_t *)w->ssid, w->ssid_len, w->mdid, kh, 6, kh, sta, r0_name, r1, k.r1_name) != 0 ||
+            differs(name, r0_name, 16))
+            return 53;
+        k.is_r1 = 0;
+        k.r0kh_len = 6;
+        memcpy(k.r0kh_id, kh, 6);
+    } else {
+        const struct lwac_ft_cache *c;
+        lwac_ft_r1_name(name, kh, sta, k.r1_name);
+        c = lwac_ft_cache_find_r1(app, w, sta, k.akm, f.r0kh, f.r0kh_len, k.r1_name, lwac_mono_ms());
+        if (!c)
+            return 53;
+        k.is_r1 = 1;
+        k.r0kh_len = f.r0kh_len;
+        memcpy(k.r0kh_id, f.r0kh, f.r0kh_len);
+        memcpy(k.xxkey, c->xxkey, 32);
+        k.vlan = c->vlan;
+        k.ft_until_ms = c->until_ms;
+        memcpy(r1, c->xxkey, 32);
+        memcpy(r0_name, name, 16);
+    }
+    fte_len = 84 + 8 + 2 + (size_t)k.r0kh_len;
+    if (cap < 5 + fte_len) {
+        memset(r1, 0, sizeof(r1));
         return 1;
+    }
+    n = rsn_with_pmkid(w->rsn, w->rsn_len, r0_name, reply, cap - 5 - fte_len);
+    if (!n) {
+        memset(r1, 0, sizeof(r1));
+        return 1;
+    }
     at = ft_wait_find(app, sta, 0);
     if (at && memcmp(at->bssid, w->bssid, 6) == 0 && at->akm == k.akm &&
+        at->is_r1 == k.is_r1 && at->r0kh_len == k.r0kh_len &&
+        memcmp(at->r0kh_id, k.r0kh_id, k.r0kh_len) == 0 &&
         memcmp(at->snonce, f.snonce, 32) == 0 && !differs(at->xxkey, k.xxkey, 32) &&
         lwac_mono_ms() < at->until_ms) {
         k = *at;
@@ -1065,16 +1096,16 @@ static uint16_t ft_authenticate(struct lwac_app *app, const struct lwac_wlan_aut
     memset(r1, 0, sizeof(r1));
     reply[n++] = 54; reply[n++] = 3; reply[n++] = w->mdid[0]; reply[n++] = w->mdid[1]; reply[n++] = 0;
     fte = reply + n;
-    build_fte(kh, fte);
+    fte_len = build_fte(k.r0kh_id, k.r0kh_len, kh, fte);
     memcpy(fte + 20, k.anonce, 32);
     memcpy(fte + 52, k.snonce, 32);
-    *reply_len = n + LWAC_FTE_LEN;
+    *reply_len = n + fte_len;
     return 0;
 }
 
 static void handle_ft_auth(struct lwac_app *app, const struct lwac_wlan_auth *w, const uint8_t sta[6], const uint8_t *b, size_t len)
 {
-    uint8_t reply[6 + LWAC_MAX_RSN + 18 + 5 + LWAC_FTE_LEN];
+    uint8_t reply[6 + LWAC_MAX_RSN + 18 + 5 + LWAC_MAX_FTE_LEN];
     size_t n = 0;
     uint16_t status = ft_authenticate(app, w, sta, b, len, reply + 6, sizeof(reply) - 6, &n);
     lw_put_le16(reply, 2);
@@ -1101,7 +1132,17 @@ static uint16_t ft_check(struct lwac_app *app, const struct lwac_wlan_auth *w, c
     /* The key may have ended since, by its age or by a change of the password */
     memset(&now, 0, sizeof(now));
     now.akm = at->akm;
-    if (lwac_mono_ms() >= at->until_ms || ft_key(app, w, sta, &now) != 0 || differs(now.xxkey, at->xxkey, 32)) {
+    if (lwac_mono_ms() >= at->until_ms) {
+        memset(at, 0, sizeof(*at));
+        return 53;
+    }
+    if (at->is_r1) {
+        const struct lwac_ft_cache *c = lwac_ft_cache_find_r1(app, w, sta, at->akm, at->r0kh_id, at->r0kh_len, at->r1_name, lwac_mono_ms());
+        if (!c || differs(c->xxkey, at->xxkey, 32)) {
+            memset(at, 0, sizeof(*at));
+            return 53;
+        }
+    } else if (ft_key(app, w, sta, &now) != 0 || differs(now.xxkey, at->xxkey, 32)) {
         memset(at, 0, sizeof(*at));
         return 53;
     }
@@ -1119,7 +1160,7 @@ static uint16_t ft_check(struct lwac_app *app, const struct lwac_wlan_auth *w, c
     if (!ft_domain(w, e.mde))
         return 54;
     if (fte_parse(e.fte, &f) != 0 || e.ric || f.count != (e.rsnxe ? 4 : 3) || differs(f.anonce, at->anonce, 32) || differs(f.snonce, at->snonce, 32) ||
-        !f.r0kh || f.r0kh_len != 6 || memcmp(f.r0kh, kh, 6) != 0 || !f.r1kh || memcmp(f.r1kh, kh, 6) != 0 ||
+        !f.r0kh || f.r0kh_len != at->r0kh_len || memcmp(f.r0kh, at->r0kh_id, at->r0kh_len) != 0 || !f.r1kh || memcmp(f.r1kh, kh, 6) != 0 ||
         lwac_ft_mic(at->kck, sta, w->bssid, 5, e.rsn, ie_len(e.rsn), e.mde, ie_len(e.mde), e.fte, ie_len(e.fte), e.rsnxe, ie_len(e.rsnxe), mic) != 0 ||
         differs(mic, f.mic, 16))
         return 55;
@@ -1149,8 +1190,8 @@ static void ft_move(struct lwac_app *app, const struct lwac_wlan_auth *w, struct
     s->vlan = k->vlan;
     s->up_kbps = s->down_kbps = 0;
     s->akm = handshake_akm(k->akm);
-    s->ft_akm = k->akm;
-    s->ft_until_ms = k->ft_until_ms;
+    s->ft_akm = k->is_r1 ? LWAC_AKM_OPEN : k->akm;
+    s->ft_until_ms = k->is_r1 ? 0 : k->ft_until_ms;
     s->pmf = pmf;
     s->have_sae_pmk = s->sae_fresh = 0;   /* a WPA3 key is one BSS's */
     memcpy(s->pmk, k->xxkey, 32);
@@ -1170,8 +1211,9 @@ static size_t ft_response(struct lwac_app *app, const struct lwac_wlan_auth *w, 
 {
     uint8_t mde[5] = { 54, 3, w->mdid[0], w->mdid[1], 0 }, mic[16], id;
     const uint8_t *gtk = gtk_of(w, s->vlan, &id);
-    size_t n = LWAC_FTE_LEN;
-    build_fte(app->sb.ac_mac, out);
+    size_t n = build_fte(k->r0kh_id, k->r0kh_len, app->sb.ac_mac, out);
+    if (n + 37 + (s->pmf && w->has_igtk ? 35 : 0) > LWAC_MAX_FT)
+        return 0;
     memset(out + n, 0, LWAC_MAX_FT - n);
     out[3] = rsnx_len ? 4 : 3;
     memcpy(out + 20, k->anonce, 32);
@@ -1328,7 +1370,7 @@ void lwac_sta_peer_left(struct lwac_app *app, const uint8_t mac[6], int64_t now_
         return;
     if (p && now_ms < p->since_ms + 250)
         return;
-    if (s && (s->ft_akm == LWAC_AKM_FT_SAE || s->ft_akm == LWAC_AKM_FT_DOT1X) && s->ft_until_ms > now_ms) {
+    if (s && is_ft(s->ft_akm) && s->ft_until_ms > now_ms) {
         w = lwac_auth_find_id(&app->auth, s->radio, s->wlan_id);
         if (w && w->has_mdid)
             lwac_ft_cache_put(app, mac, w->mdid, (uint8_t)s->ft_akm, s->vlan, w->ssid, w->ssid_len, s->pmk, s->ft_until_ms);
@@ -1544,8 +1586,7 @@ static void handle_assoc(struct lwac_app *app, struct lwac_wlan_auth *w,
         s->ft_akm = is_ft(akm) ? akm : LWAC_AKM_OPEN;
         s->pmf = pmf;
         if (is_ft(akm)) {
-            build_fte(app->sb.ac_mac, ft); /* the AP puts it into its Association Response */
-            ft_len = LWAC_FTE_LEN;
+            ft_len = build_fte(app->sb.ac_mac, 6, app->sb.ac_mac, ft); /* the AP puts it into its Association Response */
         }
         if (akm == LWAC_AKM_SAE || akm == LWAC_AKM_FT_SAE) {
             s->sae_fresh = 0;
@@ -1697,7 +1738,7 @@ void lwac_sta_mob_answer(struct lwac_app *app, uint8_t seq, const uint8_t *paylo
     {
         int64_t now = lwac_mono_ms();
         lwac_ft_peer_push_left(app, s->mac);
-        if (s->ft_akm == LWAC_AKM_FT_SAE || s->ft_akm == LWAC_AKM_FT_DOT1X) {
+        if (is_ft(s->ft_akm)) {
             lwac_ft_peer_push_key(app, w, s, now);
             s->ft_push_ms = now + 150;
         }
@@ -1786,7 +1827,7 @@ static void handle_eapol(struct lwac_app *app, struct lwac_wlan_auth *w,
             int64_t now = lwac_mono_ms();
             s->ft_until_ms = now + FT_LIFETIME_MS;
             lwac_ft_peer_push_left(app, s->mac);
-            if (s->ft_akm == LWAC_AKM_FT_SAE || s->ft_akm == LWAC_AKM_FT_DOT1X) {
+            if (is_ft(s->ft_akm)) {
                 lwac_ft_peer_push_key(app, w, s, now);
                 s->ft_push_ms = now + 150;
             }

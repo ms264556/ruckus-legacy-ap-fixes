@@ -3420,7 +3420,7 @@ static void test_offline_first_online(void)
     struct lwac_app app;
     struct sim_ctx sc;
     struct lwac_wlan_auth *w;
-    uint8_t assoc[64], dg[128], pkt[256], m[256], sn[32], kck[16], kek[16], tk[16];
+    uint8_t assoc[64], dg[512], pkt[256], m[256], sn[32], kck[16], kek[16], tk[16];
     uint8_t mtype, dec[256];
     size_t dlen, n;
     int plen;
@@ -3700,6 +3700,234 @@ static void test_ft_peer_sync(void)
     printf("PASS test_ft_peer_sync\n");
 }
 
+static void test_ft_pmkr1_sz_interop(void)
+{
+    static const uint8_t sz_r0kh[17] = {
+        'C','8','-','A','6','-','0','8','-','5','1','-','C','8','-','B','0'
+    };
+    uint8_t sec[16];
+    uint8_t cl[6] = { 0xa0, 0x47, 0xd7, 0x5f, 0x33, 0x54 };
+    uint8_t sz_mac[6] = { 0xc8, 0xa6, 0x08, 0x11, 0xc8, 0xb0 };
+    uint32_t ip_sz = htonl(0x0a600015u), ip_bad = htonl(0x0a000099u);
+    int64_t now = lwac_mono_ms();
+    int a;
+
+    for (a = 0; a < 16; a++) sec[a] = (uint8_t)(0x42 + a);
+
+    for (a = 0; a < 3; a++) {
+        /* 0: FT-PSK, 1: FT-SAE, 2: FT-DOT1X */
+        enum lwac_akm akm = a == 0 ? LWAC_AKM_FT_PSK : a == 1 ? LWAC_AKM_FT_SAE : LWAC_AKM_FT_DOT1X;
+        struct lwac_app ap;
+        struct sim_ctx sc;
+        struct lwac_wlan_auth *w;
+        uint8_t xxkey[32], r0_name[16], r1[32], r1_name[16];
+        uint8_t pt[150], pkt[18 + 150 + 16];
+        uint8_t sn[32], an[32], kck[16], kek[16], tk[16], mic[16];
+        uint8_t b[256], dg[320], rsn[48], mde[5], fte[128];
+        struct ft_cap cap;
+        size_t n, flen, rlen;
+        uint32_t wall = (uint32_t)time(NULL);
+        int i;
+
+        memset(&ap, 0, sizeof(ap));
+        memset(&sc, 0, sizeof(sc));
+        memset(&cap, 0, sizeof(cap));
+        ap.ft_fd = -1;
+        ap.test_sb_send = sim_sb_send;
+        ap.test_ctx = &sc;
+        ap.sb.state = LWAC_ST_RUN; ap.sb.keyed = 1;
+        memset(ap.sb.keys.mic_key, 0x33, 16);
+        ap.sb.ac_mac[0] = 0x02; ap.sb.ac_mac[1] = 0x52; ap.sb.ac_mac[2] = 0x4d;
+        ap.sb.ac_mac[3] = 0x43; ap.sb.ac_mac[4] = 0x00; ap.sb.ac_mac[5] = 0x18;
+        ap.auth.has_ft_secret = 1; memcpy(ap.auth.ft_secret, sec, 16);
+        ap.auth.ft_peer_count = 1; ap.auth.ft_peers[0] = ip_sz;
+
+        w = &ap.auth.wlans[0];
+        w->used = 1; w->radio = 0; w->wlan_id = 3; w->vlan = a == 2 ? 30 : 1;
+        w->sec = a == 0 ? LWAC_SEC_PSK : a == 1 ? LWAC_SEC_SAE : LWAC_SEC_DOT1X;
+        w->bssid[0] = 0x24; w->bssid[1] = 0x79; w->bssid[2] = 0x2a;
+        w->bssid[3] = 0x3d; w->bssid[4] = 0x0d; w->bssid[5] = 0x78;
+        w->ssid_len = 11; memcpy(w->ssid, "sz-zd-mixed", 11);
+        w->has_mdid = 1; w->mdid[0] = 0x77; w->mdid[1] = 0x77;
+        w->has_gtk = 1; w->gtk_id = 1; memset(w->gtk, 0x80, 16);
+        w->pmf = a == 1 ? 2 : 0;
+        w->has_igtk = 1; w->igtk_id = 4; memset(w->igtk, 0xb0, 16);
+        w->has_pmk = (a == 0);
+        memset(w->pmk, 0x55, 32);
+        w->rsn_len = (uint8_t)hex_to_bin("30180100000fac040100000fac040200000fac00000fac000000", w->rsn, sizeof(w->rsn));
+        w->rsn[19] = a == 0 ? 2 : a == 1 ? 8 : 1;
+        w->rsn[23] = (uint8_t)akm;
+        if (a == 1) w->rsn[24] = 0xc0;
+
+        /* Derive PMK-R1 as SZ ftbridge would: r0kh = 17-byte ASCII BSSID, r1kh = shared ZD/UL ac_mac */
+        for (i = 0; i < 32; i++) xxkey[i] = (uint8_t)(0xc0 + i);
+        assert(lwac_ft_r1(xxkey, (const uint8_t *)"sz-zd-mixed", 11, w->mdid,
+                          sz_r0kh, 17, ap.sb.ac_mac, cl, r0_name, r1, r1_name) == 0);
+
+        /* Build encrypted RFT1 FT_MSG_PMKR1 (type=4, akm=0 meaning any matching FT AKM) */
+        memset(pt, 0, sizeof(pt));
+        pt[0] = 4;
+        lw_put_be32(pt + 1, wall);
+        memcpy(pt + 5, cl, 6);
+        memcpy(pt + 11, w->mdid, 2);
+        pt[13] = 0; /* any FT AKM */
+        pt[14] = 11;
+        lw_put_be16(pt + 15, w->vlan);
+        lw_put_be32(pt + 17, 3600);
+        memcpy(pt + 21, "sz-zd-mixed", 11);
+        memcpy(pt + 53, r1, 32);
+        memcpy(pt + 85, r1_name, 16);
+        pt[101] = 17;
+        memcpy(pt + 102, sz_r0kh, 17);
+
+        memcpy(pkt, "RFT1", 4);
+        pkt[4] = 1;
+        memcpy(pkt + 5, sz_mac, 6);
+        pkt[11] = 1; pkt[12] = 2; pkt[13] = 3;
+        lw_put_be32(pkt + 14, 1);
+        assert(lwac_aes_ccm_encrypt(sec, pkt + 5, pkt, 18, pt, sizeof(pt), pkt + 18, 16) == 0);
+
+        /* Unauthorized IP rejected */
+        lwac_ft_peer_ingest(&ap, ip_bad, pkt, sizeof(pkt), now);
+        assert(lwac_ft_cache_find_r1(&ap, w, cl, akm, sz_r0kh, 17, r1_name, now) == NULL);
+
+        /* Bad tag rejected */
+        pkt[sizeof(pkt) - 1] ^= 0x80;
+        lwac_ft_peer_ingest(&ap, ip_sz, pkt, sizeof(pkt), now);
+        assert(lwac_ft_cache_find_r1(&ap, w, cl, akm, sz_r0kh, 17, r1_name, now) == NULL);
+        pkt[sizeof(pkt) - 1] ^= 0x80;
+
+        /* Valid FT_MSG_PMKR1 accepted */
+        lwac_ft_peer_ingest(&ap, ip_sz, pkt, sizeof(pkt), now);
+        assert(lwac_ft_cache_find_r1(&ap, w, cl, akm, sz_r0kh, 17, r1_name, now) != NULL);
+
+        /* Replay rejected */
+        lwac_ft_cache_drop_mac(&ap, cl);
+        lwac_ft_peer_ingest(&ap, ip_sz, pkt, sizeof(pkt), now);
+        assert(lwac_ft_cache_find_r1(&ap, w, cl, akm, sz_r0kh, 17, r1_name, now) == NULL);
+
+        /* Expired TTL rejected */
+        lw_put_be32(pkt + 14, 2);
+        lw_put_be32(pt + 1, wall - 4000);
+        assert(lwac_aes_ccm_encrypt(sec, pkt + 5, pkt, 18, pt, sizeof(pt), pkt + 18, 16) == 0);
+        lwac_ft_peer_ingest(&ap, ip_sz, pkt, sizeof(pkt), now);
+        assert(lwac_ft_cache_find_r1(&ap, w, cl, akm, sz_r0kh, 17, r1_name, now) == NULL);
+
+        /* Fresh valid FT_MSG_PMKR1 for full FT Auth + Reassoc */
+        lw_put_be32(pkt + 14, 3);
+        lw_put_be32(pt + 1, wall);
+        assert(lwac_aes_ccm_encrypt(sec, pkt + 5, pkt, 18, pt, sizeof(pt), pkt + 18, 16) == 0);
+        lwac_ft_peer_ingest(&ap, ip_sz, pkt, sizeof(pkt), now);
+
+        /* Frame 1: FT Auth Request from STA carrying 1-AKM RSN IE, PMKR0Name, and 17-byte ASCII R0KH-ID */
+        {
+            uint8_t sta_rsn[22] = {
+                0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+                0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00,
+                0x00, 0x0f, 0xac, (uint8_t)akm, (uint8_t)(a == 1 ? 0xc0 : 0x00), 0x00
+            };
+            memset(sn, 0x61, 32);
+            memset(b, 0, sizeof(b));
+            n = 0;
+            lw_put_le16(b + n, 2); n += 2; /* FT */
+            lw_put_le16(b + n, 1); n += 2; /* seq 1 */
+            lw_put_le16(b + n, 0); n += 2;
+            memcpy(b + n, sta_rsn, 22); n += 22;
+            b[7] = 38; /* RSN len = 20 + 18 (PMKID) */
+            lw_put_le16(b + n, 1); n += 2;
+            memcpy(b + n, r0_name, 16); n += 16;
+            b[n++] = 54; b[n++] = 3; b[n++] = 0x77; b[n++] = 0x77; b[n++] = 0;
+            b[n++] = 55; b[n++] = (uint8_t)(82 + 2 + 17);
+            n += 2 + 16 + 32; /* mic_ctrl + mic + anonce */
+            memcpy(b + n, sn, 32); n += 32;
+            b[n++] = 3; b[n++] = 17; memcpy(b + n, sz_r0kh, 17); n += 17;
+
+            memset(dg, 0, 30);
+            lw_put_be16(dg + 2, (uint16_t)(24 + n)); lw_put_be16(dg + 4, 0x2000 | 3);
+            dg[6] = 0xb0;
+            memcpy(dg + 10, w->bssid, 6); memcpy(dg + 16, cl, 6); memcpy(dg + 22, w->bssid, 6);
+            memcpy(dg + 30, b, n);
+            sc.sb_data_cnt = 0;
+            lwac_sta_handle_data(&ap, dg, 30 + n);
+            assert(sc.sb_data_cnt == 1 && lw_le16(sc.last_sb_data + 34) == 0);
+            /* Extract ANonce from FT Auth Response (6 + 44(RSN) + 5(MDE) + 20(FTE hdr) = 75) */
+            memcpy(an, sc.last_sb_data + 30 + 6 + 44 + 5 + 20, 32);
+            /* Verify 17-byte ASCII R0KH-ID echoed in Auth Response FTE */
+            assert(sc.last_sb_data[30 + 6 + 44 + 5 + 1] == 82 + 8 + 19);
+            assert(memcmp(sc.last_sb_data + 30 + 6 + 44 + 5 + 94, sz_r0kh, 17) == 0);
+
+            /* Frame 3: Reassociation Request with MIC computed from SZ-derived PMK-R1 */
+            lwac_ft_ptk_of_r1(r1, w->bssid, cl, an, sn, kck, kek, tk);
+            memcpy(rsn, sta_rsn, 22);
+            rsn[1] = 38;
+            rsn[22] = 1; rsn[23] = 0;
+            memcpy(rsn + 24, r1_name, 16);
+            rlen = 40;
+        }
+        mde[0] = 54; mde[1] = 3; mde[2] = 0x77; mde[3] = 0x77; mde[4] = 0;
+        flen = 84;
+        memset(fte, 0, sizeof(fte));
+        fte[0] = 55; fte[3] = 3;
+        memcpy(fte + 20, an, 32);
+        memcpy(fte + 52, sn, 32);
+        fte[flen++] = 1; fte[flen++] = 6; memcpy(fte + flen, ap.sb.ac_mac, 6); flen += 6;
+        fte[flen++] = 3; fte[flen++] = 17; memcpy(fte + flen, sz_r0kh, 17); flen += 17;
+        fte[1] = (uint8_t)(flen - 2);
+        assert(lwac_ft_mic(kck, cl, w->bssid, 5, rsn, rlen, mde, 5, fte, flen, NULL, 0, mic) == 0);
+        memcpy(fte + 4, mic, 16);
+
+        memset(b, 0, sizeof(b));
+        n = 0;
+        lw_put_le16(b + n, 0x0431); n += 2;
+        lw_put_le16(b + n, 10); n += 2;
+        memcpy(b + n, w->bssid, 6); n += 6;
+        memcpy(b + n, rsn, rlen); n += rlen;
+        memcpy(b + n, mde, 5); n += 5;
+        memcpy(b + n, fte, flen); n += flen;
+
+        memset(dg, 0, 30);
+        lw_put_be16(dg + 2, (uint16_t)(24 + n)); lw_put_be16(dg + 4, 0x2000 | 3);
+        dg[6] = 0x20; /* Reassoc Req */
+        memcpy(dg + 10, w->bssid, 6); memcpy(dg + 16, cl, 6); memcpy(dg + 22, w->bssid, 6);
+        memcpy(dg + 30, b, n);
+        sc.sb_ctrl_cnt = 0;
+        lwac_sta_handle_data(&ap, dg, 30 + n);
+        assert(sc.sb_ctrl_cnt == 1 && ap.stas[0].state == LWAC_STA_FT_ADD);
+        assert(ap.stas[0].ft_akm == LWAC_AKM_OPEN); /* must NOT re-push pmk_r1 as xxkey */
+        {
+            uint8_t ok_pl[2] = { 0, 0 };
+            ap.test_ft_send = NULL;
+            ap.test_ctx = &sc;
+            lwac_sta_mob_answer(&ap, ap.stas[0].mob_seq, ok_pl, 2);
+            assert(ap.stas[0].state == LWAC_STA_FT_KEY);
+            lwac_sta_mob_answer(&ap, ap.stas[0].mob_seq, ok_pl, 2);
+            assert(ap.stas[0].state == LWAC_STA_JOINED);
+            assert(ap.stas[0].ft_akm == LWAC_AKM_OPEN);
+            {
+                struct lwac_app tmp = ap;
+                cap.count = 0;
+                tmp.test_ft_send = ft_cap_send;
+                tmp.test_ctx = &cap;
+                lwac_ft_peer_push_key(&tmp, w, &ap.stas[0], now);
+                assert(cap.count == 0); /* SZ-sourced PMK-R1 client must never be re-pushed as xxkey */
+            }
+        }
+
+        /* Verify FT-PSK pushes FT_MSG_KEY so SZ hostapd can receive PMK-R1 */
+        if (a == 0) {
+            struct lwac_app tmp = ap;
+            cap.count = 0;
+            tmp.test_ft_send = ft_cap_send; tmp.test_ctx = &cap;
+            ap.stas[0].ft_akm = LWAC_AKM_FT_PSK;
+            ap.stas[0].ft_until_ms = now + 60000;
+            memcpy(ap.stas[0].pmk, w->pmk, 32);
+            lwac_ft_peer_push_key(&tmp, w, &ap.stas[0], now);
+            assert(cap.count == 1 && cap.dst[0] == ip_sz);
+        }
+    }
+    printf("PASS test_ft_pmkr1_sz_interop\n");
+}
+
 static void test_sae_pmksa_cache(void)
 {
     struct lwac_app app;
@@ -3832,6 +4060,7 @@ int main(void)
     test_ft_roam();
     test_ft_own_keys();
     test_ft_peer_sync();
+    test_ft_pmkr1_sz_interop();
     test_sae_pmksa_cache();
     test_group_keys();
     test_e2e_proxy_and_offline();

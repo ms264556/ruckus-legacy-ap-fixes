@@ -34,7 +34,9 @@
 #define FT_MSG_KEY         1
 #define FT_MSG_LEFT        2
 #define FT_MSG_SYNC_REQ    3
+#define FT_MSG_PMKR1       4
 #define FT_KEY_PT_LEN     85  /* type(1)+wall(4)+mac(6)+mdid(2)+akm(1)+ssid_len(1)+vlan(2)+ttl(4)+ssid(32)+xxkey(32) */
+#define FT_PMKR1_PT_LEN  150  /* type(1)+wall(4)+mac(6)+mdid(2)+akm(1)+ssid_len(1)+vlan(2)+ttl(4)+ssid(32)+pmk_r1(32)+r1_name(16)+r0kh_len(1)+r0kh(48) */
 #define FT_LEFT_PT_LEN    11  /* type(1)+wall(4)+mac(6) */
 #define FT_SYNC_PT_LEN     5  /* type(1)+wall(4) */
 #define FT_MAX_TTL_S   43200u
@@ -51,7 +53,7 @@ static void secure_zero(void *p, size_t n)
 
 static int ft_akm_shared(uint8_t akm)
 {
-    return akm == LWAC_AKM_FT_SAE || akm == LWAC_AKM_FT_DOT1X;
+    return akm == LWAC_AKM_FT_PSK || akm == LWAC_AKM_FT_SAE || akm == LWAC_AKM_FT_DOT1X;
 }
 
 static uint32_t current_wall_s(void)
@@ -137,11 +139,11 @@ static void replay_accept(struct lwac_app *app, const uint8_t mac[6], const uint
 
 static void send_pkt_to(struct lwac_app *app, uint32_t dst_ip_n, const uint8_t *plain, size_t plen)
 {
-    uint8_t pkt[FT_HDR_LEN + FT_KEY_PT_LEN + FT_TAG_LEN];
+    uint8_t pkt[FT_HDR_LEN + FT_PMKR1_PT_LEN + FT_TAG_LEN];
     uint8_t mac[6];
     struct sockaddr_in dst;
     size_t total = FT_HDR_LEN + plen + FT_TAG_LEN;
-    if (!app->auth.has_ft_secret || plen == 0 || plen > FT_KEY_PT_LEN)
+    if (!app->auth.has_ft_secret || plen == 0 || plen > FT_PMKR1_PT_LEN)
         return;
     if (app->ft_tx_seq == 0 && (app->ft_boot_id[0] | app->ft_boot_id[1] | app->ft_boot_id[2]) == 0)
         lwac_rand(app->ft_boot_id, 3);
@@ -213,7 +215,7 @@ void lwac_ft_cache_put(struct lwac_app *app, const uint8_t mac[6], const uint8_t
         return;
     for (i = 0; i < LWAC_MAX_STAS; i++) {
         struct lwac_ft_cache *c = &app->ft_cache[i];
-        if (c->used && memcmp(c->mac, mac, 6) == 0 && c->ssid_len == ssid_len && memcmp(c->ssid, ssid, ssid_len) == 0) {
+        if (c->used && !c->is_r1 && memcmp(c->mac, mac, 6) == 0 && c->ssid_len == ssid_len && memcmp(c->ssid, ssid, ssid_len) == 0) {
             slot = c;
             break;
         }
@@ -234,6 +236,44 @@ void lwac_ft_cache_put(struct lwac_app *app, const uint8_t mac[6], const uint8_t
     slot->until_ms = until_ms;
 }
 
+void lwac_ft_cache_put_r1(struct lwac_app *app, const uint8_t mac[6], const uint8_t mdid[2],
+                          uint8_t ft_akm, uint16_t vlan, const char *ssid, uint8_t ssid_len,
+                          const uint8_t pmk_r1[32], const uint8_t r1_name[16],
+                          const uint8_t *r0kh, uint8_t r0kh_len, int64_t until_ms)
+{
+    struct lwac_ft_cache *slot = NULL;
+    int i;
+    if (!ssid_len || ssid_len > 32 || !r0kh_len || r0kh_len > 48 || (ft_akm != 0 && !ft_akm_shared(ft_akm)))
+        return;
+    for (i = 0; i < LWAC_MAX_STAS; i++) {
+        struct lwac_ft_cache *c = &app->ft_cache[i];
+        if (c->used && c->is_r1 && memcmp(c->mac, mac, 6) == 0 &&
+            c->ssid_len == ssid_len && memcmp(c->ssid, ssid, ssid_len) == 0 &&
+            c->r0kh_len == r0kh_len && memcmp(c->r0kh_id, r0kh, r0kh_len) == 0) {
+            slot = c;
+            break;
+        }
+        if (!slot || (slot->used && (!c->used || c->until_ms < slot->until_ms)))
+            slot = c;
+    }
+    if (!slot)
+        return;
+    secure_zero(slot, sizeof(*slot));
+    slot->used = 1;
+    slot->is_r1 = 1;
+    slot->r0kh_len = r0kh_len;
+    memcpy(slot->mac, mac, 6);
+    memcpy(slot->mdid, mdid, 2);
+    slot->ft_akm = ft_akm;
+    slot->vlan = vlan;
+    slot->ssid_len = ssid_len;
+    memcpy(slot->ssid, ssid, ssid_len);
+    memcpy(slot->r0kh_id, r0kh, r0kh_len);
+    memcpy(slot->r1_name, r1_name, 16);
+    memcpy(slot->xxkey, pmk_r1, 32);
+    slot->until_ms = until_ms;
+}
+
 const struct lwac_ft_cache *lwac_ft_cache_find(const struct lwac_app *app, const struct lwac_wlan_auth *w,
                                                const uint8_t mac[6], enum lwac_akm akm, int64_t now_ms)
 {
@@ -242,9 +282,34 @@ const struct lwac_ft_cache *lwac_ft_cache_find(const struct lwac_app *app, const
         return NULL;
     for (i = 0; i < LWAC_MAX_STAS; i++) {
         const struct lwac_ft_cache *c = &app->ft_cache[i];
-        if (!c->used || now_ms >= c->until_ms)
+        if (!c->used || c->is_r1 || now_ms >= c->until_ms)
             continue;
         if (c->ft_akm == (uint8_t)akm &&
+            memcmp(c->mac, mac, 6) == 0 &&
+            memcmp(c->mdid, w->mdid, 2) == 0 &&
+            c->ssid_len == w->ssid_len &&
+            memcmp(c->ssid, w->ssid, w->ssid_len) == 0)
+            return c;
+    }
+    return NULL;
+}
+
+const struct lwac_ft_cache *lwac_ft_cache_find_r1(const struct lwac_app *app, const struct lwac_wlan_auth *w,
+                                                  const uint8_t mac[6], enum lwac_akm akm,
+                                                  const uint8_t *r0kh, uint8_t r0kh_len,
+                                                  const uint8_t r1_name[16], int64_t now_ms)
+{
+    int i;
+    if (!w || !w->has_mdid || !r0kh || !r0kh_len || r0kh_len > 48 || !ft_akm_shared((uint8_t)akm))
+        return NULL;
+    for (i = 0; i < LWAC_MAX_STAS; i++) {
+        const struct lwac_ft_cache *c = &app->ft_cache[i];
+        if (!c->used || !c->is_r1 || now_ms >= c->until_ms)
+            continue;
+        if ((c->ft_akm == 0 || c->ft_akm == (uint8_t)akm) &&
+            c->r0kh_len == r0kh_len &&
+            memcmp(c->r0kh_id, r0kh, r0kh_len) == 0 &&
+            memcmp(c->r1_name, r1_name, 16) == 0 &&
             memcmp(c->mac, mac, 6) == 0 &&
             memcmp(c->mdid, w->mdid, 2) == 0 &&
             c->ssid_len == w->ssid_len &&
@@ -405,14 +470,14 @@ static int wall_within_skew(uint32_t msg_wall, uint32_t now_wall)
 
 void lwac_ft_peer_ingest(struct lwac_app *app, uint32_t src_ip_n, const uint8_t *pkt, size_t len, int64_t now_ms)
 {
-    uint8_t pt[FT_KEY_PT_LEN], my_mac[6], sender_mac[6], boot_id[3];
+    uint8_t pt[FT_PMKR1_PT_LEN], my_mac[6], sender_mac[6], boot_id[3];
     struct lwac_ft_peer_state *st;
     uint32_t seq, msg_wall, now_wall;
     size_t plen;
 
     if (!app->auth.has_ft_secret || !peer_allowed(app, src_ip_n))
         return;
-    if (len < FT_HDR_LEN + FT_SYNC_PT_LEN + FT_TAG_LEN || len > FT_HDR_LEN + FT_KEY_PT_LEN + FT_TAG_LEN)
+    if (len < FT_HDR_LEN + FT_SYNC_PT_LEN + FT_TAG_LEN || len > FT_HDR_LEN + FT_PMKR1_PT_LEN + FT_TAG_LEN)
         return;
     if (memcmp(pkt, "RFT1", 4) != 0 || pkt[4] != FT_VER)
         return;
@@ -470,6 +535,43 @@ void lwac_ft_peer_ingest(struct lwac_app *app, uint32_t src_ip_n, const uint8_t 
         replay_accept(app, sender_mac, boot_id, seq);
         lwac_ft_cache_put(app, mac, mdid, akm, vlan, ssid, ssid_len, pt + 53, now_ms + (int64_t)ttl_s * 1000LL);
         lwac_log(2, "ft_peer: received FT key akm=%u ttl=%us", (unsigned)akm, (unsigned)ttl_s);
+    } else if (pt[0] == FT_MSG_PMKR1 && plen == FT_PMKR1_PT_LEN) {
+        uint8_t mac[6], mdid[2], akm = pt[13], ssid_len = pt[14], r0kh_len = pt[101];
+        uint16_t vlan = lw_be16(pt + 15);
+        uint32_t ttl_s = lw_be32(pt + 17);
+        char ssid[32];
+        int i, admitted = 0;
+
+        if (ssid_len == 0 || ssid_len > 32 || r0kh_len == 0 || r0kh_len > 48 ||
+            ttl_s == 0 || ttl_s > FT_MAX_TTL_S || (akm != 0 && !ft_akm_shared(akm)))
+            goto out;
+        if (msg_wall >= FT_MIN_WALL && now_wall >= FT_MIN_WALL) {
+            uint64_t exp_wall = (uint64_t)msg_wall + (uint64_t)ttl_s;
+            if (msg_wall > now_wall + FT_MAX_SKEW_S || exp_wall <= (uint64_t)now_wall)
+                goto out;
+            ttl_s = (uint32_t)(exp_wall - (uint64_t)now_wall);
+            if (ttl_s > FT_MAX_TTL_S)
+                ttl_s = FT_MAX_TTL_S;
+        }
+        memcpy(mac, pt + 5, 6);
+        memcpy(mdid, pt + 11, 2);
+        memcpy(ssid, pt + 21, ssid_len);
+        for (i = 0; i < LWAC_MAX_WLANS; i++) {
+            const struct lwac_wlan_auth *w = &app->auth.wlans[i];
+            if (w->used && w->has_mdid && w->ssid_len == ssid_len &&
+                memcmp(w->ssid, ssid, ssid_len) == 0 && memcmp(w->mdid, mdid, 2) == 0 &&
+                lwac_auth_admits(&app->auth, w, mac)) {
+                admitted = 1;
+                break;
+            }
+        }
+        if (!admitted)
+            goto out;
+        replay_accept(app, sender_mac, boot_id, seq);
+        lwac_ft_cache_put_r1(app, mac, mdid, akm, vlan, ssid, ssid_len,
+                             pt + 53, pt + 85, pt + 102, r0kh_len,
+                             now_ms + (int64_t)ttl_s * 1000LL);
+        lwac_log(2, "ft_peer: received FT PMK-R1 r0kh_len=%u ttl=%us", (unsigned)r0kh_len, (unsigned)ttl_s);
     } else if (pt[0] == FT_MSG_LEFT && plen == FT_LEFT_PT_LEN) {
         if (!wall_within_skew(msg_wall, now_wall))
             goto out;
