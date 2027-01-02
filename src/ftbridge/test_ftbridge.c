@@ -105,7 +105,7 @@ static ssize_t recv_timeout(int fd, uint8_t *buf, size_t cap, int ms)
 
 static void test_e2e_proto(const char *bin_path, int proto, size_t stride, uint16_t port)
 {
-    char dir[96], conf[128], hp_conf[128], gsock[128], hsock[128], fsock[128], real[128];
+    char dir[96], conf[128], hp_conf[128], gsock[128], hsock[128], fsock[128], real[160];
     int fd_g, fd_h, fd_f, fd_u;
     struct sockaddr_in dst;
     uint8_t sec[16], ctrl_mac[6] = { 0x02, 0x52, 0x4d, 0x43, 0x00, 0x18 };

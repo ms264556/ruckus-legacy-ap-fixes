@@ -60,6 +60,11 @@ jobs:
       - name: Test the receive-rate reader
         run: sh ./tests/rxrate/run.sh
 
+      - name: Test rmc-ftbridge
+        run: |
+          gcc -Wall -Wextra -Werror -o /tmp/test_ftbridge src/ftbridge/test_ftbridge.c src/ftbridge/ftbridge_crypto.c
+          /tmp/test_ftbridge
+
       - name: Test the mesh-gari hooks
         run: ./tests/mesh-gari/run.sh
 
@@ -118,11 +123,6 @@ jobs:
 
       - name: Test rmc-arp-relay
         run: sudo sh ./tests/gateway/relay.sh
-
-      - name: Test rmc-ftbridge
-        run: |
-          gcc -Wall -Wextra -Werror -o /tmp/test_ftbridge src/ftbridge/test_ftbridge.c src/ftbridge/ftbridge_crypto.c
-          /tmp/test_ftbridge
 
       - name: Build static rmc-ftbridge
         run: |
