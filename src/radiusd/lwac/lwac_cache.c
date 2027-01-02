@@ -103,6 +103,27 @@ int lwac_sysinfo_keep_ac_offset(enum lwac_profile p, int *off_550, int *off_551)
     }
 }
 
+int lwac_sysinfo_tun_enc_offset(enum lwac_profile p)
+{
+    switch (p) {
+    case LWAC_PROF_ZD1051:
+    case LWAC_PROF_UL20015:
+    case LWAC_PROF_ZD1031:
+        return 0x6f;
+    case LWAC_PROF_ZD1012:
+    case LWAC_PROF_UL2007:
+        return 0x6d;
+    case LWAC_PROF_UL20019:
+        return 0x73;
+    case LWAC_PROF_ZD9123:
+    case LWAC_PROF_ZD983:
+    case LWAC_PROF_ZD983_EARLY:
+        return 0x41;
+    default:
+        return -1;
+    }
+}
+
 /*
  * Patch Vendor Specific (104) sub-element 0x000a (SysInfo) inside a reassembled 0x0b/0x0c payload
  * so allow_all_ac=0 and keep_ac=1 — preventing apmgr from wiping primary/secondary controller IPs.
@@ -143,6 +164,41 @@ int lwac_patch_sysinfo_keep_ac(uint8_t *elems, size_t len, enum lwac_profile p)
         pos += 3 + elen;
     }
     return patched;
+}
+
+int lwac_extract_clear_sysinfo_tun_enc(uint8_t *elems, size_t len, enum lwac_profile p, uint8_t *tun_enc_out)
+{
+    int off = lwac_sysinfo_tun_enc_offset(p);
+    size_t pos = 0;
+    if (off < 0)
+        return 0;
+    while (pos + 3 <= len) {
+        uint8_t etype = elems[pos];
+        uint16_t elen = lw_be16(elems + pos + 1);
+        if (pos + 3 + elen > len)
+            break;
+        if (etype == LWAPP_EL_VENDOR && elen >= 8) {
+            uint8_t *v = elems + pos + 3;
+            if (v[0] == 0x00 && v[1] == 0x16 && v[2] == 0x81 && v[3] == 0x68) {
+                size_t sp = 4;
+                while (sp + 4 <= elen) {
+                    uint16_t sid = lw_be16(v + sp);
+                    uint16_t slen = lw_be16(v + sp + 2);
+                    if (sp + 4 + slen > elen)
+                        break;
+                    if (sid == 0x000a && sp + (size_t)off < elen) {
+                        if (tun_enc_out)
+                            *tun_enc_out = v[sp + off] != 0 ? 1 : 0;
+                        v[sp + off] = 0;
+                        return 1;
+                    }
+                    sp += 4 + slen;
+                }
+            }
+        }
+        pos += 3 + elen;
+    }
+    return 0;
 }
 
 /* SysInfo.Time, seconds since 1970: the AP sets its clock by it. NULL when there is none */
@@ -558,6 +614,7 @@ int lwac_cache_note_settings(struct lwac_cache *c, const uint8_t *p, size_t len)
         memcpy(r + own, p + at + 3, l);
         c->cfg_resp_len = (uint32_t)(c->cfg_resp_len - old + l);
         lwac_patch_sysinfo_keep_ac(r, c->cfg_resp_len, c->profile);
+        lwac_extract_clear_sysinfo_tun_enc(r, c->cfg_resp_len, c->profile, NULL);
         lwac_hash_cfg_resp(r, c->cfg_resp_len, c->profile, c->cfg_resp_hash);
         return memcmp(was, c->cfg_resp_hash, 32) != 0;
     }
@@ -983,6 +1040,7 @@ int lwac_auth_load(struct lwac_auth_db *db, const char *path)
             cur->has_mdid = parse_hex(v, cur->mdid, 2, &n) == 0 && n == 2;
         }
         else if (strcmp(k, "guest") == 0) cur->guest = atoi(v) != 0;
+        else if (strcmp(k, "tunnel") == 0) cur->tunnel = atoi(v) != 0;
         else if (strcmp(k, "off_at") == 0) cur->off_at = (uint16_t)atoi(v);
         else if (strcmp(k, "rest") == 0) cur->rest = atoi(v) != 0;
         else if (strcmp(k, "akms") == 0) cur->akms = (uint16_t)atoi(v);

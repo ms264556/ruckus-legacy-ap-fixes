@@ -50,6 +50,65 @@ int lwac_aes_ecb_dec16(const uint8_t key[16], const uint8_t in[16], uint8_t out[
     return r;
 }
 
+int lwac_aes_cbc_encrypt(const uint8_t key[16], const uint8_t iv[16], const uint8_t *in, size_t len, uint8_t *out)
+{
+    void *ctx;
+    uint8_t prev[16], blk[16];
+    size_t off, i;
+    if (len == 0 || (len & 15) != 0)
+        return -1;
+    ctx = aes_encrypt_init(key, 16);
+    if (!ctx)
+        return -1;
+    memcpy(prev, iv, 16);
+    for (off = 0; off < len; off += 16) {
+        for (i = 0; i < 16; i++)
+            blk[i] = (uint8_t)(in[off + i] ^ prev[i]);
+        if (aes_encrypt(ctx, blk, out + off) != 0) {
+            aes_encrypt_deinit(ctx);
+            forced_memzero(prev, sizeof(prev));
+            forced_memzero(blk, sizeof(blk));
+            return -1;
+        }
+        memcpy(prev, out + off, 16);
+    }
+    aes_encrypt_deinit(ctx);
+    forced_memzero(prev, sizeof(prev));
+    forced_memzero(blk, sizeof(blk));
+    return 0;
+}
+
+int lwac_aes_cbc_decrypt(const uint8_t key[16], const uint8_t iv[16], const uint8_t *in, size_t len, uint8_t *out)
+{
+    void *ctx;
+    uint8_t prev[16], ct[16], blk[16];
+    size_t off, i;
+    if (len == 0 || (len & 15) != 0)
+        return -1;
+    ctx = aes_decrypt_init(key, 16);
+    if (!ctx)
+        return -1;
+    memcpy(prev, iv, 16);
+    for (off = 0; off < len; off += 16) {
+        memcpy(ct, in + off, 16);
+        if (aes_decrypt(ctx, ct, blk) != 0) {
+            aes_decrypt_deinit(ctx);
+            forced_memzero(prev, sizeof(prev));
+            forced_memzero(ct, sizeof(ct));
+            forced_memzero(blk, sizeof(blk));
+            return -1;
+        }
+        for (i = 0; i < 16; i++)
+            out[off + i] = (uint8_t)(blk[i] ^ prev[i]);
+        memcpy(prev, ct, 16);
+    }
+    aes_decrypt_deinit(ctx);
+    forced_memzero(prev, sizeof(prev));
+    forced_memzero(ct, sizeof(ct));
+    forced_memzero(blk, sizeof(blk));
+    return 0;
+}
+
 /* ---- AES-CMAC-128 & AES Key Wrap ---- */
 
 int lwac_aes_cmac128(const uint8_t key[16], const uint8_t *msg, size_t len, uint8_t out[16])
@@ -333,6 +392,7 @@ int lwac_derive_session_keys(const uint8_t *top_key, size_t top_len, const uint8
     lwapp_prf_sha1(mat, 32, "LWAPP Key Generation", mac_pair, 34, psk_sk, 64);
     memcpy(out->mic_key, psk_sk + 16, 16);
     memcpy(out->ccm_nonce, psk_sk + 48, LWAC_CCM_NONCE_LEN);
+    memcpy(out->data_iv, psk_sk + 48, 16);
     memcpy(out->rekey_key, psk_sk + 32, 32);
     forced_memzero(rk0, sizeof(rk0));
     forced_memzero(mat, sizeof(mat));

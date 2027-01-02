@@ -959,22 +959,23 @@ static void test_controller_stops(void)
     app.sb.applied_wlan_valid[0] = app.sb.applied_wlan_valid[1] = 1;
     app.sb.applied_wlan_id[0] = 1;
     app.sb.applied_wlan_id[1] = 2;
-    app.nb.last_rx_ms = app.nb.last_echo_sent_ms = t;
+    app.nb.last_rx_ms = app.nb.last_echo_sent_ms = app.nb.last_ka_sent_ms = t;
 
     /* Nobody asks: an echo every 15 s, as before */
     for (at = t; at < t + 14000; at += 250)
         lwac_nb_tick(&app, at);
     assert(sc.nb_ctrl_cnt == 0 && app.nb.online);
 
-    /* Offline-first: lwac handles client frames locally and never forwards them */
+    /* Data frames (status & 0x2000 == 0) relay northbound for tunnelled WLANs; stamgr/mgmt stay local */
     memset(frame, 0, sizeof(frame));
     lw_put_be16(frame + 2, 30);
     frame[LWAC_DATA_HDR_LEN] = 0x08;
     lwac_sb_handle_data(&app, frame, sizeof(frame));
-    assert(sc.nb_data_cnt == 0);
+    assert(sc.nb_data_cnt == 1);
+    lw_put_be16(frame + 4, 0x2000);
     frame[LWAC_DATA_HDR_LEN] = 0xb0;
     lwac_sb_handle_data(&app, frame, sizeof(frame));
-    assert(sc.nb_data_cnt == 0);
+    assert(sc.nb_data_cnt == 1);
     app.pending_cfg_resp = 1;
     plen = sim_enc_ctrl(app.nb.sid, &app.nb.keys, LWAPP_MSG_REMOTE_IPC, 7, rc0, 7, pkt);
     lwac_nb_handle_ctrl(&app, pkt, (size_t)plen);
@@ -4046,6 +4047,282 @@ static void test_sae_pmksa_cache(void)
     printf("PASS test_sae_pmksa_cache\n");
 }
 
+struct tun_cap {
+    int nb_cnt, sb_cnt;
+    uint8_t nb_buf[4][2048];
+    size_t nb_len[4];
+    int nb_is_data[4];
+    uint8_t sb_buf[4][2048];
+    size_t sb_len[4];
+    int sb_is_data[4];
+};
+
+static int tun_nb_send(void *ctx, int is_data, const uint8_t *buf, size_t len)
+{
+    struct tun_cap *c = ctx;
+    if (c->nb_cnt < 4 && len <= 2048) {
+        memcpy(c->nb_buf[c->nb_cnt], buf, len);
+        c->nb_len[c->nb_cnt] = len;
+        c->nb_is_data[c->nb_cnt] = is_data;
+    }
+    c->nb_cnt++;
+    return 0;
+}
+
+static int tun_sb_send(void *ctx, int is_data, const uint8_t *buf, size_t len)
+{
+    struct tun_cap *c = ctx;
+    if (c->sb_cnt < 4 && len <= 2048) {
+        memcpy(c->sb_buf[c->sb_cnt], buf, len);
+        c->sb_len[c->sb_cnt] = len;
+        c->sb_is_data[c->sb_cnt] = is_data;
+    }
+    c->sb_cnt++;
+    return 0;
+}
+
+static void make_d11_data(uint8_t *out, uint8_t flag, uint8_t frag_id, uint16_t status,
+                          uint8_t fc0, uint8_t fc1, const uint8_t *pay, size_t pay_len)
+{
+    size_t hdrlen = ((fc1 & 3) == 3 ? 30 : 24) + ((fc0 & 0xf0) == 0x80 ? 4 : 0);
+    out[0] = flag;
+    out[1] = frag_id;
+    lw_put_be16(out + 2, (uint16_t)(hdrlen + pay_len));
+    lw_put_be16(out + 4, status);
+    memset(out + 6, 0, hdrlen);
+    out[6] = fc0;
+    out[7] = fc1;
+    memcpy(out + 6 + hdrlen, pay, pay_len);
+}
+
+static void test_data_tunnel(void)
+{
+    /* 1. AES-128-CBC round-trip (multi-block, in-place, invalid lengths) */
+    {
+        uint8_t key[16], iv[16], plain[48], buf[48];
+        size_t i;
+        for (i = 0; i < 16; i++) { key[i] = (uint8_t)(0x10 + i); iv[i] = (uint8_t)(0xa0 + i); }
+        for (i = 0; i < 48; i++) plain[i] = (uint8_t)(i * 7 + 3);
+        assert(lwac_aes_cbc_encrypt(key, iv, plain, 0, buf) == -1);
+        assert(lwac_aes_cbc_encrypt(key, iv, plain, 15, buf) == -1);
+        assert(lwac_aes_cbc_decrypt(key, iv, plain, 17, buf) == -1);
+        memcpy(buf, plain, 48);
+        assert(lwac_aes_cbc_encrypt(key, iv, buf, 48, buf) == 0);
+        assert(memcmp(buf, plain, 48) != 0);
+        assert(lwac_aes_cbc_decrypt(key, iv, buf, 48, buf) == 0);
+        assert(memcmp(buf, plain, 48) == 0);
+    }
+
+    /* 2. derive_session_keys exposes full 16-byte data_iv matching ccm_nonce prefix */
+    {
+        uint8_t psk[32], sid[4] = { 1, 2, 3, 4 };
+        uint8_t ap[6] = { 0x24, 0x79, 0x2a, 0x3d, 0x0d, 0x70 };
+        uint8_t ac[6] = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
+        uint8_t an[16], xn[16], wn[16];
+        struct lwac_keys k;
+        memset(psk, 0x5a, 32);
+        memset(an, 0x11, 16); memset(xn, 0x22, 16); memset(wn, 0x33, 16);
+        assert(lwac_derive_session_keys(psk, 32, sid, ap, ac, an, xn, wn, &k) == 0);
+        assert(memcmp(k.data_iv, k.ccm_nonce, LWAC_CCM_NONCE_LEN) == 0);
+        assert(memcmp(k.data_iv, k.rekey_key + 16, 16) == 0);
+    }
+
+    /* 3. SysInfo tun_enc capture-and-clear across all kept profiles + 200.19 */
+    {
+        static const struct { enum lwac_profile p; int off; } cases[] = {
+            { LWAC_PROF_ZD1051,  0x6f },
+            { LWAC_PROF_UL20015, 0x6f },
+            { LWAC_PROF_ZD1031,  0x6f },
+            { LWAC_PROF_ZD1012,  0x6d },
+            { LWAC_PROF_UL2007,  0x6d },
+            { LWAC_PROF_UL20019, 0x73 },
+            { LWAC_PROF_ZD9123,  0x41 },
+        };
+        size_t i;
+        for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            uint8_t el[512], te = 0xff;
+            memset(el, 0, sizeof(el));
+            el[0] = LWAPP_EL_VENDOR;
+            lw_put_be16(el + 1, 4 + 256);
+            lw_put_be32(el + 3, 0x00168168u);
+            lw_put_be16(el + 7, 0x000a);
+            lw_put_be16(el + 9, 252);
+            el[7 + cases[i].off] = 1;
+            assert(lwac_extract_clear_sysinfo_tun_enc(el, 3 + 4 + 256, cases[i].p, &te) == 1);
+            assert(te == 1);
+            assert(el[7 + cases[i].off] == 0);
+        }
+    }
+
+    /* 4. auth.conf tunnel=1 parsing, local_bridge flag cleared, offline join rejected */
+    {
+        struct lwac_app app;
+        struct tun_cap cap;
+        char path[64];
+        FILE *f;
+        uint8_t mob[512], tk[16] = { 1, 2, 3 };
+        uint8_t sta[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+        uint8_t assoc[64];
+        size_t mlen = 0, alen = 0;
+        uint8_t dg[128];
+
+        memset(&app, 0, sizeof(app));
+        memset(&cap, 0, sizeof(cap));
+        app.test_nb_send = tun_nb_send;
+        app.test_sb_send = tun_sb_send;
+        app.test_ctx = &cap;
+        snprintf(path, sizeof(path), "/tmp/test_tunnel_%d.conf", (int)getpid());
+        f = fopen(path, "w"); assert(f);
+        fprintf(f,
+            "sta_profile=ul2007\n"
+            "\n[wlan]\n"
+            "radio=0\nwlan_id=2\nbssid=24:79:2a:3d:0d:78\n"
+            "ssid_hex=74756e\nakm=open\nvlan=4000\ntunnel=1\n");
+        fclose(f);
+        assert(lwac_auth_load(&app.auth, path) == 0);
+        unlink(path);
+        assert(app.auth.wlans[0].used && app.auth.wlans[0].tunnel == 1);
+
+        assert(lwac_build_add_mobile(LWAC_PROF_UL2007, &app.auth.wlans[0], sta, 1, 0x0411, 10, 0, 0,
+                                     NULL, 0, NULL, 0, NULL, 0, NULL, 0, mob, sizeof(mob), &mlen) == 0);
+        /* AddMobile(93) + TLV(3) = 96; Vendor(104)+len(2)+OUI(4)+sub(0x0d) -> mob[96+3+4+0x0d] */
+        assert((lw_be16(mob + 96 + 3 + 4 + 0x0d) & 1) == 0);
+        assert(lwac_build_update_mobile_key(LWAC_PROF_UL2007, &app.auth.wlans[0], sta, tk, 0, 0,
+                                            mob, sizeof(mob), &mlen) == 0);
+        assert((lw_be16(mob + 3 + 0x09) & 1) == 0);
+
+        /* Offline: open Assoc Req refused with status=1 and no blocked refusal logged */
+        app.nb.online = 0;
+        memset(assoc, 0, sizeof(assoc));
+        lw_put_le16(assoc, 0x0411);
+        lw_put_le16(assoc + 2, 10);
+        assoc[4] = 0; assoc[5] = 3; memcpy(assoc + 6, "tun", 3);
+        alen = 9;
+        dg[0] = 0x00; dg[1] = 0x00;
+        lw_put_be16(dg + 2, (uint16_t)(24 + alen));
+        lw_put_be16(dg + 4, 0x2002);
+        memset(dg + 6, 0, 24);
+        dg[6] = 0x00; /* Assoc Req */
+        memcpy(dg + 10, app.auth.wlans[0].bssid, 6);
+        memcpy(dg + 16, sta, 6);
+        memcpy(dg + 30, assoc, alen);
+        lwac_sb_handle_data(&app, dg, 30 + alen);
+        assert(cap.sb_cnt == 1 && lw_le16(cap.sb_buf[0] + 32) == 1);
+        assert(app.store.count == 0);
+
+        /* Online: Assoc Req accepted (Add Mobile queued) */
+        cap.sb_cnt = 0;
+        app.nb.online = 1;
+        app.sb.state = LWAC_ST_RUN;
+        app.sb.keyed = 1;
+        lwac_sb_handle_data(&app, dg, 30 + alen);
+        assert(cap.sb_cnt == 1 && cap.sb_is_data[0] == 0);
+        lwac_auth_free(&app.auth);
+    }
+
+    /* 5. Keepalive, plaintext relay, encrypted relay (all pad cases), radio=7 bcast, 2-frag & auto-split */
+    {
+        struct lwac_app app;
+        struct tun_cap cap;
+        uint8_t pay[1500], raw[2048], dec[2048];
+        uint8_t ap_mac[6] = { 0x24, 0x79, 0x2a, 0x3d, 0x0d, 0x70 };
+        size_t i;
+
+        memset(&app, 0, sizeof(app));
+        memset(&cap, 0, sizeof(cap));
+        app.test_nb_send = tun_nb_send;
+        app.test_sb_send = tun_sb_send;
+        app.test_ctx = &cap;
+        app.nb.enabled = 1;
+        app.nb.online = 1;
+        app.nb.keyed = 1;
+        app.nb.fd_ctrl = -1;
+        app.nb.fd_data = -1;
+        memcpy(app.nb.ap_mac, ap_mac, 6);
+        for (i = 0; i < 16; i++) {
+            app.nb.keys.mic_key[i] = (uint8_t)(0x40 + i);
+            app.nb.keys.data_iv[i] = (uint8_t)(0x80 + i);
+        }
+
+        /* Keepalive on tick */
+        app.sb.disc_req_len = app.sb.join_req_len = 64;
+        app.nb.last_echo_sent_ms = 20000;
+        app.nb.last_rx_ms = 20000;
+        app.nb.last_ka_sent_ms = 0;
+        lwac_nb_tick(&app, 26000);
+        assert(cap.nb_cnt == 1 && cap.nb_is_data[0] == 1 && cap.nb_len[0] == 12);
+        assert(cap.nb_buf[0][0] == 0x30 && lw_be16(cap.nb_buf[0] + 2) == 6 && memcmp(cap.nb_buf[0] + 6, ap_mac, 6) == 0);
+
+        /* Plaintext upstream + downstream (tun_enc = 0) */
+        cap.nb_cnt = cap.sb_cnt = 0;
+        app.nb.tun_enc = 0;
+        memcpy(pay, "\xaa\xaa\x03\x00\x00\x00\x08\x00" "hello-plain", 19);
+        make_d11_data(raw, 0x00, 0, 0x0002, 0x08, 0x01, pay, 19);
+        lwac_sb_handle_data(&app, raw, 30 + 19);
+        assert(cap.nb_cnt == 1 && cap.nb_len[0] == 30 + 19 && memcmp(cap.nb_buf[0], raw, 30 + 19) == 0);
+
+        lwac_nb_handle_data(&app, raw, 30 + 19);
+        assert(cap.sb_cnt == 1 && cap.sb_len[0] == 30 + 19 && memcmp(cap.sb_buf[0], raw, 30 + 19) == 0);
+
+        /* Encrypted upstream + downstream: (a) non-mult-16, (b) mult-16 no 0x80, (c) mult-16 with 0x80 */
+        app.nb.tun_enc = 1;
+        {
+            static const size_t lens[3] = { 19, 32, 32 };
+            size_t c;
+            for (c = 0; c < 3; c++) {
+                size_t plen = lens[c], elen, pad_exp;
+                uint8_t flag = (c == 1) ? 0x08 : 0x00; /* radio=1 and radio=0 upstream */
+                uint8_t fc1 = (c == 1) ? 0x02 : 0x01;
+                memset(pay, 0x11, plen);
+                memcpy(pay, "\xaa\xaa\x03\x00\x00\x00\x08\x00", 8);
+                if (c == 2) pay[20] = 0x80;
+                pad_exp = (plen & 15) ? (16 - (plen & 15)) : (c == 2 ? 16 : 0);
+
+                cap.nb_cnt = cap.sb_cnt = 0;
+                make_d11_data(raw, flag, 0, 0x0002, 0x08, fc1, pay, plen);
+                lwac_sb_handle_data(&app, raw, 30 + plen);
+                assert(cap.nb_cnt == 1 && cap.nb_is_data[0] == 1);
+                assert((lw_be16(cap.nb_buf[0] + 4) & 0x1000) == 0x1000);
+                elen = cap.nb_len[0] - 30;
+                assert(elen == plen + pad_exp);
+                assert(lwac_aes_cbc_decrypt(app.nb.keys.mic_key, app.nb.keys.data_iv,
+                                            cap.nb_buf[0] + 30, elen, dec) == 0);
+                assert(memcmp(dec, pay, plen) == 0);
+
+                /* Feed encrypted packet back downstream (also verify radio=7 broadcast on c==1) */
+                if (c == 1) cap.nb_buf[0][0] = 0x38;
+                lwac_nb_handle_data(&app, cap.nb_buf[0], cap.nb_len[0]);
+                assert(cap.sb_cnt == 1 && cap.sb_is_data[0] == 1);
+                assert(cap.sb_len[0] == 30 + plen);
+                if (c == 1) assert(cap.sb_buf[0][0] == 0x38);
+                assert((lw_be16(cap.sb_buf[0] + 4) & 0x1000) == 0);
+                assert(lw_be16(cap.sb_buf[0] + 2) == 24 + plen);
+                assert(memcmp(cap.sb_buf[0] + 30, pay, plen) == 0);
+            }
+        }
+
+        /* Encrypted MTU-overflow auto-split (> 1472 B) -> 2 encrypted fragments */
+        cap.nb_cnt = cap.sb_cnt = 0;
+        memset(pay, 0x42, 1460);
+        memcpy(pay, "\xaa\xaa\x03\x00\x00\x00\x08\x00", 8);
+        make_d11_data(raw, 0x00, 0, 0x0002, 0x08, 0x01, pay, 1460);
+        lwac_sb_handle_data(&app, raw, 30 + 1460);
+        assert(cap.nb_cnt == 2);
+        assert((cap.nb_buf[0][0] & 0x03) == 0x02 && cap.nb_buf[0][1] != 0);
+        assert((cap.nb_buf[1][0] & 0x03) == 0x01 && cap.nb_buf[1][1] == cap.nb_buf[0][1]);
+        assert(cap.nb_len[0] <= 1472 && cap.nb_len[1] <= 1472);
+        /* Decrypt both fragments via downstream handler and verify exact reassembly */
+        lwac_nb_handle_data(&app, cap.nb_buf[0], cap.nb_len[0]);
+        lwac_nb_handle_data(&app, cap.nb_buf[1], cap.nb_len[1]);
+        assert(cap.sb_cnt == 2);
+        assert(cap.sb_len[0] == 30 + 1024 && cap.sb_len[1] == 6 + (1460 - 1024));
+        assert(memcmp(cap.sb_buf[0] + 30, pay, 1024) == 0);
+        assert(memcmp(cap.sb_buf[1] + 6, pay + 1024, 1460 - 1024) == 0);
+    }
+
+    printf("PASS test_data_tunnel\n");
+}
+
 int main(void)
 {
     test_lwapp_join();
@@ -4081,6 +4358,7 @@ int main(void)
     test_unleashed_20019();
     test_times();
     test_many_passwords();
+    test_data_tunnel();
     test_refusals(); /* last: the log goes to a file */
     printf("ALL LWAC UNIT TESTS PASSED\n");
     return 0;

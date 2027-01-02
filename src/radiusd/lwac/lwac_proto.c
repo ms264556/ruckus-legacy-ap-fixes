@@ -384,6 +384,7 @@ void lwac_sb_replay_offline_config(struct lwac_app *app)
         if (!cfg) return;
         memcpy(cfg, app->cache.cfg_resp, app->cache.cfg_resp_len);
         lwac_patch_sysinfo_keep_ac(cfg, app->cache.cfg_resp_len, app->cache.profile);
+        lwac_extract_clear_sysinfo_tun_enc(cfg, app->cache.cfg_resp_len, app->cache.profile, NULL);
         uint32_t now = (uint32_t)time(NULL);
         /* The controller wrote the hours later than its last answer */
         lwac_set_sysinfo_time(cfg, app->cache.cfg_resp_len, app->cache.profile, now > app->auth.made ? now : app->auth.made);
@@ -774,5 +775,17 @@ void lwac_sb_handle_ctrl(struct lwac_app *app, const uint8_t *dg, size_t len)
 
 void lwac_sb_handle_data(struct lwac_app *app, const uint8_t *dg, size_t len)
 {
+    uint8_t flags;
+    uint16_t status;
+    if (len < LWAC_DATA_HDR_LEN)
+        return;
+    flags = dg[0];
+    status = lw_be16(dg + 4);
+    if ((flags & 0x04) == 0 && ((flags >> 3) & 7) <= 1 && (status & 0x2000) == 0) {
+        lwac_nb_relay_data_up(app, dg, len);
+        return;
+    }
+    if ((flags & 0x38) == 0x30)
+        return;
     lwac_sta_handle_data(app, dg, len);
 }

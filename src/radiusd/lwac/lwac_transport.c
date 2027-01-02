@@ -525,7 +525,10 @@ int lwac_transport_open(struct lwac_transport *t, enum lwac_mode mode,
             lwac_transport_close(t);
             return -1;
         }
+        (void)fcntl(t->fd_data, F_SETFL, O_NONBLOCK);
         t->fd_tagged = open_tagged(t->peer_ip_n);
+        if (t->fd_tagged >= 0)
+            (void)fcntl(t->fd_tagged, F_SETFL, O_NONBLOCK);
         lwac_log(2, "transport udp ready: %s:%u/%u (SO_NO_CHECK)", peer_ip, LWAC_CTRL_PORT, LWAC_DATA_PORT);
         return 0;
     }
@@ -802,25 +805,37 @@ void lwac_transport_read(struct lwac_transport *t, int which, lwac_rx_cb cb, voi
             handle_ip_pkt(t, buf, (size_t)n, cb, ctx);
         }
     } else if (which == 2) {
-        ssize_t n = recv(t->fd_tagged, buf, sizeof(buf), 0);
-        size_t len = 0;
-        const uint8_t *d = n > 0 ? data_of(t, buf, (size_t)n, &len) : NULL;
-        if (d && len)
-            cb(ctx, 1, d, len);
-    } else {
-        int fd = which == 0 ? t->fd_ctrl : t->fd_data;
-        struct sockaddr_in src;
-        socklen_t sl = sizeof(src);
-        ssize_t n = recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&src, &sl);
-        if (n <= 0)
-            return;
-        if (which == 0) {
-            t->ap_ctrl_addr = src;
-            t->have_ap_ctrl = 1;
-        } else {
+        int count;
+        for (count = 0; count < 64; count++) {
+            ssize_t n = recv(t->fd_tagged, buf, sizeof(buf), 0);
+            size_t len = 0;
+            const uint8_t *d;
+            if (n <= 0)
+                break;
+            d = data_of(t, buf, (size_t)n, &len);
+            if (d && len)
+                cb(ctx, 1, d, len);
+        }
+    } else if (which == 1) {
+        int count;
+        for (count = 0; count < 64; count++) {
+            struct sockaddr_in src;
+            socklen_t sl = sizeof(src);
+            ssize_t n = recvfrom(t->fd_data, buf, sizeof(buf), 0, (struct sockaddr *)&src, &sl);
+            if (n <= 0)
+                break;
             t->ap_data_addr = src;
             t->have_ap_data = 1;
+            cb(ctx, 1, buf, (size_t)n);
         }
-        cb(ctx, which, buf, (size_t)n);
+    } else {
+        struct sockaddr_in src;
+        socklen_t sl = sizeof(src);
+        ssize_t n = recvfrom(t->fd_ctrl, buf, sizeof(buf), 0, (struct sockaddr *)&src, &sl);
+        if (n <= 0)
+            return;
+        t->ap_ctrl_addr = src;
+        t->have_ap_ctrl = 1;
+        cb(ctx, 0, buf, (size_t)n);
     }
 }

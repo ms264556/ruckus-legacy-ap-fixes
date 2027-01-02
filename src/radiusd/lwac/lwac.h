@@ -271,6 +271,7 @@ int lwac_reasm_add(struct lwac_reasm *r, uint8_t msg_type, uint8_t seq,
 struct lwac_keys {
     uint8_t mic_key[16];      /* PSK_SK[16:32] (also AES-CCM key) */
     uint8_t ccm_nonce[13];    /* PSK_SK[48:61] */
+    uint8_t data_iv[16];      /* PSK_SK[48:64] (AES-128-CBC IV for LWAPP data tunnels) */
     uint8_t rekey_key[32];    /* PSK_SK[32:64] */
 };
 
@@ -280,6 +281,8 @@ int lwac_compute_rk0(const uint8_t *psk, size_t psk_len, const uint8_t sid[4],
                      const uint8_t ap_mac[6], const uint8_t ac_mac[6], uint8_t rk0[32]);
 int lwac_aes_ecb_enc16(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]);
 int lwac_aes_ecb_dec16(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]);
+int lwac_aes_cbc_encrypt(const uint8_t key[16], const uint8_t iv[16], const uint8_t *in, size_t len, uint8_t *out);
+int lwac_aes_cbc_decrypt(const uint8_t key[16], const uint8_t iv[16], const uint8_t *in, size_t len, uint8_t *out);
 int lwac_derive_session_keys(const uint8_t *top_key, size_t top_len, const uint8_t sid[4],
                              const uint8_t ap_mac[6], const uint8_t ac_mac[6],
                              const uint8_t anonce_raw[16], const uint8_t xnonce_raw[16],
@@ -488,6 +491,7 @@ struct lwac_wlan_auth {
     uint8_t rsn_len;
     uint8_t rsn[LWAC_MAX_RSN];
     uint8_t guest;                 /* its clients are restricted until the AP's portal signs them in */
+    uint8_t tunnel;                /* its traffic goes through the controller over UDP 12222 */
     uint8_t approved_only;         /* only macs[approved_at] and on */
     uint16_t approved_at, approved_count;
     uint16_t akms;                 /* bit n: AKM n is allowed; 0 = those of the security */
@@ -572,8 +576,11 @@ enum lwac_profile lwac_profile_from_str(const char *s);
 enum lwac_profile lwac_profile_from_ver(const uint8_t ver[8]);
 const char *lwac_profile_name(enum lwac_profile p);
 int lwac_sysinfo_keep_ac_offset(enum lwac_profile p, int *off_550, int *off_551);
+int lwac_sysinfo_tun_enc_offset(enum lwac_profile p);
 /* Rewrites SysInfo 0x550=0, 0x551=1 in-place inside a 0x0b/0x0c element block (returns 1 if patched). */
 int lwac_patch_sysinfo_keep_ac(uint8_t *elems, size_t len, enum lwac_profile p);
+/* Reads SysInfo tun_enc (if tun_enc_out != NULL) and clears it to 0 in-place so local apmgr<->lwac stays plaintext. */
+int lwac_extract_clear_sysinfo_tun_enc(uint8_t *elems, size_t len, enum lwac_profile p, uint8_t *tun_enc_out);
 /* SHA-256 of 0x0b Configure Response with the 4-byte SysInfo.Time (sp+0x0c) masked out. */
 void lwac_set_sysinfo_time(uint8_t *elems, size_t len, enum lwac_profile p, uint32_t now);
 int lwac_cfg_only_live(const uint8_t *was, size_t was_len, const uint8_t *is, size_t is_len, enum lwac_profile p, uint8_t *which);
@@ -924,7 +931,9 @@ int lwac_build_disc_resp(const struct lwac_sb *sb, uint8_t seq, const uint8_t si
 /* Northbound proxy state (lwac_proxy.c) */
 struct lwac_nb {
     int fd_ctrl;
+    int fd_data;
     struct sockaddr_in up_ctrl;
+    struct sockaddr_in up_data;
     int enabled;
     enum lwac_wtp_state state;
     uint8_t ap_mac[6];
@@ -939,6 +948,8 @@ struct lwac_nb {
     int keyed;
     struct lwac_keys keys;
     uint8_t seq;
+    uint8_t tun_enc;
+    uint8_t data_frag_id;
     int online;                     /* 1 when upstream is in RUN and answering Echo */
     int missed_echo;
     int probing;
@@ -947,6 +958,7 @@ struct lwac_nb {
     int64_t next_action_ms;
     int64_t last_rx_ms;
     int64_t last_echo_sent_ms;
+    int64_t last_ka_sent_ms;
     int64_t backoff_ms;
     struct lwac_reasm reasm;
 };
@@ -957,6 +969,9 @@ void lwac_nb_reset(struct lwac_nb *nb);
 int lwac_nb_is_from(struct lwac_nb *nb, const struct sockaddr_in *want, const struct sockaddr_in *from);
 void lwac_nb_kick(struct lwac_nb *nb);
 void lwac_nb_handle_ctrl(struct lwac_app *app, const uint8_t *dgram, size_t len);
+void lwac_nb_send_data_keepalive(struct lwac_app *app, int64_t now_ms);
+void lwac_nb_relay_data_up(struct lwac_app *app, const uint8_t *dgram, size_t len);
+void lwac_nb_handle_data(struct lwac_app *app, const uint8_t *dgram, size_t len);
 void lwac_nb_tick(struct lwac_app *app, int64_t now_ms);
 int lwac_nb_send_encrypted(struct lwac_app *app, uint8_t msg_type, uint8_t seq,
                            const uint8_t *payload, size_t payload_len);

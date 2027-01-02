@@ -108,8 +108,10 @@ int lwac_build_add_mobile(enum lwac_profile prof, const struct lwac_wlan_auth *w
     uint8_t add[94], add_p[101], vnd[512], vnd_p[512];
     size_t add_plen = 94, vnd_len, vnd_plen, pos = 0;
     uint32_t rmask = 0;
-    /* 0x0008: the AP keeps a guest from everything but its portal; 0x0004 and 0x0040: authorized */
+    /* 0x0008: the AP keeps a guest from everything but its portal; 0x0004 and 0x0040: authorized; 0x0001: local_bridge */
     uint16_t flags = w->sec == LWAC_SEC_OPEN ? (w->guest ? 0x000d : 0x0045) : (w->guest ? 0x0009 : 0x0001);
+    if (w->tunnel)
+        flags &= (uint16_t)~0x0001u;
     uint8_t rates_enc[LWAC_MAX_RATES];
     size_t re_len = 0, p;
 
@@ -208,7 +210,12 @@ int lwac_build_update_mobile_key(enum lwac_profile prof, const struct lwac_wlan_
     u[0] = w->radio;
     lw_put_be16(u + 0x01, w->wlan_id);
     memcpy(u + 0x03, sta_mac, 6);
-    lw_put_be16(u + 0x09, (uint16_t)((w->guest || !tk ? 0x000d : 0x0045) | (tk ? 0x0010 : 0))); /* restricted or authorized, with a key */
+    {
+        uint16_t flags = (uint16_t)((w->guest || !tk ? 0x000d : 0x0045) | (tk ? 0x0010 : 0)); /* restricted or authorized, with a key */
+        if (w->tunnel)
+            flags &= (uint16_t)~0x0001u;
+        lw_put_be16(u + 0x09, flags);
+    }
     if (tk) {
         lw_put_be16(u + 0x0b, w->vlan);
         lw_put_be32(u + 0x0d, 4); /* CCMP */
@@ -758,6 +765,8 @@ static void handle_sae_auth(struct lwac_app *app, struct lwac_wlan_auth *w,
     uint8_t reply[128];
     if (w->sec != LWAC_SEC_SAE && w->sec != LWAC_SEC_PSK_SAE)
         return;
+    if (w->tunnel && !app->nb.online)
+        return;
     if (body_len < 6 || not_admitted(app, w, sta_mac))
         return;
     seq = lw_le16(body + 2);
@@ -1107,7 +1116,10 @@ static void handle_ft_auth(struct lwac_app *app, const struct lwac_wlan_auth *w,
 {
     uint8_t reply[6 + LWAC_MAX_RSN + 18 + 5 + LWAC_MAX_FTE_LEN];
     size_t n = 0;
-    uint16_t status = ft_authenticate(app, w, sta, b, len, reply + 6, sizeof(reply) - 6, &n);
+    uint16_t status;
+    if (w->tunnel && !app->nb.online)
+        return;
+    status = ft_authenticate(app, w, sta, b, len, reply + 6, sizeof(reply) - 6, &n);
     lw_put_le16(reply, 2);
     lw_put_le16(reply + 2, 2);
     lw_put_le16(reply + 4, status);
@@ -1533,6 +1545,10 @@ static void handle_assoc(struct lwac_app *app, struct lwac_wlan_auth *w,
         akm = ftw.akm;
     } else
         status = check_security(app, w, sta_mac, rsn, rsn_len, has_mde, &akm, &pmf);
+    if (w->tunnel && !app->nb.online) {
+        refuse_assoc(app, w, sta_mac, reassoc, cap, rates, rates_len, 1);
+        return;
+    }
     if (not_admitted(app, w, sta_mac))
         status = 1;
     if (status) {

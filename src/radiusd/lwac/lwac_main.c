@@ -174,6 +174,7 @@ int rmc_lwac_main(int argc, char *argv[])
     app.offline_grace_ms = 5000;
     app.log_level = 2;
     app.nb.fd_ctrl = -1;
+    app.nb.fd_data = -1;
     app.ft_fd = -1;
 
     for (i = inv; i < argc; i++) {
@@ -224,8 +225,8 @@ int rmc_lwac_main(int argc, char *argv[])
     write_pidfile(pidfile);
 
     while (!g_stop) {
-        struct pollfd fds[6 + LWAC_PASS_FDS];
-        int nfds = 0, npass, first, idx_rad = -1, idx_ft = -1, idx_sb0 = -1, idx_sb1 = -1, idx_sb2 = -1, idx_nb0 = -1, r;
+        struct pollfd fds[7 + LWAC_PASS_FDS];
+        int nfds = 0, npass, first, idx_rad = -1, idx_ft = -1, idx_sb0 = -1, idx_sb1 = -1, idx_sb2 = -1, idx_nb0 = -1, idx_nb1 = -1, r;
         int fd;
         fd = lwac_transport_fd(&app.tr, 0);
         if (fd >= 0) { idx_sb0 = nfds; fds[nfds].fd = fd; fds[nfds].events = POLLIN; nfds++; }
@@ -234,6 +235,7 @@ int rmc_lwac_main(int argc, char *argv[])
         fd = lwac_transport_fd(&app.tr, 2);
         if (fd >= 0) { idx_sb2 = nfds; fds[nfds].fd = fd; fds[nfds].events = POLLIN; nfds++; }
         if (app.nb.fd_ctrl >= 0) { idx_nb0 = nfds; fds[nfds].fd = app.nb.fd_ctrl; fds[nfds].events = POLLIN; nfds++; }
+        if (app.nb.fd_data >= 0) { idx_nb1 = nfds; fds[nfds].fd = app.nb.fd_data; fds[nfds].events = POLLIN; nfds++; }
 
         if (app.radius_fd > 0) { idx_rad = nfds; fds[nfds].fd = app.radius_fd; fds[nfds].events = POLLIN; nfds++; }
         if (app.ft_fd >= 0) { idx_ft = nfds; fds[nfds].fd = app.ft_fd; fds[nfds].events = POLLIN; nfds++; }
@@ -271,6 +273,18 @@ int rmc_lwac_main(int argc, char *argv[])
                 socklen_t sl = sizeof(src);
                 ssize_t n = recvfrom(app.nb.fd_ctrl, nb_buf, sizeof(nb_buf), 0, (struct sockaddr *)&src, &sl);
                 if (n > 0 && lwac_nb_is_from(&app.nb, &app.nb.up_ctrl, &src)) lwac_nb_handle_ctrl(&app, nb_buf, (size_t)n);
+            }
+            if (idx_nb1 >= 0 && (fds[idx_nb1].revents & POLLIN)) {
+                int count;
+                for (count = 0; count < 64; count++) {
+                    struct sockaddr_in src;
+                    socklen_t sl = sizeof(src);
+                    ssize_t n = recvfrom(app.nb.fd_data, nb_buf, sizeof(nb_buf), 0, (struct sockaddr *)&src, &sl);
+                    if (n <= 0)
+                        break;
+                    if (lwac_nb_is_from(&app.nb, &app.nb.up_data, &src))
+                        lwac_nb_handle_data(&app, nb_buf, (size_t)n);
+                }
             }
         }
         {
